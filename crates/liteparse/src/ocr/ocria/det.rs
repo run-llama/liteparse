@@ -110,6 +110,19 @@ impl Detector {
         Ok((merged, faint))
     }
 
+    /// The first detection pass of a page larger than [`Adaptive`]'s second pass reaches (long
+    /// side over `max_side`); `None` for smaller pages, which answer at no cost. Such a page may
+    /// be read in tiles (`OcriaEngine::run_tiled`).
+    pub fn large_page_first_pass(&self, img: &Img) -> Result<Option<Vec<Quad>>, OcriaError> {
+        let Some(a) = self.adaptive else {
+            return Ok(None);
+        };
+        if img.w.max(img.h) <= a.max_side {
+            return Ok(None);
+        }
+        Ok(Some(self.detect_at(img, self.long_side)?.0))
+    }
+
     /// The long side for [`Adaptive`]'s second pass and the small print's line height in image
     /// pixels, or `None` when the page needs no second pass.
     fn adaptive_side(
@@ -119,6 +132,18 @@ impl Detector {
         scale: f64,
         img: &Img,
     ) -> Option<(usize, f32)> {
+        let h = self.small_print_h(a, boxes, scale, img)?;
+        let side = ((self.long_side as f32 * a.target_h / h) as usize).min(a.max_side) / 32 * 32;
+        // a pass never enlarges the page: at the image's own size it runs unscaled, which
+        // reads small print better than a resize that is a few percent short of it
+        let side = side.min(img.w.max(img.h));
+        (side as f32 >= self.long_side as f32 * ADAPTIVE_MIN_GAIN)
+            .then_some((side, h / scale as f32))
+    }
+
+    /// The small print's line height at the first pass's scale, when the page has small print
+    /// covering enough of it ([`Adaptive`]'s `min_h`, `quantile` and `min_cover`); else `None`.
+    fn small_print_h(&self, a: &Adaptive, boxes: &[Quad], scale: f64, img: &Img) -> Option<f32> {
         if boxes.len() < 8 {
             return None;
         }
@@ -162,12 +187,7 @@ impl Detector {
         if cover < a.min_cover {
             return None;
         }
-        let side = ((self.long_side as f32 * a.target_h / h) as usize).min(a.max_side) / 32 * 32;
-        // a pass never enlarges the page: at the image's own size it runs unscaled, which
-        // reads small print better than a resize that is a few percent short of it
-        let side = side.min(img.w.max(img.h));
-        (side as f32 >= self.long_side as f32 * ADAPTIVE_MIN_GAIN)
-            .then_some((side, h / scale as f32))
+        Some(h)
     }
 
     /// One detection pass with the page's long side resized to `long_side` (never enlarged);

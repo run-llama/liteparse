@@ -65,6 +65,11 @@ type PageReads = (Vec<rec::Read>, bool, usize);
 /// specks read as "|", "l" or a letter pair at 0.5-0.7; the lone "1"s of issue #615 read at 0.97+.
 const FAINT_CONF: f32 = 0.9;
 
+/// A page too large for the detector's passes whose widest first-pass lines read under this mean
+/// confidence is read in tiles: at the passes' scale its lines are found but read poorly (dense
+/// newsprint, small type). Pages that read well gain nothing from tiles and keep the whole-page read.
+const TILE_MAX_SAMPLE_CONF: f32 = 0.89;
+
 /// Detector thresholds for a model without `det.meta.json`.
 const DET_THRESH: f32 = 0.5;
 const DET_MERGE: f32 = 0.6;
@@ -112,6 +117,20 @@ pub struct OcriaOptions {
     pub junk: bool,
     /// Read faint short tokens next to detected lines, kept at `FAINT_CONF` (None = off).
     pub faint: Option<det::Faint>,
+    /// Read large pages whose lines read poorly in overlapping tiles (see
+    /// [`Detector::large_page_first_pass`], [`OcriaEngine::run_tiled`]). None = off.
+    pub tiles: Option<Tiling>,
+}
+
+/// Tile geometry for [`OcriaEngine::run_tiled`], in image pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Tiling {
+    /// Tile side. Smaller than the detector's long side, so each tile is detected unscaled and
+    /// covers few enough lines that neighbouring columns don't run together.
+    pub size: usize,
+    /// Overlap between neighbouring tiles. A line is kept from the tile whose core holds its
+    /// centre, so only a line longer than the overlap can come back cut.
+    pub overlap: usize,
 }
 
 impl Default for OcriaOptions {
@@ -129,6 +148,10 @@ impl Default for OcriaOptions {
             faint: Some(det::Faint {
                 thresh: 0.1,
                 max: 24,
+            }),
+            tiles: Some(Tiling {
+                size: 1024,
+                overlap: 300,
             }),
         }
     }
@@ -377,13 +400,77 @@ impl OcriaEngine {
                 data: img0.data.iter().flat_map(|&v| [v, v, v]).collect(),
             };
         }
-        let (mut boxes, mut faint) = self.det.detect_with_faint(&img0)?;
+        if let Some(t) = self.opts.tiles
+            && let Some(boxes) = self.det.large_page_first_pass(&img0)?
+            && self.sample_conf(&img0, &boxes)?.0 < TILE_MAX_SAMPLE_CONF
+        {
+            return self.run_tiled(&img0, t);
+        }
+        self.run_image(&img0)
+    }
+
+    /// A page of small print too large for the detector's passes, read in overlapping tiles. Each
+    /// tile goes through the whole page pipeline ([`Self::run_image`]) at full resolution, and a
+    /// line is kept from the one tile whose core holds its centre: a tile's core is the tile minus
+    /// half the overlap on every side it shares with another tile, so the cores partition the page.
+    /// A line one tile sees whole and its neighbour sees cut has two different centres, so both
+    /// can pass; [`page::dedup_tiled`] keeps one.
+    fn run_tiled(&self, img: &Img, t: Tiling) -> Result<Vec<OcrResult>, OcriaError> {
+        let xs = page::tile_starts(img.w, t.size, t.overlap);
+        let ys = page::tile_starts(img.h, t.size, t.overlap);
+        // (result, whether it touches an edge its tile shares with another tile: maybe cut)
+        let mut out: Vec<(OcrResult, bool)> = Vec::new();
+        for (yi, &y0) in ys.iter().enumerate() {
+            let y1 = (y0 + t.size).min(img.h);
+            let (cy0, cy1) = page::tile_core(&ys, yi, img.h, t.size);
+            for (xi, &x0) in xs.iter().enumerate() {
+                let x1 = (x0 + t.size).min(img.w);
+                let (cx0, cx1) = page::tile_core(&xs, xi, img.w, t.size);
+                let tile = img.crop_rect(x0, y0, x1, y1);
+                for mut r in self.run_image_in(&tile, true)? {
+                    let (gx, gy) = (
+                        (r.bbox[0] + r.bbox[2]) / 2.0 + x0 as f32,
+                        (r.bbox[1] + r.bbox[3]) / 2.0 + y0 as f32,
+                    );
+                    if !(cx0 <= gx && gx < cx1 && cy0 <= gy && gy < cy1) {
+                        continue;
+                    }
+                    const EDGE: f32 = 6.0;
+                    let (tw, th) = ((x1 - x0) as f32, (y1 - y0) as f32);
+                    let cut = (r.bbox[0] <= EDGE && x0 > 0)
+                        || (r.bbox[2] >= tw - EDGE && x1 < img.w)
+                        || (r.bbox[1] <= EDGE && y0 > 0)
+                        || (r.bbox[3] >= th - EDGE && y1 < img.h);
+                    page::shift_result(&mut r, x0 as f32, y0 as f32);
+                    out.push((r, cut));
+                }
+            }
+        }
+        let mut out = page::dedup_tiled(out);
+        out.sort_by(|a, b| {
+            a.bbox[1]
+                .total_cmp(&b.bbox[1])
+                .then(a.bbox[0].total_cmp(&b.bbox[0]))
+        });
+        Ok(out)
+    }
+
+    /// OCR one RGB page image: the whole pipeline (detection, orientation, gutters, reading,
+    /// filters).
+    fn run_image(&self, img0: &Img) -> Result<Vec<OcrResult>, OcriaError> {
+        self.run_image_in(img0, false)
+    }
+
+    /// [`Self::run_image`]; `tile`: the image is one tile of a page already read upright, so it
+    /// makes no orientation decision of its own (a tile of a few lines can look sideways).
+    fn run_image_in(&self, img0: &Img, tile: bool) -> Result<Vec<OcrResult>, OcriaError> {
+        let (mut boxes, mut faint) = self.det.detect_with_faint(img0)?;
         let mut sideways = false;
         let mut flip_hint: Option<bool> = None;
         let turned;
-        let mut img = &img0;
+        let mut img: &Img = img0;
         let tall = page::mostly_tall(&boxes);
-        if self.opts.orient && (page::looks_sideways(&boxes) || tall) {
+        if self.opts.orient && !tile && (page::looks_sideways(&boxes) || tall) {
             // maybe a page scanned on its side: detect again a quarter turn counter-clockwise and
             // keep that when it finds far more lines (the router's flip vote finishes 270 deg)
             turned = img0.rot90(1);
