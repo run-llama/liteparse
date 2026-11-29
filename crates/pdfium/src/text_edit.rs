@@ -28,19 +28,27 @@ struct Rewrite {
 }
 
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
-    /// Removes the characters at `chars` (indices into [`Page::text`]) and
-    /// returns how many glyphs went. Other glyphs stay put; emptied objects
-    /// are removed. Generated characters are skipped, and removing any
-    /// character of a ligature removes the glyph.
+    /// Removes the characters at `chars` and returns how many glyphs went.
+    /// Other glyphs stay put; emptied objects are removed. Generated
+    /// characters are skipped, and removing any character of a ligature
+    /// removes the glyph.
+    ///
+    /// `chars` are indices into [`Page::text`] of this page as it is now;
+    /// any edit to the page invalidates them.
     ///
     /// Fails, changing nothing, for an index out of range, a character in a
     /// form (inline it first), vertical text, or `/ActualText`.
-    /// `/ActualText` properties are kept, not edited.
+    /// `/ActualText` properties are kept, not edited. Every check runs
+    /// before the first change, so only a failing PDFium call can leave
+    /// the page part-edited.
     pub fn remove_chars(&mut self, chars: &[i32]) -> Result<usize, PdfiumError> {
-        let (Some(set_codes), Some(set_positions), Some(set_matrix)) = (
+        let (Some(set_codes), Some(set_positions), Some(set_matrix), Some(_), Some(_)) = (
             ffi_fn!(FPDFText_SetCharcodes),
             ffi_fn!(FPDFText_SetPositions),
             ffi_fn!(FPDFPageObj_SetMatrix),
+            // For `remove_object`.
+            ffi_fn!(FPDFPage_RemoveObject),
+            ffi_fn!(FPDFPageObj_Destroy),
         ) else {
             return Err(PdfiumError::OperationFailed);
         };
@@ -104,7 +112,10 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         let mut rewrites: HashMap<pdfium_sys::FPDF_PAGEOBJECT, Rewrite> = HashMap::new();
         for &index in &doomed {
             let handle = infos[index].text_object;
-            if handle.is_null() || rewrites.contains_key(&handle) {
+            if infos[index].char_type == CHAR_GENERATED
+                || handle.is_null()
+                || rewrites.contains_key(&handle)
+            {
                 continue;
             }
             let object = *top_level.get(&handle).ok_or(PdfiumError::OperationFailed)?;
@@ -278,8 +289,8 @@ mod tests {
             .collect()
     }
 
-    /// Pixels near removed glyphs are blank and all others unchanged;
-    /// overlaps with kept glyphs are not checked.
+    /// Pixels in removed glyphs' boxes are blank and all others unchanged;
+    /// overlaps with kept glyphs' boxes are not checked.
     fn assert_only_removed_glyphs_vanish(
         before: &Render,
         after: &Render,
@@ -287,7 +298,8 @@ mod tests {
         kept: &[RectF],
         what: &str,
     ) {
-        const MARGIN: f32 = 2.0;
+        // Anti-aliasing reaches half a pixel past a box.
+        const MARGIN: f32 = 0.5;
         let removed = pixel_boxes(removed, MARGIN, 100.0);
         let kept = pixel_boxes(kept, MARGIN, 100.0);
         let inside = |boxes: &[[f32; 4]], x: usize, y: usize| {
@@ -296,7 +308,7 @@ mod tests {
                 .iter()
                 .any(|b| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3])
         };
-        let (mut blanked, mut changed) = (0, 0);
+        let (mut inked, mut changed) = (0, 0);
         for y in 0..before.height {
             for x in 0..before.width {
                 let at = y * before.stride + x * 4;
@@ -308,7 +320,7 @@ mod tests {
                             now[..3] == [255, 255, 255],
                             "{what}: ink left at ({x}, {y})"
                         );
-                        blanked += usize::from(was != now);
+                        inked += usize::from(was[..3] != [255, 255, 255]);
                     }
                     (false, _) => changed += usize::from(was != now),
                 }
@@ -319,8 +331,8 @@ mod tests {
             "{what}: pixels changed away from the removed glyphs"
         );
         assert!(
-            removed.is_empty() || blanked > 0,
-            "{what}: nothing was removed"
+            removed.is_empty() || inked > 0,
+            "{what}: no ink was checked"
         );
     }
 
@@ -480,6 +492,70 @@ mod tests {
     }
 
     #[test]
+    fn removing_only_generated_characters_changes_nothing() {
+        // The wide gap reads as a generated space inside the object. The
+        // text page drops the second "H", drawn 0.5pt after the first, so
+        // rewriting the object from it would lose that glyph.
+        let bytes = text_pdf(
+            b"BT /F1 12 Tf 10 50 Td [(H) 680 (Hi) -3000 (end)] TJ ET",
+            None,
+        );
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        let before = render(&page);
+        let text = page.text().unwrap();
+        let generated: Vec<i32> = (0..text.char_count())
+            .filter(|&i| text.char_at(i).unwrap().is_generated())
+            .collect();
+        drop(text);
+        assert_eq!(generated.len(), 1);
+
+        assert_eq!(page.remove_chars(&generated).unwrap(), 0);
+        assert!(render(&page).pixels == before.pixels);
+    }
+
+    #[test]
+    fn text_that_cannot_be_rewritten_is_refused_and_unchanged() {
+        let vertical_font: &[u8] = b"<< /Type /Font /Subtype /Type0 /BaseFont /V \
+            /Encoding /Identity-V /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 \
+            /BaseFont /V /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) \
+            /Supplement 0 >> /FontDescriptor << /Type /FontDescriptor /FontName /V \
+            /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 \
+            /Descent -200 /CapHeight 700 /StemV 80 >> >>] >>";
+        let vertical = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+            stream("", b"BT /F1 12 Tf 100 90 Td <00410042> Tj ET"),
+            vertical_font.to_vec(),
+        ]);
+        let cases = [
+            // The text page reads "XYZ", not the drawn glyphs.
+            (
+                "/ActualText",
+                text_pdf(
+                    b"/Span << /ActualText (XYZ) >> BDC BT /F1 12 Tf 10 50 Td (abc) Tj ET EMC",
+                    None,
+                ),
+                "XYZ",
+            ),
+            // Glyphs stacked down the page share no baseline.
+            ("vertical text", vertical, "AB"),
+        ];
+        let library = Library::init();
+        for (name, bytes, expected) in cases {
+            let document = library.load_document_from_bytes(&bytes, None).unwrap();
+            let mut page = document.page(0).unwrap();
+            let before = render(&page);
+            assert_eq!(page_text(&page), expected, "{name}");
+            assert!(page.remove_chars(&[0]).is_err(), "{name}");
+            assert_eq!(page_text(&page), expected, "{name}");
+            assert!(render(&page).pixels == before.pixels, "{name}");
+        }
+    }
+
+    #[test]
     fn edits_that_cannot_be_made_are_refused_and_change_nothing() {
         let library = Library::init();
         let form_page = {
@@ -513,6 +589,7 @@ mod tests {
 
         // Nothing to remove.
         assert_eq!(page.remove_chars(&[]).unwrap(), 0);
+
         // Once the form is inlined, its text can go.
         page.inline_form(1).unwrap();
         let inner = page_text(&page).find("Inner").unwrap() as i32;
