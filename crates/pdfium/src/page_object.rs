@@ -422,12 +422,7 @@ mod tests {
     /// A one-page PDF with, in content order: a filled rectangle under a translation,
     /// a Form XObject holding one stroked rectangle, and a 2×2 8-bit grey image.
     fn objects_pdf() -> Vec<u8> {
-        fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
-            let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
-            out.extend_from_slice(data);
-            out.extend_from_slice(b"\nendstream");
-            out
-        }
+        use crate::test_pdf::stream;
         let content =
             b"q 1 0 0 1 10 20 cm 0 0 50 30 re f Q q /Fx1 Do Q q 40 0 0 20 100 50 cm /Im1 Do Q";
         let objects: Vec<Vec<u8>> = vec![
@@ -444,28 +439,7 @@ mod tests {
                 b"0 0 10 10 re S",
             ),
         ];
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::with_capacity(objects.len());
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-            pdf.extend_from_slice(object);
-            pdf.extend_from_slice(b"\nendobj\n");
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        pdf.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in offsets {
-            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        pdf
+        crate::test_pdf::pdf(&objects)
     }
 
     #[test]

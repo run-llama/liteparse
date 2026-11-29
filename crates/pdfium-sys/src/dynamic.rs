@@ -151,6 +151,19 @@ pub struct PdfiumBindings {
         Option<unsafe extern "C" fn(FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BOOL>,
     pub FPDFPageObj_Destroy: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT)>,
     pub FPDFPage_GenerateContent: Option<unsafe extern "C" fn(FPDF_PAGE) -> FPDF_BOOL>,
+    /// `fpdf_save.h`: writing a document back out (see
+    /// `Document::save_to_bytes`). Optional: a trimmed build without them
+    /// cannot save, which a read-only parse never needs.
+    pub FPDF_SaveAsCopy:
+        Option<unsafe extern "C" fn(FPDF_DOCUMENT, *mut FPDF_FILEWRITE, FPDF_DWORD) -> FPDF_BOOL>,
+    pub FPDF_SaveWithVersion: Option<
+        unsafe extern "C" fn(
+            FPDF_DOCUMENT,
+            *mut FPDF_FILEWRITE,
+            FPDF_DWORD,
+            std::os::raw::c_int,
+        ) -> FPDF_BOOL,
+    >,
     pub FPDF_PageToDevice: unsafe extern "C" fn(
         FPDF_PAGE,
         std::os::raw::c_int,
@@ -646,6 +659,8 @@ impl PdfiumBindings {
             FPDFPage_RemoveObject: load_fn_opt!(lib, "FPDFPage_RemoveObject"),
             FPDFPageObj_Destroy: load_fn_opt!(lib, "FPDFPageObj_Destroy"),
             FPDFPage_GenerateContent: load_fn_opt!(lib, "FPDFPage_GenerateContent"),
+            FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
+            FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),
             FPDFPage_CountObjects: load_fn!(lib, "FPDFPage_CountObjects"),
             FPDFPage_GetObject: load_fn!(lib, "FPDFPage_GetObject"),

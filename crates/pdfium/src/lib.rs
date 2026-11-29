@@ -10,8 +10,14 @@ mod text_page;
 mod types;
 mod user_unit;
 
+#[cfg(test)]
+mod test_pdf;
+
 pub use bitmap::{Bitmap, BitmapFormat};
-pub use document::{Document, FormEnvironment, OutlineEntry, SignatureSummary, XfaPacket};
+pub use document::{
+    Document, FormEnvironment, OutlineEntry, SaveMode, SignatureSummary, WRITABLE_VERSIONS,
+    XfaPacket,
+};
 pub use error::PdfiumError;
 pub use font::{Font, FontType};
 pub use library::Library;

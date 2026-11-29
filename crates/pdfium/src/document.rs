@@ -160,7 +160,153 @@ impl PageEditApi {
     }
 }
 
+/// How [`Document::save_to_bytes`] writes the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveMode {
+    /// Rewrite the whole file.
+    Full,
+    /// Append the changes to the original bytes as an incremental update,
+    /// which keeps existing signatures' byte ranges intact.
+    Incremental,
+    /// Rewrite the whole file without its encryption.
+    RemoveSecurity,
+}
+
+impl SaveMode {
+    fn flags(self) -> pdfium_sys::FPDF_DWORD {
+        pdfium_sys::FPDF_DWORD::from(match self {
+            SaveMode::Full => pdfium_sys::FPDF_NO_INCREMENTAL,
+            SaveMode::Incremental => pdfium_sys::FPDF_INCREMENTAL,
+            SaveMode::RemoveSecurity => pdfium_sys::FPDF_REMOVE_SECURITY,
+        })
+    }
+}
+
+/// The header versions PDFium writes: 10 (PDF 1.0) to 17 (PDF 1.7).
+/// `CPDF_Creator::SetFileVersion` ignores any other value and keeps the
+/// document's own version.
+pub const WRITABLE_VERSIONS: std::ops::RangeInclusive<i32> = 10..=17;
+
+/// The `fpdf_save.h` entry points, resolved together so a build without them
+/// reports [`PdfiumError::OperationFailed`] from a save instead of failing the
+/// whole pdfium load.
+struct SaveApi {
+    save_as_copy: unsafe extern "C" fn(
+        pdfium_sys::FPDF_DOCUMENT,
+        *mut pdfium_sys::FPDF_FILEWRITE,
+        pdfium_sys::FPDF_DWORD,
+    ) -> pdfium_sys::FPDF_BOOL,
+    save_with_version: unsafe extern "C" fn(
+        pdfium_sys::FPDF_DOCUMENT,
+        *mut pdfium_sys::FPDF_FILEWRITE,
+        pdfium_sys::FPDF_DWORD,
+        std::os::raw::c_int,
+    ) -> pdfium_sys::FPDF_BOOL,
+}
+
+impl SaveApi {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load() -> Option<Self> {
+        let bindings = pdfium_sys::dynamic::pdfium();
+        Some(Self {
+            save_as_copy: bindings.FPDF_SaveAsCopy?,
+            save_with_version: bindings.FPDF_SaveWithVersion?,
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn load() -> Option<Self> {
+        Some(Self {
+            save_as_copy: pdfium_sys::FPDF_SaveAsCopy,
+            save_with_version: pdfium_sys::FPDF_SaveWithVersion,
+        })
+    }
+}
+
+/// An `FPDF_FILEWRITE` that appends every block PDFium writes to a buffer.
+/// `#[repr(C)]` with the PDFium struct first, so the pointer PDFium passes
+/// back to `WriteBlock` is also a pointer to the whole sink.
+#[repr(C)]
+struct ByteSink {
+    file_write: pdfium_sys::FPDF_FILEWRITE,
+    bytes: Vec<u8>,
+}
+
+unsafe extern "C" fn write_block(
+    this: *mut pdfium_sys::FPDF_FILEWRITE,
+    data: *const std::ffi::c_void,
+    size: std::os::raw::c_ulong,
+) -> std::os::raw::c_int {
+    let append = || -> Option<()> {
+        let size = usize::try_from(size).ok()?;
+        if this.is_null() || (data.is_null() && size > 0) {
+            return None;
+        }
+        // SAFETY: `this` is the `file_write` field of the `ByteSink` that
+        // `save_to_bytes` passed to PDFium, which is its first field under
+        // `#[repr(C)]`, and the sink outlives the save call.
+        let sink = unsafe { &mut *this.cast::<ByteSink>() };
+        if size > 0 {
+            // SAFETY: PDFium passes `size` readable bytes at `data`.
+            let block = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
+            sink.bytes.try_reserve(size).ok()?;
+            sink.bytes.extend_from_slice(block);
+        }
+        Some(())
+    };
+    // An unwinding panic must not cross into PDFium's C++ frames.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(append)) {
+        Ok(Some(())) => 1,
+        _ => 0,
+    }
+}
+
 impl<'lib> Document<'lib> {
+    /// Writes the document, with any changes made through PDFium, to a new
+    /// buffer. `version` sets the version in the file header, one of
+    /// [`WRITABLE_VERSIONS`] (`14` for PDF 1.4); `None` keeps the document's
+    /// own.
+    ///
+    /// Changes to a page's objects reach the file only after
+    /// `FPDFPage_GenerateContent` has run on that page.
+    ///
+    /// Returns [`PdfiumError::OperationFailed`] when `version` is outside
+    /// [`WRITABLE_VERSIONS`] (PDFium would silently keep the document's own),
+    /// when PDFium reports a failed save, when a write could not be
+    /// buffered, or when the loaded pdfium build does not export the
+    /// `fpdf_save.h` functions.
+    pub fn save_to_bytes(
+        &self,
+        mode: SaveMode,
+        version: Option<i32>,
+    ) -> Result<Vec<u8>, PdfiumError> {
+        if version.is_some_and(|v| !WRITABLE_VERSIONS.contains(&v)) {
+            return Err(PdfiumError::OperationFailed);
+        }
+        let api = SaveApi::load().ok_or(PdfiumError::OperationFailed)?;
+        let mut sink = ByteSink {
+            file_write: pdfium_sys::FPDF_FILEWRITE {
+                version: 1,
+                WriteBlock: Some(write_block),
+            },
+            bytes: Vec::new(),
+        };
+        let file_write = std::ptr::addr_of_mut!(sink.file_write);
+        // SAFETY: the document is open and the `Library` lock is held for
+        // `'lib`; `file_write` points into `sink`, which lives until after
+        // the call returns, and `write_block` only appends to that sink.
+        let saved = unsafe {
+            match version {
+                Some(v) => (api.save_with_version)(self.handle, file_write, mode.flags(), v),
+                None => (api.save_as_copy)(self.handle, file_write, mode.flags()),
+            }
+        };
+        if saved == 0 {
+            return Err(PdfiumError::OperationFailed);
+        }
+        Ok(sink.bytes)
+    }
+
     pub fn page_count(&self) -> i32 {
         unsafe { ffi!(FPDF_GetPageCount(self.handle)) }
     }
@@ -714,5 +860,99 @@ fn resolve_dest(
 impl Drop for Document<'_> {
     fn drop(&mut self) {
         unsafe { ffi!(FPDF_CloseDocument(self.handle)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Library;
+
+    /// A one-page 200x100 file with a small content stream.
+    fn one_page_pdf() -> Vec<u8> {
+        crate::test_pdf::pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+            crate::test_pdf::stream("", b"0 0 1 rg 10 10 50 30 re f"),
+        ])
+    }
+
+    /// Opens `bytes`, rotates its first page a quarter turn, and saves it.
+    fn rotate_and_save(bytes: &[u8], mode: SaveMode, version: Option<i32>) -> Vec<u8> {
+        let library = Library::init();
+        let document = library.load_document_from_bytes(bytes, None).unwrap();
+        document.page(0).unwrap().set_rotation(1);
+        document.save_to_bytes(mode, version).unwrap()
+    }
+
+    /// The rotation and page count of `bytes` as PDFium reads them back.
+    fn reopen(bytes: &[u8]) -> (i32, i32) {
+        let library = Library::init();
+        let document = library.load_document_from_bytes(bytes, None).unwrap();
+        let rotation = document.page(0).unwrap().rotation();
+        (document.page_count(), rotation)
+    }
+
+    #[test]
+    fn a_full_save_rewrites_the_file_with_the_edit() {
+        let original = one_page_pdf();
+        let saved = rotate_and_save(&original, SaveMode::Full, None);
+        assert!(saved.starts_with(b"%PDF-1.7"), "{:?}", &saved[..16]);
+        assert!(
+            !saved.starts_with(&original),
+            "a full save rewrites the file"
+        );
+        assert_eq!(reopen(&saved), (1, 1));
+        // The source document is unchanged.
+        assert_eq!(reopen(&original), (1, 0));
+    }
+
+    #[test]
+    fn an_incremental_save_appends_to_the_original_bytes() {
+        let original = one_page_pdf();
+        let saved = rotate_and_save(&original, SaveMode::Incremental, None);
+        assert!(saved.len() > original.len());
+        assert!(
+            saved.starts_with(&original),
+            "an incremental update keeps every original byte in place"
+        );
+        assert_eq!(reopen(&saved), (1, 1));
+    }
+
+    #[test]
+    fn a_version_sets_the_file_header() {
+        for (version, header) in [(10, b"%PDF-1.0"), (14, b"%PDF-1.4"), (17, b"%PDF-1.7")] {
+            let saved = rotate_and_save(&one_page_pdf(), SaveMode::Full, Some(version));
+            assert!(saved.starts_with(header), "{version}: {:?}", &saved[..16]);
+            assert_eq!(reopen(&saved), (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_version_pdfium_cannot_write_is_refused() {
+        // PDFium writes 1.0 to 1.7 only; it would keep the original header
+        // for anything else, so the call refuses rather than ignore it.
+        let original = one_page_pdf();
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&original, None).unwrap();
+        for version in [9, 18, 20, -1] {
+            assert_eq!(
+                document.save_to_bytes(SaveMode::Full, Some(version)),
+                Err(PdfiumError::OperationFailed),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn saving_an_unchanged_document_keeps_its_pages() {
+        let original = one_page_pdf();
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&original, None).unwrap();
+        let saved = document.save_to_bytes(SaveMode::Full, None).unwrap();
+        drop(document);
+        drop(library);
+        assert_eq!(reopen(&saved), (1, 0));
     }
 }
