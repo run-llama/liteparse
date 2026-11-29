@@ -88,11 +88,11 @@ fn a_word_wider_than_the_gap_beside_a_shape_moves_below_it() {
             })
             .unwrap_or_else(|| panic!("no run {word:?}"))
     };
-    let (hi, certified) = (at("Hi"), at("Certified"));
+    let (hi, second) = (at("Hi"), at("Certified"));
     assert!(hi.0 > 520.0 && hi.1 < 136.0, "Hi at {hi:?}");
     assert!(
-        (certified.0 - 36.0).abs() < 0.1 && certified.1 > 136.0,
-        "Certified at {certified:?}"
+        (second.0 - 36.0).abs() < 0.1 && second.1 > 136.0,
+        "Certified at {second:?}"
     );
 }
 
