@@ -155,6 +155,12 @@ pub struct PdfiumBindings {
     pub FPDFPage_GenerateContent: Option<unsafe extern "C" fn(FPDF_PAGE) -> FPDF_BOOL>,
     pub FPDFPage_InsertObjectAtIndex:
         Option<unsafe extern "C" fn(FPDF_PAGE, FPDF_PAGEOBJECT, usize) -> FPDF_BOOL>,
+    pub FPDFFormObj_RemoveObject:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPageObj_TransformF:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
+    pub FPDFPageObj_TransformClipPath:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, f64, f64, f64, f64, f64, f64)>,
     /// `fpdf_save.h`: writing a document back out (see
     /// `Document::save_to_bytes`). Optional: a trimmed build without them
     /// cannot save, which a read-only parse never needs.
@@ -664,6 +670,9 @@ impl PdfiumBindings {
             FPDFPageObj_Destroy: load_fn_opt!(lib, "FPDFPageObj_Destroy"),
             FPDFPage_GenerateContent: load_fn_opt!(lib, "FPDFPage_GenerateContent"),
             FPDFPage_InsertObjectAtIndex: load_fn_opt!(lib, "FPDFPage_InsertObjectAtIndex"),
+            FPDFFormObj_RemoveObject: load_fn_opt!(lib, "FPDFFormObj_RemoveObject"),
+            FPDFPageObj_TransformF: load_fn_opt!(lib, "FPDFPageObj_TransformF"),
+            FPDFPageObj_TransformClipPath: load_fn_opt!(lib, "FPDFPageObj_TransformClipPath"),
             FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
             FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),
