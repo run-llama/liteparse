@@ -157,6 +157,9 @@ pub struct PdfiumBindings {
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
     pub FPDFPageObj_TransformClipPath:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, f64, f64, f64, f64, f64, f64)>,
+    pub FPDFPageObj_HasTransparency: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPageObj_CountMarks:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
     pub FPDFText_SetCharcodes:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const u32, usize) -> FPDF_BOOL>,
     pub FPDFText_SetPositions:
@@ -675,6 +678,8 @@ impl PdfiumBindings {
             FPDFFormObj_RemoveObject: load_fn_opt!(lib, "FPDFFormObj_RemoveObject"),
             FPDFPageObj_TransformF: load_fn_opt!(lib, "FPDFPageObj_TransformF"),
             FPDFPageObj_TransformClipPath: load_fn_opt!(lib, "FPDFPageObj_TransformClipPath"),
+            FPDFPageObj_HasTransparency: load_fn_opt!(lib, "FPDFPageObj_HasTransparency"),
+            FPDFPageObj_CountMarks: load_fn_opt!(lib, "FPDFPageObj_CountMarks"),
             FPDFText_SetCharcodes: load_fn_opt!(lib, "FPDFText_SetCharcodes"),
             FPDFText_SetPositions: load_fn_opt!(lib, "FPDFText_SetPositions"),
             FPDFPageObj_SetMatrix: load_fn_opt!(lib, "FPDFPageObj_SetMatrix"),
