@@ -1,7 +1,7 @@
 use crate::error::PdfiumError;
-use crate::ffi;
 use crate::library::Library;
 use crate::page::Page;
+use crate::{ffi, ffi_fn};
 
 /// An open PDF document.
 ///
@@ -69,97 +69,6 @@ pub struct SignatureSummary {
     pub byte_range_reaches_eof: Option<bool>,
 }
 
-/// The `fpdf_signature` entry points, resolved together. `None` when the
-/// loaded pdfium build does not export them.
-struct SignatureApi {
-    count: unsafe extern "C" fn(pdfium_sys::FPDF_DOCUMENT) -> std::os::raw::c_int,
-    object: unsafe extern "C" fn(
-        pdfium_sys::FPDF_DOCUMENT,
-        std::os::raw::c_int,
-    ) -> pdfium_sys::FPDF_SIGNATURE,
-    byte_range: unsafe extern "C" fn(
-        pdfium_sys::FPDF_SIGNATURE,
-        *mut std::os::raw::c_int,
-        std::os::raw::c_ulong,
-    ) -> std::os::raw::c_ulong,
-}
-
-impl SignatureApi {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn load() -> Option<Self> {
-        let bindings = pdfium_sys::dynamic::pdfium();
-        Some(Self {
-            count: bindings.FPDF_GetSignatureCount?,
-            object: bindings.FPDF_GetSignatureObject?,
-            byte_range: bindings.FPDFSignatureObj_GetByteRange?,
-        })
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn load() -> Option<Self> {
-        Some(Self {
-            count: pdfium_sys::FPDF_GetSignatureCount,
-            object: pdfium_sys::FPDF_GetSignatureObject,
-            byte_range: pdfium_sys::FPDFSignatureObj_GetByteRange,
-        })
-    }
-}
-
-/// The page-editing entry points [`Document::widget_appearance_copy`] needs,
-/// resolved together so a build missing any of them degrades to "no widget
-/// text" rather than failing the whole pdfium load.
-struct PageEditApi {
-    create: unsafe extern "C" fn() -> pdfium_sys::FPDF_DOCUMENT,
-    import: unsafe extern "C" fn(
-        pdfium_sys::FPDF_DOCUMENT,
-        pdfium_sys::FPDF_DOCUMENT,
-        *const std::os::raw::c_int,
-        std::os::raw::c_ulong,
-        std::os::raw::c_int,
-    ) -> pdfium_sys::FPDF_BOOL,
-    remove_object: unsafe extern "C" fn(
-        pdfium_sys::FPDF_PAGE,
-        pdfium_sys::FPDF_PAGEOBJECT,
-    ) -> pdfium_sys::FPDF_BOOL,
-    destroy_object: unsafe extern "C" fn(pdfium_sys::FPDF_PAGEOBJECT),
-    generate_content: unsafe extern "C" fn(pdfium_sys::FPDF_PAGE) -> pdfium_sys::FPDF_BOOL,
-    flatten:
-        unsafe extern "C" fn(pdfium_sys::FPDF_PAGE, std::os::raw::c_int) -> std::os::raw::c_int,
-    set_flags: unsafe extern "C" fn(
-        pdfium_sys::FPDF_ANNOTATION,
-        std::os::raw::c_int,
-    ) -> pdfium_sys::FPDF_BOOL,
-}
-
-impl PageEditApi {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn load() -> Option<Self> {
-        let bindings = pdfium_sys::dynamic::pdfium();
-        Some(Self {
-            create: bindings.FPDF_CreateNewDocument?,
-            import: bindings.FPDF_ImportPagesByIndex?,
-            remove_object: bindings.FPDFPage_RemoveObject?,
-            destroy_object: bindings.FPDFPageObj_Destroy?,
-            generate_content: bindings.FPDFPage_GenerateContent?,
-            flatten: bindings.FPDFPage_Flatten?,
-            set_flags: bindings.FPDFAnnot_SetFlags?,
-        })
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn load() -> Option<Self> {
-        Some(Self {
-            create: pdfium_sys::FPDF_CreateNewDocument,
-            import: pdfium_sys::FPDF_ImportPagesByIndex,
-            remove_object: pdfium_sys::FPDFPage_RemoveObject,
-            destroy_object: pdfium_sys::FPDFPageObj_Destroy,
-            generate_content: pdfium_sys::FPDFPage_GenerateContent,
-            flatten: pdfium_sys::FPDFPage_Flatten,
-            set_flags: pdfium_sys::FPDFAnnot_SetFlags,
-        })
-    }
-}
-
 /// How [`Document::save_to_bytes`] writes the document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveMode {
@@ -186,42 +95,6 @@ impl SaveMode {
 /// `CPDF_Creator::SetFileVersion` ignores any other value and keeps the
 /// document's own version.
 pub const WRITABLE_VERSIONS: std::ops::RangeInclusive<i32> = 10..=17;
-
-/// The `fpdf_save.h` entry points, resolved together so a build without them
-/// reports [`PdfiumError::OperationFailed`] from a save instead of failing the
-/// whole pdfium load.
-struct SaveApi {
-    save_as_copy: unsafe extern "C" fn(
-        pdfium_sys::FPDF_DOCUMENT,
-        *mut pdfium_sys::FPDF_FILEWRITE,
-        pdfium_sys::FPDF_DWORD,
-    ) -> pdfium_sys::FPDF_BOOL,
-    save_with_version: unsafe extern "C" fn(
-        pdfium_sys::FPDF_DOCUMENT,
-        *mut pdfium_sys::FPDF_FILEWRITE,
-        pdfium_sys::FPDF_DWORD,
-        std::os::raw::c_int,
-    ) -> pdfium_sys::FPDF_BOOL,
-}
-
-impl SaveApi {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn load() -> Option<Self> {
-        let bindings = pdfium_sys::dynamic::pdfium();
-        Some(Self {
-            save_as_copy: bindings.FPDF_SaveAsCopy?,
-            save_with_version: bindings.FPDF_SaveWithVersion?,
-        })
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn load() -> Option<Self> {
-        Some(Self {
-            save_as_copy: pdfium_sys::FPDF_SaveAsCopy,
-            save_with_version: pdfium_sys::FPDF_SaveWithVersion,
-        })
-    }
-}
 
 /// An `FPDF_FILEWRITE` that appends every block PDFium writes to a buffer.
 /// `#[repr(C)]` with the PDFium struct first, so the pointer PDFium passes
@@ -283,7 +156,11 @@ impl<'lib> Document<'lib> {
         if version.is_some_and(|v| !WRITABLE_VERSIONS.contains(&v)) {
             return Err(PdfiumError::OperationFailed);
         }
-        let api = SaveApi::load().ok_or(PdfiumError::OperationFailed)?;
+        let (Some(save_as_copy), Some(save_with_version)) =
+            (ffi_fn!(FPDF_SaveAsCopy), ffi_fn!(FPDF_SaveWithVersion))
+        else {
+            return Err(PdfiumError::OperationFailed);
+        };
         let mut sink = ByteSink {
             file_write: pdfium_sys::FPDF_FILEWRITE {
                 version: 1,
@@ -297,8 +174,8 @@ impl<'lib> Document<'lib> {
         // the call returns, and `write_block` only appends to that sink.
         let saved = unsafe {
             match version {
-                Some(v) => (api.save_with_version)(self.handle, file_write, mode.flags(), v),
-                None => (api.save_as_copy)(self.handle, file_write, mode.flags()),
+                Some(v) => save_with_version(self.handle, file_write, mode.flags(), v),
+                None => save_as_copy(self.handle, file_write, mode.flags()),
             }
         };
         if saved == 0 {
@@ -414,8 +291,14 @@ impl<'lib> Document<'lib> {
     /// step fails; the caller keeps the page text it already has. Load page 0 of
     /// the result fresh: a page handle open across a flatten keeps its old text.
     pub fn widget_appearance_copy(&self, index: i32) -> Option<Document<'lib>> {
-        let api = PageEditApi::load()?;
-        let handle = unsafe { (api.create)() };
+        let create_document = ffi_fn!(FPDF_CreateNewDocument)?;
+        let import_pages = ffi_fn!(FPDF_ImportPagesByIndex)?;
+        let set_annotation_flags = ffi_fn!(FPDFAnnot_SetFlags)?;
+        let flatten = ffi_fn!(FPDFPage_Flatten)?;
+        let remove_object = ffi_fn!(FPDFPage_RemoveObject)?;
+        let destroy_object = ffi_fn!(FPDFPageObj_Destroy)?;
+        let generate_content = ffi_fn!(FPDFPage_GenerateContent)?;
+        let handle = unsafe { create_document() };
         if handle.is_null() {
             return None;
         }
@@ -429,7 +312,7 @@ impl<'lib> Document<'lib> {
                 .unwrap_or_default(),
             _lib: std::marker::PhantomData,
         };
-        if unsafe { (api.import)(copy.handle, self.handle, &index, 1, 0) } == 0 {
+        if unsafe { import_pages(copy.handle, self.handle, &index, 1, 0) } == 0 {
             return None;
         }
         let page = copy.page(0).ok()?;
@@ -448,7 +331,7 @@ impl<'lib> Document<'lib> {
                 && flags & suppressed == 0;
             let ok = visible_widget
                 || unsafe {
-                    (api.set_flags)(annot, flags | pdfium_sys::FPDF_ANNOT_FLAG_HIDDEN as i32)
+                    set_annotation_flags(annot, flags | pdfium_sys::FPDF_ANNOT_FLAG_HIDDEN as i32)
                 } != 0;
             unsafe { ffi!(FPDFPage_CloseAnnot(annot)) };
             if !ok {
@@ -457,13 +340,13 @@ impl<'lib> Document<'lib> {
         }
         for object_index in (0..unsafe { ffi!(FPDFPage_CountObjects(page.handle)) }).rev() {
             let object = unsafe { ffi!(FPDFPage_GetObject(page.handle, object_index)) };
-            if object.is_null() || unsafe { (api.remove_object)(page.handle, object) } == 0 {
+            if object.is_null() || unsafe { remove_object(page.handle, object) } == 0 {
                 return None;
             }
-            unsafe { (api.destroy_object)(object) };
+            unsafe { destroy_object(object) };
         }
-        if unsafe { (api.generate_content)(page.handle) } == 0
-            || unsafe { (api.flatten)(page.handle, pdfium_sys::FLAT_NORMALDISPLAY as i32) }
+        if unsafe { generate_content(page.handle) } == 0
+            || unsafe { flatten(page.handle, pdfium_sys::FLAT_NORMALDISPLAY as i32) }
                 != pdfium_sys::FLATTEN_SUCCESS as i32
         {
             return None;
@@ -602,10 +485,14 @@ impl<'lib> Document<'lib> {
     /// rather than defaulting to "reaches EOF".
     pub fn signature_summary(&self, file_size: Option<u64>) -> SignatureSummary {
         const MAX_BYTE_RANGE_VALUES: usize = 8;
-        let Some(api) = SignatureApi::load() else {
+        let (Some(signature_count), Some(signature_object), Some(signature_byte_range)) = (
+            ffi_fn!(FPDF_GetSignatureCount),
+            ffi_fn!(FPDF_GetSignatureObject),
+            ffi_fn!(FPDFSignatureObj_GetByteRange),
+        ) else {
             return SignatureSummary::default();
         };
-        let count = unsafe { (api.count)(self.handle) }.max(0) as u32;
+        let count = unsafe { signature_count(self.handle) }.max(0) as u32;
         let Some(file_size) = file_size.filter(|_| count > 0) else {
             return SignatureSummary {
                 count: Some(count),
@@ -616,13 +503,13 @@ impl<'lib> Document<'lib> {
         let mut known = false;
         let mut reaches_eof = true;
         for index in 0..count {
-            let signature = unsafe { (api.object)(self.handle, index as i32) };
+            let signature = unsafe { signature_object(self.handle, index as i32) };
             if signature.is_null() {
                 continue;
             }
             let mut ranges = [0i32; MAX_BYTE_RANGE_VALUES];
             let len = unsafe {
-                (api.byte_range)(
+                signature_byte_range(
                     signature,
                     ranges.as_mut_ptr(),
                     ranges.len() as std::os::raw::c_ulong,

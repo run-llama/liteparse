@@ -51,3 +51,24 @@ macro_rules! ffi {
 }
 
 pub(crate) use ffi;
+
+/// An optional PDFium function: `Some(function)` when the loaded build exports
+/// it, `None` otherwise. On wasm every function is linked statically, so this
+/// is always `Some`. Resolve every function an operation needs before its
+/// first call, so a build that lacks one fails the operation before it has
+/// changed anything.
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! ffi_fn {
+    ($fn_name:ident) => {
+        pdfium_sys::dynamic::pdfium().$fn_name
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
+macro_rules! ffi_fn {
+    ($fn_name:ident) => {
+        Some(pdfium_sys::$fn_name)
+    };
+}
+
+pub(crate) use ffi_fn;
