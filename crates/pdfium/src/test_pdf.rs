@@ -36,8 +36,8 @@ pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether `text` appears in `pdf`, literally or as hex, outside streams or
-/// in any stream once inflated. Compressed bytes are not searched.
+/// Whether `text` appears in `pdf`, literally or as hex, in the file or any
+/// inflated stream.
 pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
     let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
     let needles = [

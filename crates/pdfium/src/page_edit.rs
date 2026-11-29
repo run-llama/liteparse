@@ -22,7 +22,7 @@ pub struct DetachedObject<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> DetachedObject<'doc, 'lib> {
-    /// Read access. Accessors that need a page report what they can without.
+    /// Read access; accessors that need the page return less.
     pub fn object(&self) -> PageObject<'_, 'lib> {
         PageObject::from_handle(self.handle, std::ptr::null_mut())
     }
@@ -46,9 +46,8 @@ impl Drop for DetachedObject<'_, '_> {
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// Removes top-level object `index` and returns it.
     ///
-    /// Top-level only: PDFium does not rewrite a Form XObject's stream, so a
-    /// child removed from a form would still be saved. Remove the form
-    /// instead (the first index of the child's path).
+    /// Top-level only: PDFium never rewrites a form's stream. Remove the form
+    /// (`path[0]`) instead.
     ///
     /// No handle into the page can outlive the removal:
     ///
@@ -96,8 +95,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         }
         let insert = ffi_fn!(FPDFPage_InsertObjectAtIndex).ok_or(PdfiumError::OperationFailed)?;
         let handle = object.into_handle();
-        // SAFETY: PDFium takes ownership. The checks above rule out failure;
-        // if it fails anyway, leak rather than risk a double free.
+        // SAFETY: PDFium owns the object from here, even on failure.
         if unsafe { insert(self.handle, handle, index) } == 0 {
             return Err(PdfiumError::OperationFailed);
         }
