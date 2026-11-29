@@ -133,12 +133,8 @@ pub struct PdfiumBindings {
     pub FPDFPage_GetUserUnit: Option<unsafe extern "C" fn(FPDF_PAGE) -> f32>,
     pub FPDFPage_Flatten:
         Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> std::os::raw::c_int>,
-    /// `fpdf_edit.h` / `fpdf_ppo.h` page-editing entry points, for the
-    /// object edits of `Page::remove_object`, `Page::insert_object` and
-    /// `Page::generate_content`, and for the disposable single-page copy that
-    /// yields widget-appearance text (`Document::widget_appearance_copy`).
-    /// Optional like `FPDFPage_Flatten`: a trimmed build without them cannot
-    /// edit and loses widget text, but still parses.
+    /// Page-editing functions (object edits, widget-appearance copies).
+    /// Optional: a build without them still parses.
     pub FPDF_CreateNewDocument: Option<unsafe extern "C" fn() -> FPDF_DOCUMENT>,
     pub FPDF_ImportPagesByIndex: Option<
         unsafe extern "C" fn(
