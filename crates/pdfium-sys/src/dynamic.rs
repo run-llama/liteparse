@@ -157,6 +157,9 @@ pub struct PdfiumBindings {
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
     pub FPDFPageObj_TransformClipPath:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, f64, f64, f64, f64, f64, f64)>,
+    pub FPDFPageObj_HasTransparency: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPageObj_CountMarks:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
     /// `fpdf_save.h`: writing a document back out (see
     /// `Document::save_to_bytes`). Optional: a trimmed build without them
     /// cannot save, which a read-only parse never needs.
@@ -669,6 +672,8 @@ impl PdfiumBindings {
             FPDFFormObj_RemoveObject: load_fn_opt!(lib, "FPDFFormObj_RemoveObject"),
             FPDFPageObj_TransformF: load_fn_opt!(lib, "FPDFPageObj_TransformF"),
             FPDFPageObj_TransformClipPath: load_fn_opt!(lib, "FPDFPageObj_TransformClipPath"),
+            FPDFPageObj_HasTransparency: load_fn_opt!(lib, "FPDFPageObj_HasTransparency"),
+            FPDFPageObj_CountMarks: load_fn_opt!(lib, "FPDFPageObj_CountMarks"),
             FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
             FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),

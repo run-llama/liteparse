@@ -1,7 +1,4 @@
-//! Removing and inserting a page's top-level objects.
-//!
-//! [`Page::inline_form`] moves a form's objects onto the page so each can
-//! be edited.
+//! Removing, inserting and inlining a page's top-level objects.
 //!
 //! Edits take `&mut Page`, so no [`PageObject`] or text handle can outlive
 //! an object it points to. [`Page::generate_content`] writes the edits;
@@ -14,9 +11,8 @@ use std::ops::Range;
 use crate::document::Document;
 use crate::error::PdfiumError;
 use crate::ffi_fn;
-use crate::page::{Page, SegmentKind};
-use crate::page_object::{PageObject, PageObjectKind, RawPathSegment};
-use crate::types::{Matrix, RectF};
+use crate::page::Page;
+use crate::page_object::{PageObject, PageObjectKind};
 
 /// A page object on no page, owned by the caller and freed on drop. It
 /// borrows its document, which owns the resources it draws with.
@@ -27,7 +23,7 @@ pub struct DetachedObject<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> DetachedObject<'doc, 'lib> {
-    /// Read access. Accessors that need a page report what they can without.
+    /// Read access; accessors that need the page return less.
     pub fn object(&self) -> PageObject<'_, 'lib> {
         PageObject::from_handle(self.handle, std::ptr::null_mut())
     }
@@ -51,9 +47,8 @@ impl Drop for DetachedObject<'_, '_> {
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// Removes top-level object `index` and returns it.
     ///
-    /// Top-level only: PDFium does not rewrite a Form XObject's stream, so a
-    /// child removed from a form would still be saved. Inline the form first
-    /// ([`Self::inline_form`]), or remove the whole form.
+    /// Top-level only: PDFium never rewrites a form's stream. Inline the form
+    /// ([`Self::inline_form`]) or remove it (`path[0]`) instead.
     ///
     /// No handle into the page can outlive the removal:
     ///
@@ -101,8 +96,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         }
         let insert = ffi_fn!(FPDFPage_InsertObjectAtIndex).ok_or(PdfiumError::OperationFailed)?;
         let handle = object.into_handle();
-        // SAFETY: PDFium takes ownership. The checks above rule out failure;
-        // if it fails anyway, leak rather than risk a double free.
+        // SAFETY: PDFium owns the object from here, even on failure.
         if unsafe { insert(self.handle, handle, index) } == 0 {
             return Err(PdfiumError::OperationFailed);
         }
@@ -113,16 +107,30 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// placed where the form drew them, and returns their new indices.
     /// Nested forms stay forms.
     ///
-    /// The clip around the form cannot be moved to its children, so this
-    /// fails, changing nothing, unless that clip cuts nothing (none, or
-    /// rectangles holding every child). Text clips are not visible to
-    /// PDFium's API and are dropped.
+    /// Fails, changing nothing, if the form is clipped, transparent or in
+    /// marked content (such as optional content): PDFium cannot move those
+    /// onto its children. An `/OC` entry in the form's own dictionary is not
+    /// visible through PDFium's API and is lost. After these checks only a
+    /// PDFium failure can stop it part-way, with the form removed.
     pub fn inline_form(&mut self, index: usize) -> Result<Range<usize>, PdfiumError> {
-        let (Some(remove_child), Some(transform), Some(transform_clip)) = (
+        let (
+            Some(remove_child),
+            Some(transform),
+            Some(transform_clip),
+            Some(get_clip),
+            Some(count_clip_paths),
+            Some(has_transparency),
+            Some(count_marks),
+        ) = (
             ffi_fn!(FPDFFormObj_RemoveObject),
             ffi_fn!(FPDFPageObj_TransformF),
             ffi_fn!(FPDFPageObj_TransformClipPath),
-        ) else {
+            ffi_fn!(FPDFPageObj_GetClipPath),
+            ffi_fn!(FPDFClipPath_CountPaths),
+            ffi_fn!(FPDFPageObj_HasTransparency),
+            ffi_fn!(FPDFPageObj_CountMarks),
+        )
+        else {
             return Err(PdfiumError::OperationFailed);
         };
         let form = self
@@ -130,7 +138,14 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             .filter(|object| object.kind() == PageObjectKind::Form)
             .ok_or(PdfiumError::OperationFailed)?;
         let m = form.matrix().ok_or(PdfiumError::OperationFailed)?;
-        if !clip_cuts_nothing(&form, &m) {
+        let handle = form.handle();
+        // SAFETY: `handle` is a live object on this page. A clip of text
+        // only has zero paths; no clip at all reads -1.
+        let clipped = unsafe {
+            let clip = get_clip(handle);
+            !clip.is_null() && count_clip_paths(clip) != -1
+        };
+        if clipped || unsafe { has_transparency(handle) != 0 || count_marks(handle) != 0 } {
             return Err(PdfiumError::OperationFailed);
         }
 
@@ -156,6 +171,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                 _doc: PhantomData,
             };
             // Move the child's matrix and clip from form to page space.
+            // SAFETY: `handle` is a live child we own.
             if unsafe { transform(handle, &matrix) } == 0 {
                 return Err(PdfiumError::OperationFailed);
             }
@@ -192,87 +208,6 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         }
         Ok(())
     }
-}
-
-/// Whether `form`'s clip cuts none of its children: no clip, or rectangles
-/// holding them all. `m` is the form's matrix.
-fn clip_cuts_nothing(form: &PageObject<'_, '_>, m: &Matrix) -> bool {
-    let Some(paths) = form.clip_paths() else {
-        return false;
-    };
-    if paths.is_empty() {
-        return true;
-    }
-    let drawn: Option<Vec<RectF>> = (0..form.form_object_count().unwrap_or(0))
-        .map(|index| Some(transform_rect(m, form.form_object(index)?.bounds()?)))
-        .collect();
-    let Some(drawn) = drawn else {
-        return false;
-    };
-    paths
-        .iter()
-        .all(|path| clip_rectangle(path).is_some_and(|clip| drawn.iter().all(|r| holds(&clip, r))))
-}
-
-/// The axis-aligned box around `r` mapped through `m`.
-fn transform_rect(m: &Matrix, r: RectF) -> RectF {
-    let corners = [
-        (r.left, r.bottom),
-        (r.right, r.bottom),
-        (r.left, r.top),
-        (r.right, r.top),
-    ]
-    .map(|(x, y)| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f));
-    let xs = corners.map(|(x, _)| x);
-    let ys = corners.map(|(_, y)| y);
-    RectF {
-        left: xs.into_iter().fold(f32::INFINITY, f32::min),
-        right: xs.into_iter().fold(f32::NEG_INFINITY, f32::max),
-        bottom: ys.into_iter().fold(f32::INFINITY, f32::min),
-        top: ys.into_iter().fold(f32::NEG_INFINITY, f32::max),
-    }
-}
-
-/// The rectangle a clip path draws, if it is one as `re` draws it.
-fn clip_rectangle(path: &[RawPathSegment]) -> Option<RectF> {
-    let (first, lines) = path.split_first()?;
-    if first.kind != Some(SegmentKind::MoveTo)
-        || !(3..=4).contains(&lines.len())
-        || lines.iter().any(|s| s.kind != Some(SegmentKind::LineTo))
-    {
-        return None;
-    }
-    let mut points: Vec<(f32, f32)> = path.iter().map(|s| s.point).collect::<Option<_>>()?;
-    // A fourth line may close the rectangle explicitly.
-    if points.len() == 5 && points.pop() != Some(points[0]) {
-        return None;
-    }
-    let edges_along_an_axis = (0..4).all(|i| {
-        let (p, q) = (points[i], points[(i + 1) % 4]);
-        (p.0 == q.0) != (p.1 == q.1)
-    });
-    let mut corners = points.clone();
-    corners.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
-    corners.dedup();
-    if !edges_along_an_axis || corners.len() != 4 {
-        return None;
-    }
-    let (xs, ys): (Vec<f32>, Vec<f32>) = points.into_iter().unzip();
-    Some(RectF {
-        left: xs.iter().copied().fold(f32::INFINITY, f32::min),
-        right: xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-        bottom: ys.iter().copied().fold(f32::INFINITY, f32::min),
-        top: ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-    })
-}
-
-/// Whether `outer` holds `inner`, allowing for `f32` rounding.
-fn holds(outer: &RectF, inner: &RectF) -> bool {
-    const SLACK: f32 = 0.01;
-    inner.left >= outer.left - SLACK
-        && inner.right <= outer.right + SLACK
-        && inner.bottom >= outer.bottom - SLACK
-        && inner.top <= outer.top + SLACK
 }
 
 #[cfg(test)]
@@ -490,9 +425,9 @@ mod tests {
     /// A page drawing form `/Fx`, which may draw `/Fy` (a blue square).
     fn form_pdf(page_content: &[u8], form_dict: &str, form_content: &[u8]) -> Vec<u8> {
         let objects: Vec<Vec<u8>> = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [8 0 R] /D << /OFF [8 0 R] >> >> >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Fx 6 0 R >> >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Fx 6 0 R >> /Font << /F1 5 0 R >> /ExtGState << /Half << /ca 0.5 >> >> /Properties << /Off 8 0 R >> >> >>".to_vec(),
             stream("", page_content),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
             stream(
@@ -505,6 +440,7 @@ mod tests {
                 "/Type /XObject /Subtype /Form /BBox [0 0 200 200]",
                 b"0 0 1 rg 0 0 8 8 re f",
             ),
+            b"<< /Type /OCG /Name (Off) >>".to_vec(),
         ];
         pdf(&objects)
     }
@@ -549,7 +485,7 @@ mod tests {
                 inlined: &[Path, Path],
             },
             InlineCase {
-                name: "a page-wide clip that cuts nothing",
+                name: "a page-wide clip, which PDFium drops",
                 page: b"0 0 200 100 re W n q 2 0 0 2 10 10 cm /Fx Do Q",
                 form_dict: full,
                 form: b"0 0 20 20 re f",
@@ -595,21 +531,32 @@ mod tests {
     }
 
     #[test]
-    fn a_form_whose_clip_cuts_it_is_not_inlined() {
+    fn a_form_inlining_would_change_is_not_inlined() {
         let library = Library::init();
-        for page_content in [
-            &b"q 0 0 30 30 re W n /Fx Do Q"[..],
-            b"q 0 0 m 60 0 l 0 60 l h W n /Fx Do Q",
+        let full = "/BBox [0 0 200 200]";
+        let group = "/BBox [0 0 200 200] /Group << /S /Transparency >>";
+        for (page_content, form_dict) in [
+            (&b"q 0 0 30 30 re W n /Fx Do Q"[..], full),
+            (b"q 0 0 m 60 0 l 0 60 l h W n /Fx Do Q", full),
+            // Clipped by text.
+            (b"BT /F1 40 Tf 7 Tr 0 10 Td (HI) Tj ET /Fx Do", full),
+            // A transparency group under page alpha.
+            (b"/Half gs /Fx Do", group),
+            // Hidden optional content.
+            (b"/OC /Off BDC /Fx Do EMC", full),
         ] {
-            let bytes = form_pdf(page_content, "/BBox [0 0 200 200]", b"0 0 50 50 re f");
+            let bytes = form_pdf(page_content, form_dict, b"0 0 50 50 re f 20 20 50 50 re f");
             let document = library.load_document_from_bytes(&bytes, None).unwrap();
             let mut page = document.page(0).unwrap();
             let before = pixels(&page);
+            let objects = page.object_count();
+            let form = objects - 1;
 
-            assert!(page.inline_form(0).is_err());
-            assert_eq!(page.object_count(), 1);
-            assert_eq!(page.object(0).unwrap().kind(), PageObjectKind::Form);
-            assert!(pixels(&page) == before);
+            let what = String::from_utf8_lossy(page_content);
+            assert!(page.inline_form(form).is_err(), "{what}");
+            assert_eq!(page.object_count(), objects, "{what}");
+            assert_eq!(page.object(form).unwrap().kind(), PageObjectKind::Form);
+            assert!(pixels(&page) == before, "{what}");
         }
     }
 
