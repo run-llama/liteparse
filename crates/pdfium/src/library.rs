@@ -144,13 +144,15 @@ impl Library {
     /// ```compile_fail,E0716
     /// let library = liteparse_pdfium::Library::init();
     /// let document = library.load_document_from_bytes(&vec![0u8; 8], None);
-    /// drop(document); // the bytes were freed while still borrowed
+    /// drop(document);
     /// ```
     pub fn load_document_from_bytes<'a>(
         &'a self,
         data: &'a [u8],
         password: Option<&str>,
     ) -> Result<Document<'a>, PdfiumError> {
+        // PDFium takes an `int` length.
+        let len = i32::try_from(data.len()).map_err(|_| PdfiumError::OperationFailed)?;
         let c_password = password
             .map(|p| CString::new(p).map_err(|_| PdfiumError::OperationFailed))
             .transpose()?;
@@ -158,7 +160,7 @@ impl Library {
         let handle = unsafe {
             ffi!(FPDF_LoadMemDocument(
                 data.as_ptr() as *const std::ffi::c_void,
-                data.len() as i32,
+                len,
                 c_password.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             ))
         };
