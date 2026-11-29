@@ -31,7 +31,7 @@ const DEDUP_MAX_CELLS_PER_ITEM: i64 = 64;
 /// `Document` / `Page` / `TextPage` etc. derived from it is in use.
 pub(crate) fn load_document_from_input<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
 ) -> Result<Document<'lib>, LiteParseError> {
     match input {

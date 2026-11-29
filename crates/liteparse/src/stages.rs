@@ -79,7 +79,7 @@ pub use pdfium::{Document, Library};
 /// function with the same `corrections` to see the same page geometry.
 pub fn open<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
     corrections: &[PageOrientationCorrection],
 ) -> Result<Document<'lib>, LiteParseError> {

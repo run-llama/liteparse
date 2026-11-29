@@ -300,7 +300,7 @@ impl LiteParse {
     fn open_document<'lib>(
         &self,
         lib: &'lib Library,
-        input: &PdfInput,
+        input: &'lib PdfInput,
         password: Option<&str>,
     ) -> Result<pdfium::Document<'lib>, LiteParseError> {
         stages::open(
@@ -863,6 +863,8 @@ impl LiteParse {
                     t_tin.elapsed().as_secs_f64() * 1000.0
                 ));
             }
+            // Close the documents before handing out the input they read from.
+            drop((pristine_document, document));
             #[cfg(target_arch = "wasm32")]
             let repaired_input: Option<crate::types::PdfInput> = None;
             // `lib` is dropped here, releasing the PDFium lock.

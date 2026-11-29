@@ -1,6 +1,6 @@
 use crate::error::LiteParseError;
-use crate::extract::{encode_png, load_document_from_input};
-use crate::types::{PdfInput, ScreenshotRect};
+use crate::extract::encode_png;
+use crate::types::ScreenshotRect;
 use pdfium::Library;
 use serde::Serialize;
 
@@ -271,7 +271,7 @@ struct ImageBoundsOutput {
 /// Extract image bounding boxes and print as JSON to stdout.
 pub fn image_bounds(pdf_path: &str, page_num: Option<u32>) -> Result<(), LiteParseError> {
     let lib = Library::init();
-    let document = load_document_from_input(&lib, &PdfInput::Path(pdf_path.to_string()), None)?;
+    let document = lib.load_document(pdf_path, None)?;
     let page_count = document.page_count();
 
     for page_index in 0..page_count {
