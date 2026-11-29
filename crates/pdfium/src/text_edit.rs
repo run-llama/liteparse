@@ -473,9 +473,8 @@ mod tests {
         page.generate_content().unwrap();
         drop(page);
 
-        let edited = library
-            .load_document_from_bytes(&saved(&document), None)
-            .unwrap();
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
         // The gap reads as a space.
         assert_eq!(page_text(&edited.page(0).unwrap()), "x y");
     }
