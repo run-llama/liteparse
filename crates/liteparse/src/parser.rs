@@ -2176,7 +2176,10 @@ mod tests {
             .await
             .expect("should decode and open a .doc");
         assert!(matches!(session.source, SessionSource::Office(_)));
-        assert_eq!(session.total_pages(), 2);
+        // The page count depends on the fonts installed (layout measures
+        // text with system fonts), so only require a multi-page document.
+        let total = session.total_pages();
+        assert!(total >= 2, "expected a multi-page document, got {total}");
 
         let mut numbers = Vec::new();
         while let Some(batch) = session.next_batch().await.expect("batch should parse") {
@@ -2185,6 +2188,6 @@ mod tests {
             assert!(batch.result.text.contains(char::is_alphanumeric));
             numbers.push(batch.result.pages[0].page_number);
         }
-        assert_eq!(numbers, [1, 2]);
+        assert_eq!(numbers, (1..=total as usize).collect::<Vec<_>>());
     }
 }
