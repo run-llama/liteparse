@@ -1,13 +1,7 @@
-//! Removing characters from a page's text while every other character stays
-//! exactly where it was.
+//! Removing characters from text objects, leaving the other glyphs in place.
 //!
-//! A text object usually draws a whole line or more, so removing objects
-//! ([`Page::remove_object`]) removes too much when only a word has to go.
-//! [`Page::remove_chars`] rewrites each text object that draws one of the
-//! characters in place: its glyph list becomes the glyphs that stay, each at
-//! its original position. Because the object itself is kept, so are its
-//! font, size, colours, render mode, clip, graphics state and marked
-//! content.
+//! Each object is rewritten in place, so it keeps its font, colours, clip,
+//! graphics state and marked content.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,8 +11,7 @@ use crate::page::Page;
 use crate::text_page::TextPage;
 use crate::types::Matrix;
 
-/// One glyph of a text object: its character code and its origin in the
-/// object's text space.
+/// A glyph: its code and origin in the object's text space.
 struct Glyph {
     code: u32,
     x: f64,
@@ -26,7 +19,7 @@ struct Glyph {
     remove: bool,
 }
 
-/// What [`Page::remove_chars`] does to one text object.
+/// One text object to rewrite.
 struct Rewrite {
     handle: pdfium_sys::FPDF_PAGEOBJECT,
     index: usize,
@@ -35,29 +28,14 @@ struct Rewrite {
 }
 
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
-    /// Removes the characters at `chars`, indices into the page's text
-    /// ([`Page::text`]), from the text objects that draw them, and returns
-    /// how many glyphs it removed. Every other glyph stays where it was; a
-    /// text object left with no glyphs is removed.
+    /// Removes the characters at `chars` (indices into [`Page::text`]) and
+    /// returns how many glyphs went. Other glyphs stay put; emptied objects
+    /// are removed. Generated characters are skipped, and removing any
+    /// character of a ligature removes the glyph.
     ///
-    /// Characters PDFium generated while reading the page (a space or line
-    /// break it inferred, [`TextChar::is_generated`]) are drawn by no object
-    /// and are skipped. A glyph that reads as several characters, such as an
-    /// "fi" ligature, is removed when any of them is.
-    ///
-    /// Every character must be drawn by a top-level object: one inside a
-    /// Form XObject is moved onto the page first with
-    /// [`Self::inline_form`]. Each object's glyphs must share a baseline in
-    /// its text space (any rotation works; vertical writing does not), and
-    /// its characters must be its glyphs, not `/ActualText` replacing them.
-    /// Otherwise, or when an index is out of range, this returns
-    /// [`PdfiumError::OperationFailed`] and changes nothing.
-    ///
-    /// Run [`Self::generate_content`] to write the change, and see its notes
-    /// on character and word spacing. Marked-content properties stay with
-    /// the object, so text in an `/ActualText` property is not removed.
-    ///
-    /// [`TextChar::is_generated`]: crate::TextChar::is_generated
+    /// Fails, changing nothing, for an index out of range, a character in a
+    /// form (inline it first), vertical text, or `/ActualText`.
+    /// `/ActualText` properties are kept, not edited.
     pub fn remove_chars(&mut self, chars: &[i32]) -> Result<usize, PdfiumError> {
         let (Some(set_codes), Some(set_positions), Some(set_matrix)) = (
             ffi_fn!(FPDFText_SetCharcodes),
@@ -78,7 +56,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             };
             let codes: Vec<u32> = kept.iter().map(|g| g.code).collect();
             let positions: Vec<f32> = kept[1..].iter().map(|g| (g.x - first.x) as f32).collect();
-            // The object's origin moves to its first remaining glyph.
+            // Move the origin to the first kept glyph.
             let m = rewrite.matrix;
             let (x, y) = (first.x as f32, first.y as f32);
             let matrix = pdfium_sys::FS_MATRIX {
@@ -89,9 +67,8 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                 e: m.a * x + m.c * y + m.e,
                 f: m.b * x + m.d * y + m.f,
             };
-            // SAFETY: `handle` is a text object on this page, `&mut self`
-            // rules out any other live handle into the page, and the slices
-            // outlive the calls, which copy them.
+            // SAFETY: `handle` is on this page; `&mut self` excludes other
+            // handles; the slices outlive the calls.
             let ok = unsafe {
                 set_codes(rewrite.handle, codes.as_ptr(), codes.len()) != 0
                     && (positions.is_empty()
@@ -109,8 +86,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         Ok(removed)
     }
 
-    /// Reads the glyphs of every text object that draws one of `chars`,
-    /// and checks that each can be rewritten, before anything changes.
+    /// Reads and checks every object to rewrite, before anything changes.
     fn plan_char_removal(&self, chars: &[i32]) -> Result<Vec<Rewrite>, PdfiumError> {
         let top_level: HashMap<pdfium_sys::FPDF_PAGEOBJECT, usize> = (0..self.object_count())
             .filter_map(|index| Some((self.object(index)?.handle(), index)))
@@ -155,9 +131,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             let remove = doomed.contains(&index);
             match info.char_type {
                 CHAR_GENERATED => {}
-                // A further character of the glyph before it, as some
-                // builds mark the "i" of an "fi" ligature: removing it
-                // removes the glyph.
+                // A ligature's later character: part of the previous glyph.
                 CHAR_PIECE => {
                     let glyph = rewrite
                         .glyphs
@@ -171,9 +145,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                         .and_then(|ch| ch.origin())
                         .ok_or(PdfiumError::OperationFailed)?;
                     let (x, y) = to_text_space(&rewrite.matrix, origin);
-                    // A glyph that reads as several characters (an "fi"
-                    // ligature) comes as one character each, all with the
-                    // glyph's code and origin; a repeated glyph advances.
+                    // Same code and origin as the last glyph: a ligature.
                     if let Some(glyph) = rewrite
                         .glyphs
                         .last_mut()
@@ -189,15 +161,13 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                         remove,
                     });
                 }
-                // Replacement text (`/ActualText`) or an unknown kind: the
-                // characters are not the object's glyphs.
+                // `/ActualText` or unknown: not the object's glyphs.
                 _ => return Err(PdfiumError::OperationFailed),
             }
         }
         drop(text);
 
-        // `FPDFText_SetPositions` places glyphs along the text's direction
-        // only, so every glyph must share the first one's baseline.
+        // `FPDFText_SetPositions` only moves glyphs along the baseline.
         const BASELINE_SLACK: f64 = 0.01;
         let rewrites: Vec<Rewrite> = rewrites.into_values().collect();
         let horizontal = rewrites.iter().all(|rewrite| {
@@ -214,16 +184,14 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     }
 }
 
-/// `CPDF_TextPage::CharType` values in `FPDF_CHARINFO_LP::char_type`
-/// (`fpdf_text.h`).
+/// `FPDF_CHARINFO_LP::char_type` values (`fpdf_text.h`).
 const CHAR_NORMAL: i32 = 0;
 const CHAR_GENERATED: i32 = 1;
 const CHAR_NOT_UNICODE: i32 = 2;
 const CHAR_HYPHEN: i32 = 3;
 const CHAR_PIECE: i32 = 4;
 
-/// One record per character of `text`, `None` when the loaded pdfium build
-/// lacks `FPDFText_GetCharInfoBatch`.
+/// One record per character; `None` without `FPDFText_GetCharInfoBatch`.
 fn char_infos(text: &TextPage<'_, '_>) -> Option<Vec<pdfium_sys::FPDF_CHARINFO_LP>> {
     let count = usize::try_from(text.char_count()).ok()?;
     let mut infos = vec![pdfium_sys::FPDF_CHARINFO_LP::default(); count];
@@ -238,8 +206,7 @@ fn char_infos(text: &TextPage<'_, '_>) -> Option<Vec<pdfium_sys::FPDF_CHARINFO_L
     Some(infos)
 }
 
-/// `point`, in the space `m` maps to, taken back to the space it maps from.
-/// `m` must be invertible.
+/// `point` mapped through the inverse of `m`, which must be invertible.
 fn to_text_space(m: &Matrix, (x, y): (f64, f64)) -> (f64, f64) {
     let [a, b, c, d, e, f] = [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::from);
     let det = a * d - b * c;
@@ -253,8 +220,7 @@ mod tests {
     use crate::types::RectF;
     use crate::{Document, Library, Page, SaveMode};
 
-    /// A 200 × 100 page drawing `content` with Helvetica as `/F1`; the font
-    /// has a ToUnicode map when `to_unicode` is given.
+    /// A 200 × 100 page drawing `content` in Helvetica (`/F1`).
     fn text_pdf(content: &[u8], to_unicode: Option<&[u8]>) -> Vec<u8> {
         let mut objects: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -312,9 +278,8 @@ mod tests {
             .collect()
     }
 
-    /// Checks `after` against `before`: pixels near a removed glyph and not
-    /// near a kept one are blank, and every pixel away from removed glyphs
-    /// is unchanged. Where a removed and a kept glyph meet, either may hold.
+    /// Pixels near removed glyphs are blank and all others unchanged;
+    /// overlaps with kept glyphs are not checked.
     fn assert_only_removed_glyphs_vanish(
         before: &Render,
         after: &Render,
@@ -368,8 +333,7 @@ mod tests {
         text.get_text(0, text.char_count())
     }
 
-    /// The indices of `word` in the page's text, and the loose boxes of
-    /// those characters and of every other drawn character.
+    /// `word`'s char indices, and the boxes of removed and kept characters.
     fn locate(page: &Page<'_, '_>, word: &str) -> (Vec<i32>, Vec<RectF>, Vec<RectF>) {
         let text = page.text().unwrap();
         let all = text.get_text(0, text.char_count());
@@ -395,8 +359,7 @@ mod tests {
 
     #[test]
     fn removed_characters_vanish_and_the_rest_stay_in_place() {
-        // Each case: what it shows, the page content, the word removed, and
-        // text that must still be read around it.
+        // (name, content, word removed, text that must remain)
         let cases: [(&str, &[u8], &str, &[&str]); 10] = [
             (
                 "the last word",
@@ -484,9 +447,8 @@ mod tests {
                 still_there.iter().all(|kept| text.contains(kept)) && !text.contains(word.trim()),
                 "{name}: {text:?}"
             );
-            // The word is nowhere in the saved file. (It must not occur in
-            // the file apart from the page's text, as "el" does in
-            // `/Helvetica` and "lo" in `/Catalog`, or this proves nothing.)
+            // Words must not occur elsewhere in the file (e.g. "lo" in
+            // `/Catalog`), or this proves nothing.
             assert!(!mentions(&saved, word.trim()), "{name}: in the saved file");
             let emptied = usize::from(name == "a whole object");
             assert_eq!(page.object_count(), objects - emptied, "{name}");
@@ -506,7 +468,7 @@ mod tests {
         let mut page = document.page(0).unwrap();
         assert_eq!(page_text(&page), "xfiy");
 
-        // Index 2 is the "i": a further character of the "fi" glyph.
+        // Index 2 is the "i" of "fi".
         assert_eq!(page.remove_chars(&[2]).unwrap(), 1);
         page.generate_content().unwrap();
         drop(page);
@@ -514,7 +476,7 @@ mod tests {
         let edited = library
             .load_document_from_bytes(&saved(&document), None)
             .unwrap();
-        // The text page reads the gap the glyph left as a space.
+        // The gap reads as a space.
         assert_eq!(page_text(&edited.page(0).unwrap()), "x y");
     }
 
@@ -542,7 +504,7 @@ mod tests {
         let inner = text.find("Inner").unwrap() as i32;
         let count = page.text().unwrap().char_count();
 
-        // A character inside a form, mixed with one that could go.
+        // A character inside a form.
         assert!(page.remove_chars(&[0, inner]).is_err());
         // Out of range.
         assert!(page.remove_chars(&[count]).is_err());
