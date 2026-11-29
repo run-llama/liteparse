@@ -40,6 +40,42 @@ fn extent(q: &Quad) -> (f64, f64, f64, f64) {
 }
 
 /// Boxes that are clearly horizontal text lines (at least 3x wider than tall, >= 30 px).
+/// A quad's axis-aligned bounds: (x0, y0, x1, y1).
+pub fn bounds(q: &Quad) -> (f32, f32, f32, f32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for p in q {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Boxes at least `ratio` times the median box height: headlines and mastheads among body lines.
+pub fn large_lines(boxes: &[Quad], ratio: f32) -> Vec<Quad> {
+    let h = |q: &Quad| {
+        let (_, y0, _, y1) = bounds(q);
+        y1 - y0
+    };
+    let mut hs: Vec<f32> = boxes.iter().map(h).collect();
+    if hs.is_empty() {
+        return Vec::new();
+    }
+    hs.sort_by(f32::total_cmp);
+    let med = hs[hs.len() / 2];
+    boxes
+        .iter()
+        .filter(|q| h(q) >= ratio * med)
+        .copied()
+        .collect()
+}
+
 pub fn long_lines(boxes: &[Quad]) -> usize {
     boxes
         .iter()
@@ -738,6 +774,18 @@ pub fn is_junk(text: &str, conf: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_lines_picks_headlines_among_body_lines() {
+        let q = |y: f32, h: f32| [[0.0, y], [500.0, y], [500.0, y + h], [0.0, y + h]];
+        let mut boxes: Vec<Quad> = (0..20).map(|i| q(100.0 + 30.0 * i as f32, 20.0)).collect();
+        boxes.push(q(0.0, 80.0)); // a headline 4x the body height
+        boxes.push(q(900.0, 40.0)); // a subhead 2x: stays with the tiles
+        let large = large_lines(&boxes, 2.5);
+        assert_eq!(large.len(), 1);
+        assert_eq!(bounds(&large[0]), (0.0, 0.0, 500.0, 80.0));
+        assert!(large_lines(&[], 2.5).is_empty());
+    }
+
     use super::*;
 
     #[test]

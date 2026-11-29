@@ -88,6 +88,12 @@ const DET_ADAPTIVE: Option<det::Adaptive> = Some(det::Adaptive {
 #[cfg(target_arch = "wasm32")]
 const DET_ADAPTIVE: Option<det::Adaptive> = None;
 
+/// A tiled page's first-pass line at least this many times the page's median line height is also
+/// read once at page scale (`OcriaEngine::with_large_lines`).
+const TILE_LARGE_LINE: f32 = 2.5;
+/// Least height, as a share of a large line's box, of a tile reading it replaces.
+const LARGE_PIECE_H: f32 = 0.4;
+
 /// Pipeline switches and thresholds. The defaults are the benchmarked configuration.
 #[derive(Clone, Debug)]
 pub struct OcriaOptions {
@@ -420,7 +426,7 @@ impl OcriaEngine {
             && let Some(t) = self.opts.tiles
             && self.det.dense_large_page(&img0, &first)
         {
-            return self.run_tiled(&img0, t);
+            return self.run_tiled(&img0, t, &first.0);
         }
         self.run_image_in(&img0, false, Some(first))
     }
@@ -431,7 +437,15 @@ impl OcriaEngine {
     /// half the overlap on every side it shares with another tile, so the cores partition the page.
     /// A line one tile sees whole and its neighbour sees cut has two different centres, so both
     /// can pass; [`page::dedup_tiled`] keeps one.
-    fn run_tiled(&self, img: &Img, t: Tiling) -> Result<Vec<OcrResult>, OcriaError> {
+    /// `first`: the whole page's first-pass boxes. Its large lines (headlines, mastheads) are
+    /// wider than the tile overlap and come back cut from the tiles, so they are also read once
+    /// at page scale ([`Self::with_large_lines`]).
+    fn run_tiled(
+        &self,
+        img: &Img,
+        t: Tiling,
+        first: &[Quad],
+    ) -> Result<Vec<OcrResult>, OcriaError> {
         let xs = page::tile_starts(img.w, t.size, t.overlap);
         let ys = page::tile_starts(img.h, t.size, t.overlap);
         // (result, whether it touches an edge its tile shares with another tile: maybe cut)
@@ -463,11 +477,81 @@ impl OcriaEngine {
             }
         }
         let mut out = page::dedup_tiled(out);
+        let large = page::large_lines(first, TILE_LARGE_LINE);
+        if !large.is_empty() {
+            out = self.with_large_lines(img, out, &large)?;
+        }
         out.sort_by(|a, b| {
             a.bbox[1]
                 .total_cmp(&b.bbox[1])
                 .then(a.bbox[0].total_cmp(&b.bbox[0]))
         });
+        Ok(out)
+    }
+
+    /// Read `large` (page-scale boxes of a tiled page) once on the whole page, and let each reading
+    /// replace the tile readings of its pieces (centred in its box, at least [`LARGE_PIECE_H`] of
+    /// its height) when it reads at least as confidently as they
+    /// do, by character-weighted confidence. A large box that is really a few body lines run
+    /// together, or a picture, reads worse than its tiles and changes nothing.
+    fn with_large_lines(
+        &self,
+        img: &Img,
+        mut out: Vec<OcrResult>,
+        large: &[Quad],
+    ) -> Result<Vec<OcrResult>, OcriaError> {
+        let (reads, flip, _) = self.read(img, large, None)?;
+        if flip {
+            // the tiles read upright: a page-scale vote for upside down is not to be trusted here
+            return Ok(out);
+        }
+        for (quad, (text, conf, spans)) in large.iter().zip(reads) {
+            if text.trim().is_empty() || (self.opts.junk && page::is_junk(&text, conf)) {
+                continue;
+            }
+            let pts = if self.opts.orient {
+                page::reading_frame(quad, false, false, img.w)
+            } else {
+                *quad
+            };
+            let (x0, y0, x1, y1) = page::bounds(&pts);
+            // a tile reading of a piece of this line: centred in its box and of its type size (a
+            // smaller line the box also covers, such as a date line under a masthead, stays)
+            let inside = |r: &OcrResult| {
+                let (gx, gy) = ((r.bbox[0] + r.bbox[2]) / 2.0, (r.bbox[1] + r.bbox[3]) / 2.0);
+                x0 <= gx
+                    && gx <= x1
+                    && y0 <= gy
+                    && gy <= y1
+                    && r.bbox[3] - r.bbox[1] >= LARGE_PIECE_H * (y1 - y0)
+            };
+            let (mut num, mut den) = (0f32, 0f32);
+            for r in out.iter().filter(|r| inside(r)) {
+                let n = r.text.trim().chars().count() as f32;
+                num += r.confidence * n;
+                den += n;
+            }
+            if den > 0.0 && conf < num / den {
+                continue;
+            }
+            out.retain(|r| !inside(r));
+            let upright = pts[1][0] > pts[0][0]
+                && (pts[1][1] - pts[0][1]).abs() < 0.2 * (pts[1][0] - pts[0][0]);
+            let words = if upright {
+                word_boxes(&text, &spans, &pts)
+            } else {
+                Vec::new()
+            };
+            out.push(OcrResult {
+                text,
+                bbox: [x0.trunc(), y0.trunc(), x1.trunc(), y1.trunc()],
+                confidence: conf,
+                polygon: Some(pts),
+                words,
+                rotation: None,
+                faint: false,
+            });
+        }
         Ok(out)
     }
 
