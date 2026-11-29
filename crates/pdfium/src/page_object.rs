@@ -96,10 +96,8 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         (!handle.is_null()).then(|| PageObject::from_handle(handle, self.handle))
     }
 
-    /// The object at `path`. `path[0]` indexes the page's top-level objects;
-    /// each later index picks a child of the Form XObject reached so far
-    /// ([`PageObject::form_object`]). `None` for an empty path, an index out
-    /// of range, or a path that continues below an object that is not a form.
+    /// The object at `path`: a top-level index, then a child index for each
+    /// Form XObject below it. `None` if the path leads nowhere.
     pub fn object_at(&self, path: &[usize]) -> Option<PageObject<'_, 'lib>> {
         let (&first, rest) = path.split_first()?;
         rest.iter().try_fold(self.object(first)?, |object, &index| {
@@ -107,11 +105,8 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         })
     }
 
-    /// The path ([`Self::object_at`]) of every object on the page, Form
-    /// XObject children included, keyed by [`PageObject::id`]. Build it once
-    /// to resolve many ids, such as [`TextChar::object_id`] for each character
-    /// of a match. Removing or inserting an object shifts the paths after it,
-    /// so build the map again after an edit.
+    /// Every object's path ([`Self::object_at`]), keyed by [`PageObject::id`]
+    /// (e.g. [`TextChar::object_id`]). Stale after an edit.
     ///
     /// [`TextChar::object_id`]: crate::TextChar::object_id
     pub fn object_paths(&self) -> HashMap<usize, Vec<usize>> {
@@ -134,8 +129,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
 }
 
 impl<'page, 'lib> PageObject<'page, 'lib> {
-    /// A view of `handle`. `page` is the page it is on, or null for an object
-    /// on no page.
+    /// `page` may be null for an object on no page.
     pub(crate) fn from_handle(
         handle: pdfium_sys::FPDF_PAGEOBJECT,
         page: pdfium_sys::FPDF_PAGE,

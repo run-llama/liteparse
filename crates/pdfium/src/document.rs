@@ -322,7 +322,6 @@ impl<'lib> Document<'lib> {
             }
         }
         for object_index in (0..page.object_count()).rev() {
-            // Dropping the detached object frees it.
             page.remove_object(object_index).ok()?;
         }
         page.generate_content().ok()?;
