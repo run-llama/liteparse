@@ -149,6 +149,12 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// into its content stream (`FPDFPage_GenerateContent`). Run it before
     /// saving the document or closing the page, or the edits are lost.
     ///
+    /// PDFium rewrites only the objects an edit touched, such as an inserted
+    /// object. In the pinned release it writes a rewritten text object
+    /// without its character and word spacing (`Tc`, `Tw`) while spacing
+    /// its glyphs as if they were still set, so text drawn with either
+    /// comes out tighter in the saved file than on the page in memory.
+    ///
     /// Returns [`PdfiumError::OperationFailed`] when PDFium fails or the
     /// loaded pdfium build does not export the function.
     pub fn generate_content(&self) -> Result<(), PdfiumError> {
@@ -163,7 +169,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_pdf::{pdf, stream};
+    use crate::test_pdf::{mentions, pdf, stream};
     use crate::{Document, Library, PageObjectKind, SaveMode};
 
     /// Two pages. Page 0 draws, in content order: the text "Keep", the text
@@ -273,7 +279,11 @@ mod tests {
         let text = page_text(&edited, 0);
         assert!(text.contains("Keep") && text.contains("Inner"), "{text:?}");
         assert!(!text.contains("Secret"), "{text:?}");
-        assert!(!String::from_utf8_lossy(&saved(&edited)).contains("Secret"));
+        // The page is regenerated: what stays is in a compressed stream, as
+        // a hex string, where `mentions` still finds it.
+        let saved = saved(&document);
+        assert!(mentions(&saved, "Keep") && mentions(&bytes, "Secret"));
+        assert!(!mentions(&saved, "Secret"));
         assert_eq!(
             kinds(&edited, 0),
             [

@@ -35,3 +35,66 @@ pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"\nendstream");
     out
 }
+
+/// Whether `text` appears anywhere in the file `pdf`: in its bytes as
+/// stored, or in any stream once inflated, written literally or as a hex
+/// string (PDFium writes the text it regenerates as hex). For checking that
+/// text a test removed is gone from a saved file, not only from what PDFium
+/// extracts.
+pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
+    let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
+    let needles = [
+        text.as_bytes().to_vec(),
+        hex.clone().into_bytes(),
+        hex.to_lowercase().into_bytes(),
+    ];
+    let mut haystacks = vec![pdf.to_vec()];
+    haystacks.extend(stream_data(pdf));
+    haystacks.iter().any(|haystack| {
+        needles.iter().any(|needle| {
+            haystack
+                .windows(needle.len())
+                .any(|w| w == needle.as_slice())
+        })
+    })
+}
+
+/// The data of every stream in `pdf`, inflated when it inflates.
+fn stream_data(pdf: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read;
+    let find = |from: usize, needle: &[u8]| {
+        pdf[from..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|at| from + at)
+    };
+    let mut streams = Vec::new();
+    let mut from = 0;
+    while let Some(keyword) = find(from, b"stream") {
+        let mut start = keyword + b"stream".len();
+        from = start;
+        if pdf[..keyword].ends_with(b"end") {
+            continue;
+        }
+        if pdf[start..].starts_with(b"\r\n") {
+            start += 2;
+        } else if pdf[start..].starts_with(b"\n") {
+            start += 1;
+        } else {
+            continue;
+        }
+        let Some(end) = find(start, b"endstream") else {
+            break;
+        };
+        let data = &pdf[start..end];
+        let mut inflated = Vec::new();
+        streams.push(
+            match flate2::read::ZlibDecoder::new(data).read_to_end(&mut inflated) {
+                Ok(_) => inflated,
+                Err(_) => data.to_vec(),
+            },
+        );
+        from = end + b"endstream".len();
+    }
+    streams
+}
