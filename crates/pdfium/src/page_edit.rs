@@ -587,9 +587,8 @@ mod tests {
             page.generate_content().unwrap();
             drop(page);
 
-            let edited = library
-                .load_document_from_bytes(&saved(&document), None)
-                .unwrap();
+            let saved = saved(&document);
+            let edited = library.load_document_from_bytes(&saved, None).unwrap();
             assert_eq!(kinds(&edited, 0), case.inlined, "{name}");
             assert!(pixels(&edited.page(0).unwrap()) == before, "{name}: saved");
         }
@@ -632,15 +631,14 @@ mod tests {
         page.generate_content().unwrap();
         drop(page);
 
-        let edited = library
-            .load_document_from_bytes(&saved(&document), None)
-            .unwrap();
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
         let text = page_text(&edited, 0);
         assert!(
             text.contains("Secret") && !text.contains("Inner"),
             "{text:?}"
         );
-        assert!(mentions(&bytes, "Inner") && !mentions(&saved(&document), "Inner"));
+        assert!(mentions(&bytes, "Inner") && !mentions(&saved, "Inner"));
         assert_eq!(
             kinds(&edited, 0),
             [
