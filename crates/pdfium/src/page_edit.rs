@@ -224,14 +224,12 @@ mod tests {
         page.generate_content().unwrap();
         drop(page);
 
-        let edited = library
-            .load_document_from_bytes(&saved(&document), None)
-            .unwrap();
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
         let text = page_text(&edited, 0);
         assert!(text.contains("Keep") && text.contains("Inner"), "{text:?}");
         assert!(!text.contains("Secret"), "{text:?}");
         // Kept text is now compressed hex; `mentions` must still see it.
-        let saved = saved(&document);
         assert!(mentions(&saved, "Keep") && mentions(&bytes, "Secret"));
         assert!(!mentions(&saved, "Secret"));
         assert_eq!(
@@ -259,9 +257,8 @@ mod tests {
         page.generate_content().unwrap();
         drop(page);
 
-        let edited = library
-            .load_document_from_bytes(&saved(&document), None)
-            .unwrap();
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
         let text = page_text(&edited, 0);
         assert!(text.contains("Secret"), "{text:?}");
         assert!(!text.contains("Inner"), "{text:?}");
@@ -290,9 +287,8 @@ mod tests {
         page.generate_content().unwrap();
         drop(page);
 
-        let edited = library
-            .load_document_from_bytes(&saved(&document), None)
-            .unwrap();
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
         assert_eq!(page_text(&edited, 0), original_text);
         assert_eq!(kinds(&edited, 0), original_kinds);
     }
@@ -311,9 +307,8 @@ mod tests {
         to.generate_content().unwrap();
         drop((from, to));
 
-        let edited = library
-            .load_document_from_bytes(&saved(&document), None)
-            .unwrap();
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
         assert!(!page_text(&edited, 0).contains("Secret"));
         assert_eq!(page_text(&edited, 1), "Secret");
     }
