@@ -29,6 +29,12 @@ pub struct NetConfig {
     /// image branch (tablenet.py ImgBranch): CNN channels and cross-attention layers
     #[serde(default)]
     pub img: Option<ImgCfg>,
+    /// 2D relative pair-geometry attention bias injected into every encoder layer
+    #[serde(default)]
+    pub pair_bias: bool,
+    /// Evoformer-lite triangular multiplicative pair refinement over pair logits + geometry
+    #[serde(default)]
+    pub pair_ref: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -335,6 +341,124 @@ fn bilinear(m: &[f32], h: usize, w: usize, full_h: usize, full_w: usize, fx: f32
         + at(y0 + 1.0, x0 + 1.0) * ax * ay
 }
 
+struct TriPairBlock {
+    norm1: LayerNorm,
+    proj_a: Linear,
+    proj_b: Linear,
+    norm_t: LayerNorm,
+    out_proj: Linear,
+    out_gate: Linear,
+    norm2: LayerNorm,
+    mlp0: Linear,
+    mlp2: Linear,
+}
+
+impl TriPairBlock {
+    fn forward(&self, z: &mut [f32], n: usize) {
+        let nn = n * n;
+        let cz = self.norm1.g.len();
+        let h = self.norm1.forward(z, nn);
+        let ab_a = self.proj_a.forward(&h, nn);
+        let ab_b = self.proj_b.forward(&h, nn);
+        let mut a_ch = vec![0f32; cz * nn];
+        let mut b_ch = vec![0f32; cz * nn];
+        for idx in 0..nn {
+            let ra = &ab_a[idx * 2 * cz..(idx + 1) * 2 * cz];
+            let rb = &ab_b[idx * 2 * cz..(idx + 1) * 2 * cz];
+            for c in 0..cz {
+                let sa = 1.0 / (1.0 + (-ra[cz + c]).exp());
+                let sb = 1.0 / (1.0 + (-rb[cz + c]).exp());
+                a_ch[c * nn + idx] = ra[c] * sa;
+                b_ch[c * nn + idx] = rb[c] * sb;
+            }
+        }
+        let inv_scale = 1.0 / (n.max(1) as f32).sqrt();
+        let mut t_ch = vec![0f32; cz * nn];
+        for c in 0..cz {
+            // t_c = (a_c @ b_c^T) / sqrt(n), all [n, n]
+            // SAFETY: each channel slice holds n * n elements
+            unsafe {
+                gemm(
+                    n,
+                    n,
+                    n,
+                    inv_scale,
+                    a_ch.as_ptr().add(c * nn),
+                    n as isize,
+                    1,
+                    b_ch.as_ptr().add(c * nn),
+                    1,
+                    n as isize,
+                    0.0,
+                    t_ch.as_mut_ptr().add(c * nn),
+                    n as isize,
+                    1,
+                );
+            }
+        }
+        let mut t = vec![0f32; nn * cz];
+        for idx in 0..nn {
+            for c in 0..cz {
+                t[idx * cz + c] = t_ch[c * nn + idx];
+            }
+        }
+        let t = self.norm_t.forward(&t, nn);
+        let out = self.out_proj.forward(&t, nn);
+        let gate = self.out_gate.forward(&h, nn);
+        for ((zv, ov), gv) in z.iter_mut().zip(out).zip(gate) {
+            *zv += ov / (1.0 + (-gv).exp());
+        }
+        let h2 = self.norm2.forward(z, nn);
+        let mut m = self.mlp0.forward(&h2, nn);
+        for v in m.iter_mut() {
+            *v = v.max(0.0);
+        }
+        let m = self.mlp2.forward(&m, nn);
+        for (zv, mv) in z.iter_mut().zip(m) {
+            *zv += mv;
+        }
+    }
+}
+
+struct PairRefiner {
+    inp0: Linear,
+    inp1: LayerNorm,
+    blocks: Vec<TriPairBlock>,
+    norm: LayerNorm,
+    out: Linear,
+}
+
+impl PairRefiner {
+    fn refine(&self, pair: &mut [f32], geo_all: &[f32], n: usize, np: usize, ng: usize) {
+        let nn = n * n;
+        let dim = np + ng;
+        let mut cat = vec![0f32; nn * dim];
+        for idx in 0..nn {
+            let dst = &mut cat[idx * dim..(idx + 1) * dim];
+            for p in 0..np {
+                dst[p] = pair[p * nn + idx];
+            }
+            dst[np..dim].copy_from_slice(&geo_all[idx * ng..(idx + 1) * ng]);
+        }
+        let z0 = self.inp0.forward(&cat, nn);
+        let mut z = self.inp1.forward(&z0, nn);
+        for blk in &self.blocks {
+            blk.forward(&mut z, n);
+        }
+        let zn = self.norm.forward(&z, nn);
+        let dp = self.out.forward(&zn, nn); // [nn, np]
+        for p in 0..np {
+            for i in 0..n {
+                for j in 0..n {
+                    let a = dp[(i * n + j) * np + p];
+                    let b = dp[(j * n + i) * np + p];
+                    pair[(p * n + i) * n + j] += 0.5 * (a + b);
+                }
+            }
+        }
+    }
+}
+
 pub struct TableNet {
     pub cfg: NetConfig,
     pub feat_dim: usize,
@@ -346,6 +470,10 @@ pub struct TableNet {
     pair_geo: Linear,
     /// block class head (layout models)
     cls: Option<Linear>,
+    /// 2D pair-geometry attention bias MLP: (attn_geo.0, attn_geo.2)
+    attn_geo: Option<(Linear, Linear)>,
+    /// Evoformer-lite triangular pair refiner
+    pair_ref: Option<PairRefiner>,
     img: Option<ImgBranch>,
     /// The same model exported to ONNX, run through ONNX Runtime when the model package ships it
     /// (see [`TableNet::attach_onnx`]); `forward` falls back to the Rust implementation otherwise.
@@ -478,6 +606,46 @@ impl TableNet {
         } else {
             None
         };
+        let attn_geo = if header.cfg.pair_bias {
+            Some((t.linear("attn_geo.0")?, t.linear("attn_geo.2")?))
+        } else {
+            None
+        };
+        let pair_ref = if header.cfg.pair_ref {
+            let inp0 = t.linear("pair_ref.inp.0")?;
+            let inp1 = t.norm("pair_ref.inp.1")?;
+            let mut blocks = Vec::new();
+            let mut b = 0;
+            while t
+                .0
+                .contains_key(&format!("pair_ref.blocks.{b}.norm1.weight"))
+            {
+                let p = format!("pair_ref.blocks.{b}");
+                blocks.push(TriPairBlock {
+                    norm1: t.norm(&format!("{p}.norm1"))?,
+                    proj_a: t.linear(&format!("{p}.proj_a"))?,
+                    proj_b: t.linear(&format!("{p}.proj_b"))?,
+                    norm_t: t.norm(&format!("{p}.norm_t"))?,
+                    out_proj: t.linear(&format!("{p}.out_proj"))?,
+                    out_gate: t.linear(&format!("{p}.out_gate"))?,
+                    norm2: t.norm(&format!("{p}.norm2"))?,
+                    mlp0: t.linear(&format!("{p}.mlp.0"))?,
+                    mlp2: t.linear(&format!("{p}.mlp.2"))?,
+                });
+                b += 1;
+            }
+            let norm = t.norm("pair_ref.norm")?;
+            let out = t.linear("pair_ref.out")?;
+            Some(PairRefiner {
+                inp0,
+                inp1,
+                blocks,
+                norm,
+                out,
+            })
+        } else {
+            None
+        };
         let mut layers = Vec::new();
         for l in 0..header.cfg.layers {
             let p = format!("enc.layers.{l}");
@@ -552,6 +720,8 @@ impl TableNet {
             qk,
             pair_geo,
             cls,
+            attn_geo,
+            pair_ref,
             img,
             #[cfg(feature = "ocria-nano")]
             onnx: None,
@@ -582,7 +752,7 @@ impl TableNet {
     }
 
     /// Self-attention block (pre-norm input `h`), returns the attention output [n, d].
-    fn attention(&self, l: &Layer, h: &[f32], n: usize) -> Vec<f32> {
+    fn attention(&self, l: &Layer, h: &[f32], n: usize, bias: Option<&[f32]>) -> Vec<f32> {
         let d = self.cfg.d;
         let heads = self.cfg.heads;
         let hd = d / heads;
@@ -610,6 +780,12 @@ impl TableNet {
                     n as isize,
                     1,
                 );
+            }
+            if let Some(b) = bias {
+                let bh = &b[hh * n * n..(hh + 1) * n * n];
+                for (s, &bv) in scores.iter_mut().zip(bh) {
+                    *s += bv;
+                }
             }
             for row in scores.chunks_exact_mut(n) {
                 let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -677,6 +853,8 @@ impl TableNet {
             qk: Linear::empty(),
             pair_geo: Linear::empty(),
             cls: None,
+            attn_geo: None,
+            pair_ref: None,
             img: None,
             onnx: Some(OnnxBackend {
                 path: model.to_path_buf(),
@@ -947,9 +1125,50 @@ impl TableNet {
         }
         let xa = self.img.as_ref().map_or(0, |ib| ib.attn.len());
         let nl = self.layers.len();
+        let n_heads = self.cfg.heads;
+        let ng = self.pair_geo.n_in;
+        let geo_all: Option<Vec<f32>> = if self.attn_geo.is_some() || self.pair_ref.is_some() {
+            let nn = n * n;
+            let mut ga = vec![0f32; nn * ng];
+            for i in 0..n {
+                for j in 0..n {
+                    self.pair_geometry(
+                        feats,
+                        pairf,
+                        n,
+                        i,
+                        j,
+                        &mut ga[(i * n + j) * ng..(i * n + j + 1) * ng],
+                    );
+                }
+            }
+            Some(ga)
+        } else {
+            None
+        };
+        let attn_bias: Option<Vec<f32>> = self.attn_geo.as_ref().map(|(ag0, ag2)| {
+            let nn = n * n;
+            let mut h0 = ag0.forward(geo_all.as_deref().unwrap(), nn);
+            for v in h0.iter_mut() {
+                *v = v.max(0.0);
+            }
+            let raw = ag2.forward(&h0, nn); // [nn, nl * n_heads]
+            let lh = nl * n_heads;
+            let mut out = vec![0f32; lh * nn];
+            for idx in 0..nn {
+                let row = &raw[idx * lh..(idx + 1) * lh];
+                for c in 0..lh {
+                    out[c * nn + idx] = row[c];
+                }
+            }
+            out
+        });
         for (li, l) in self.layers.iter().enumerate() {
             let h = l.norm1.forward(&x, n);
-            let a = self.attention(l, &h, n);
+            let lb = attn_bias
+                .as_ref()
+                .map(|ab| &ab[li * n_heads * n * n..(li + 1) * n_heads * n * n]);
+            let a = self.attention(l, &h, n, lb);
             for (xv, av) in x.iter_mut().zip(a) {
                 *xv += av;
             }
@@ -1011,14 +1230,28 @@ impl TableNet {
             }
         }
         // + linear term over pairwise geometry
-        let ng = self.pair_geo.n_in;
-        let mut g = vec![0f32; ng];
-        for i in 0..n {
-            for j in 0..n {
-                self.pair_geometry(feats, pairf, n, i, j, &mut g);
-                for h in 0..nh {
-                    let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
-                    pair[(h * n + i) * n + j] += dot(&g, w) + self.pair_geo.b[h];
+        if let Some(ga) = geo_all.as_deref() {
+            for i in 0..n {
+                for j in 0..n {
+                    let g = &ga[(i * n + j) * ng..(i * n + j + 1) * ng];
+                    for h in 0..nh {
+                        let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
+                        pair[(h * n + i) * n + j] += dot(g, w) + self.pair_geo.b[h];
+                    }
+                }
+            }
+            if let Some(pr) = &self.pair_ref {
+                pr.refine(&mut pair, ga, n, nh, ng);
+            }
+        } else {
+            let mut g = vec![0f32; ng];
+            for i in 0..n {
+                for j in 0..n {
+                    self.pair_geometry(feats, pairf, n, i, j, &mut g);
+                    for h in 0..nh {
+                        let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
+                        pair[(h * n + i) * n + j] += dot(&g, w) + self.pair_geo.b[h];
+                    }
                 }
             }
         }
