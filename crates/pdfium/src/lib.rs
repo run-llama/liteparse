@@ -7,6 +7,7 @@ mod page;
 mod page_edit;
 mod page_object;
 mod struct_tree;
+mod text_edit;
 mod text_page;
 mod types;
 mod user_unit;
