@@ -714,6 +714,7 @@ mod tests {
             text.contains("Secret") && !text.contains("Inner"),
             "{text:?}"
         );
+        assert!(mentions(&bytes, "Inner") && !mentions(&saved(&document), "Inner"));
         assert_eq!(
             kinds(&edited, 0),
             [
