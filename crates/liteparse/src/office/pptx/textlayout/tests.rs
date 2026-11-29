@@ -241,9 +241,13 @@ fn a_missing_thai_charset_font_takes_powerpoints_thai_fallback() {
             r#"<a:p><a:r><a:rPr lang="th-TH" sz="3000"><a:latin typeface="Jasmine News" {charset}/></a:rPr><a:t>Plan</a:t></a:r></a:p>"#
         )
     };
-    let Some((thai, _)) = text_scene_with(&run(r#"charset="-34""#), &subs) else {
+    let Some((thai, fonts)) = text_scene_with(&run(r#"charset="-34""#), &subs) else {
         return;
     };
+    // The substitute must be a real installed face (not on stock Windows).
+    if !fonts.has_family("Liberation Serif") {
+        return;
+    }
     let (plain, _) = text_scene_with(&run(""), &subs).unwrap();
     assert_eq!(glyph_runs(&thai)[0].font_name, "Liberation Serif");
     assert_ne!(glyph_runs(&plain)[0].font_name, "Liberation Serif");

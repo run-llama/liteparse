@@ -1815,6 +1815,8 @@ fn shape_direction(
         // Word's own advances and kerning when the requested font is tabled.
         let table =
             crate::office::docx::metrics::word_face(fonts, &family, style.bold, style.italic);
+        let installed_fake_bold =
+            style.bold && table.is_none() && synthetic_bold_installed(&family, style.italic);
         let infos = out.glyph_infos();
         let poss = out.glyph_positions();
         let mut starts: Vec<usize> = infos.iter().map(|g| g.cluster as usize).collect();
@@ -1930,6 +1932,13 @@ fn shape_direction(
                     }
                     adv = want;
                 }
+            } else if installed_fake_bold && adv > 0.0 {
+                // The same family installed as a real font (Windows ships SimSun and
+                // Lucida Console) still has no bold face: Word widens its glyphs too.
+                let want = adv + piece.chars().count() as f64 * 0.0194 * size * style.scale;
+                let k = want / adv;
+                glyphs.iter_mut().for_each(|g| g.1 *= k);
+                adv = want;
             }
             let first = piece.chars().next().unwrap_or(' ');
             let kind = if hanging_space(first) {
@@ -1990,6 +1999,18 @@ fn shape_direction(
         }
         offsets.extend(cl.iter().map(|c| base_off + source_offset(seg_off + c)));
     }
+}
+
+/// Whether bold in `family` is emboldened by Word rather than drawn from a bold
+/// face: its Microsoft metrics have no bold style and it is not a heavy family.
+fn synthetic_bold_installed(family: &str, italic: bool) -> bool {
+    crate::office::docx::metrics::word_face_table(family, true, italic).is_some_and(|t| {
+        let name = t.family.to_lowercase();
+        !t.bold
+            && !["black", "bold", "demi", "heavy"]
+                .iter()
+                .any(|w| name.contains(w))
+    })
 }
 
 /// Segments longer than 16k characters are shaped in pieces cut after a space

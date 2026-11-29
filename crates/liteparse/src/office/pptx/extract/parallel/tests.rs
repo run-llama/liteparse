@@ -101,11 +101,14 @@ fn run(deck: &[u8], workers: u32) -> (Value, String, Vec<(String, Vec<u8>)>) {
     let input = dir.join("in.pptx");
     std::fs::write(&input, deck).unwrap();
     let out = dir.join("out");
+    // Paths go in as JSON strings: Windows paths hold backslashes.
+    let quote = |p: &std::path::Path| serde_json::to_string(&p.display().to_string()).unwrap();
     let cfg = format!(
         r#"{{"workers":{workers},"text":{{"enabled":true}},"path":{{"enabled":true}},
-        "screenshot":{{"enabled":true,"dpi":30,"outputDir":"{o}"}},
-        "pdf":{{"enabled":true,"outputPath":"{o}/doc.pdf"}}}}"#,
-        o = out.display()
+        "screenshot":{{"enabled":true,"dpi":30,"outputDir":{o}}},
+        "pdf":{{"enabled":true,"outputPath":{pdf}}}}}"#,
+        o = quote(&out),
+        pdf = quote(&out.join("doc.pdf"))
     );
     let (index, pages) = (dir.join("index.json"), dir.join("pages.jsonl"));
     run_read(
@@ -115,7 +118,9 @@ fn run(deck: &[u8], workers: u32) -> (Value, String, Vec<(String, Vec<u8>)>) {
         pages.to_str().unwrap(),
     )
     .unwrap();
-    let root = dir.display().to_string();
+    // The outputs are JSON, where the root appears escaped.
+    let root = quote(&dir);
+    let root = root.trim_matches('"').to_string();
     let mut v: Value = serde_json::from_str(
         &std::fs::read_to_string(&index)
             .unwrap()
