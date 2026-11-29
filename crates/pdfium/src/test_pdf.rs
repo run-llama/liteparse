@@ -36,11 +36,12 @@ pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether `text` appears anywhere in the file `pdf`: in its bytes as
-/// stored, or in any stream once inflated, written literally or as a hex
-/// string (PDFium writes the text it regenerates as hex). For checking that
-/// text a test removed is gone from a saved file, not only from what PDFium
-/// extracts.
+/// Whether `text` appears anywhere in the file `pdf`: outside its streams
+/// as stored, or in any stream once inflated, written literally or as a
+/// hex string (PDFium writes the text it regenerates as hex). For checking
+/// that text a test removed is gone from a saved file, not only from what
+/// PDFium extracts. Compressed bytes are never searched, where a short
+/// needle could turn up by chance.
 pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
     let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
     let needles = [
@@ -48,8 +49,13 @@ pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
         hex.clone().into_bytes(),
         hex.to_lowercase().into_bytes(),
     ];
-    let mut haystacks = vec![pdf.to_vec()];
-    haystacks.extend(stream_data(pdf));
+    let mut outside_streams = pdf.to_vec();
+    let mut haystacks = Vec::new();
+    for range in stream_ranges(pdf) {
+        haystacks.push(inflate(&pdf[range.clone()]));
+        outside_streams[range].fill(b' ');
+    }
+    haystacks.push(outside_streams);
     haystacks.iter().any(|haystack| {
         needles.iter().any(|needle| {
             haystack
@@ -59,16 +65,25 @@ pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
     })
 }
 
-/// The data of every stream in `pdf`, inflated when it inflates.
-fn stream_data(pdf: &[u8]) -> Vec<Vec<u8>> {
+/// `data` inflated, or as it is when it does not inflate.
+fn inflate(data: &[u8]) -> Vec<u8> {
     use std::io::Read;
+    let mut inflated = Vec::new();
+    match flate2::read::ZlibDecoder::new(data).read_to_end(&mut inflated) {
+        Ok(_) => inflated,
+        Err(_) => data.to_vec(),
+    }
+}
+
+/// Where the data of each stream in `pdf` lies.
+fn stream_ranges(pdf: &[u8]) -> Vec<std::ops::Range<usize>> {
     let find = |from: usize, needle: &[u8]| {
         pdf[from..]
             .windows(needle.len())
             .position(|w| w == needle)
             .map(|at| from + at)
     };
-    let mut streams = Vec::new();
+    let mut ranges = Vec::new();
     let mut from = 0;
     while let Some(keyword) = find(from, b"stream") {
         let mut start = keyword + b"stream".len();
@@ -86,15 +101,8 @@ fn stream_data(pdf: &[u8]) -> Vec<Vec<u8>> {
         let Some(end) = find(start, b"endstream") else {
             break;
         };
-        let data = &pdf[start..end];
-        let mut inflated = Vec::new();
-        streams.push(
-            match flate2::read::ZlibDecoder::new(data).read_to_end(&mut inflated) {
-                Ok(_) => inflated,
-                Err(_) => data.to_vec(),
-            },
-        );
+        ranges.push(start..end);
         from = end + b"endstream".len();
     }
-    streams
+    ranges
 }
