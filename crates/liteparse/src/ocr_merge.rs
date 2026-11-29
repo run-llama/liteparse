@@ -200,6 +200,8 @@ pub(crate) struct OcrTaskPool {
     max_workers: usize,
     engine: Arc<dyn OcrEngine>,
     language: String,
+    /// `OcrOptions::tiling` for every page this pool submits.
+    tiling: bool,
     #[cfg(not(target_arch = "wasm32"))]
     tasks: tokio::task::JoinSet<OcrTaskResult>,
     #[cfg(target_arch = "wasm32")]
@@ -217,6 +219,7 @@ impl OcrTaskPool {
             max_workers: num_workers.max(1),
             engine,
             language: language.to_string(),
+            tiling: false,
             #[cfg(not(target_arch = "wasm32"))]
             tasks: tokio::task::JoinSet::new(),
             #[cfg(target_arch = "wasm32")]
@@ -226,6 +229,12 @@ impl OcrTaskPool {
             completed: Vec::new(),
             submitted: 0,
         }
+    }
+
+    /// Ask the engine to tile large pages of dense small text (`OcrOptions::tiling`).
+    pub(crate) fn with_tiling(mut self, on: bool) -> Self {
+        self.tiling = on;
+        self
     }
 
     pub(crate) fn available_capacity(&self) -> usize {
@@ -245,6 +254,7 @@ impl OcrTaskPool {
             language: self.language.clone(),
             dpi: raster.dpi,
             request_fields: raster.request_fields.clone(),
+            tiling: self.tiling,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {

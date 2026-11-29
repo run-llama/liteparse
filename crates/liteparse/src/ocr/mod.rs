@@ -78,6 +78,9 @@ pub struct OcrOptions {
     /// `LiteParseConfig::ocr_request_fields`). The HTTP engine sends them
     /// as-is; the other engines ignore them.
     pub request_fields: std::collections::BTreeMap<String, String>,
+    /// Read large pages of dense small text in overlapping tiles (see
+    /// `LiteParseConfig::ocr_tiling`). Only ocria-nano tiles; the other engines ignore it.
+    pub tiling: bool,
 }
 
 /// On native targets, `OcrEngine` and its returned futures must be `Send` so
@@ -190,6 +193,7 @@ mod tests {
             language: "eng".into(),
             dpi: 150.0,
             request_fields: Default::default(),
+            tiling: false,
         };
         let r = engine.recognize(&[], 1, 1, &opts).await.unwrap();
         assert_eq!(r.len(), 1);

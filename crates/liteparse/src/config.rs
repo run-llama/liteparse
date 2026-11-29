@@ -72,6 +72,11 @@ pub struct LiteParseConfig {
     /// its package is installed (`lit models pull ocria-nano`), else Tesseract.
     #[serde(default)]
     pub ocr_backend: Option<OcrBackend>,
+    /// Let ocria-nano read large pages of dense small text (newspapers, gazettes) in overlapping
+    /// tiles at full resolution. Slower on those pages (about 2.5x); other pages are unaffected.
+    /// Default `false` while it is evaluated.
+    #[serde(default)]
+    pub ocr_tiling: bool,
     /// Maximum number of pages to parse.
     pub max_pages: usize,
     /// Specific pages to parse (e.g., "1-5,10,15-20"). None means all pages.
@@ -418,6 +423,7 @@ impl Default for LiteParseConfig {
             target_pages: None,
             extract_screenshots: false,
             continue_on_page_error: false,
+            ocr_tiling: false,
             dpi: None,
             output_format: OutputFormat::Json,
             preserve_very_small_text: false,

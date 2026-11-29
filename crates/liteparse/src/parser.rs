@@ -896,7 +896,8 @@ impl LiteParse {
             let ocr_input = repaired_input.as_ref().unwrap_or(validated_input);
             let mut scan_start = 0usize;
             let mut ocr_tasks =
-                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers);
+                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers)
+                    .with_tiling(self.config.ocr_tiling);
             // Deferred table-input renders: inputs before `table_next` have theirs.
             let deferred_net = table_net.filter(|_| defer_table_inputs);
             let mut table_next = 0usize;
