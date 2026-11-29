@@ -74,8 +74,7 @@ pub struct SignatureSummary {
 pub enum SaveMode {
     /// Rewrite the whole file.
     Full,
-    /// Append the changes to the original bytes as an incremental update,
-    /// which keeps existing signatures' byte ranges intact.
+    /// Append the changes to the original bytes, keeping signatures valid.
     Incremental,
     /// Rewrite the whole file without its encryption.
     RemoveSecurity,
@@ -91,14 +90,11 @@ impl SaveMode {
     }
 }
 
-/// The header versions PDFium writes: 10 (PDF 1.0) to 17 (PDF 1.7).
-/// `CPDF_Creator::SetFileVersion` ignores any other value and keeps the
-/// document's own version.
+/// Header versions PDFium can write (PDF 1.0 to 1.7); it ignores others.
 pub const WRITABLE_VERSIONS: std::ops::RangeInclusive<i32> = 10..=17;
 
-/// An `FPDF_FILEWRITE` that appends every block PDFium writes to a buffer.
-/// `#[repr(C)]` with the PDFium struct first, so the pointer PDFium passes
-/// back to `WriteBlock` is also a pointer to the whole sink.
+/// Buffers what PDFium writes. The PDFium struct comes first, so its
+/// pointer is also the sink's.
 #[repr(C)]
 struct ByteSink {
     file_write: pdfium_sys::FPDF_FILEWRITE,
@@ -115,9 +111,7 @@ unsafe extern "C" fn write_block(
         if this.is_null() || (data.is_null() && size > 0) {
             return None;
         }
-        // SAFETY: `this` is the `file_write` field of the `ByteSink` that
-        // `save_to_bytes` passed to PDFium, which is its first field under
-        // `#[repr(C)]`, and the sink outlives the save call.
+        // SAFETY: `this` is the first field of a live `ByteSink`.
         let sink = unsafe { &mut *this.cast::<ByteSink>() };
         if size > 0 {
             // SAFETY: PDFium passes `size` readable bytes at `data`.
@@ -127,7 +121,7 @@ unsafe extern "C" fn write_block(
         }
         Some(())
     };
-    // An unwinding panic must not cross into PDFium's C++ frames.
+    // A panic must not unwind into PDFium.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(append)) {
         Ok(Some(())) => 1,
         _ => 0,
@@ -135,19 +129,13 @@ unsafe extern "C" fn write_block(
 }
 
 impl<'lib> Document<'lib> {
-    /// Writes the document, with any changes made through PDFium, to a new
-    /// buffer. `version` sets the version in the file header, one of
-    /// [`WRITABLE_VERSIONS`] (`14` for PDF 1.4); `None` keeps the document's
-    /// own.
+    /// Saves the document to bytes. `version` sets the header version (`14`
+    /// for PDF 1.4) and must be in [`WRITABLE_VERSIONS`]; `None` keeps the
+    /// document's own. Page object edits are saved only once
+    /// `FPDFPage_GenerateContent` has run on their page.
     ///
-    /// Changes to a page's objects reach the file only after
-    /// `FPDFPage_GenerateContent` has run on that page.
-    ///
-    /// Returns [`PdfiumError::OperationFailed`] when `version` is outside
-    /// [`WRITABLE_VERSIONS`] (PDFium would silently keep the document's own),
-    /// when PDFium reports a failed save, when a write could not be
-    /// buffered, or when the loaded pdfium build does not export the
-    /// `fpdf_save.h` functions.
+    /// Fails on a version PDFium cannot write, a failed save, or a build
+    /// without `fpdf_save.h`.
     pub fn save_to_bytes(
         &self,
         mode: SaveMode,
@@ -169,9 +157,7 @@ impl<'lib> Document<'lib> {
             bytes: Vec::new(),
         };
         let file_write = std::ptr::addr_of_mut!(sink.file_write);
-        // SAFETY: the document is open and the `Library` lock is held for
-        // `'lib`; `file_write` points into `sink`, which lives until after
-        // the call returns, and `write_block` only appends to that sink.
+        // SAFETY: the lock is held, and `sink` outlives the call.
         let saved = unsafe {
             match version {
                 Some(v) => save_with_version(self.handle, file_write, mode.flags(), v),
@@ -336,7 +322,6 @@ impl<'lib> Document<'lib> {
             }
         }
         for object_index in (0..page.object_count()).rev() {
-            // Dropping the detached object frees it.
             page.remove_object(object_index).ok()?;
         }
         page.generate_content().ok()?;
@@ -812,8 +797,7 @@ mod tests {
 
     #[test]
     fn a_version_pdfium_cannot_write_is_refused() {
-        // PDFium writes 1.0 to 1.7 only; it would keep the original header
-        // for anything else, so the call refuses rather than ignore it.
+        // PDFium would silently keep the original header.
         let original = one_page_pdf();
         let library = Library::init();
         let document = library.load_document_from_bytes(&original, None).unwrap();

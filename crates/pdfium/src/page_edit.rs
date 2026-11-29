@@ -1,25 +1,11 @@
-//! Editing a page's content objects: removing them, inserting them, and
-//! writing the result back into the page's content stream.
+//! Removing and inserting a page's top-level objects.
 //!
-//! Edits apply to a page's top-level objects. [`Page::object_paths`] maps the
-//! ids that [`PageObject::id`] and [`TextChar::object_id`] report to paths,
-//! whose first index is the top-level object that draws them; when that is a
-//! Form XObject, [`Page::inline_form`] moves what it draws onto the page so
-//! each piece can be edited on its own.
+//! [`Page::inline_form`] moves a form's objects onto the page so each can
+//! be edited.
 //!
-//! Methods that change which objects a page holds take `&mut Page`. While one
-//! runs, no [`PageObject`], [`TextPage`] or [`TextChar`] of the page can be
-//! alive, so none can refer to an object that has been removed and freed.
-//! (PDFium also invalidates a page's text pages when one of its text objects
-//! is removed.)
-//!
-//! Edits change PDFium's model of the page. [`Page::generate_content`] writes
-//! them into the page's content stream; until it runs, a save or a fresh load
-//! of the page does not see them.
-//!
-//! [`TextChar::object_id`]: crate::TextChar::object_id
-//! [`TextChar`]: crate::TextChar
-//! [`TextPage`]: crate::TextPage
+//! Edits take `&mut Page`, so no [`PageObject`] or text handle can outlive
+//! an object it points to. [`Page::generate_content`] writes the edits;
+//! until then a save does not see them.
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -32,12 +18,8 @@ use crate::page::{Page, SegmentKind};
 use crate::page_object::{PageObject, PageObjectKind, RawPathSegment};
 use crate::types::{Matrix, RectF};
 
-/// A page object that is on no page, owned by the caller: one removed with
-/// [`Page::remove_object`]. Dropping it frees it; [`Page::insert_object`] puts
-/// it on a page of the same document.
-///
-/// It borrows its document, which owns the fonts, images and forms the object
-/// draws with, so it cannot outlive it.
+/// A page object on no page, owned by the caller and freed on drop. It
+/// borrows its document, which owns the resources it draws with.
 pub struct DetachedObject<'doc, 'lib: 'doc> {
     handle: pdfium_sys::FPDF_PAGEOBJECT,
     document: pdfium_sys::FPDF_DOCUMENT,
@@ -45,16 +27,12 @@ pub struct DetachedObject<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> DetachedObject<'doc, 'lib> {
-    /// Read access to the object: its kind, matrix, bounds and so on. An
-    /// accessor that needs the page the object is on (the colour space and bit
-    /// depth in [`PageObject::image_metadata`]) reports what PDFium can tell
-    /// without one.
+    /// Read access. Accessors that need a page report what they can without.
     pub fn object(&self) -> PageObject<'_, 'lib> {
         PageObject::from_handle(self.handle, std::ptr::null_mut())
     }
 
-    /// Hands ownership of the handle to the caller, who must pass it to PDFium
-    /// as an owner.
+    /// Gives up ownership; the caller must hand the handle to PDFium.
     fn into_handle(self) -> pdfium_sys::FPDF_PAGEOBJECT {
         ManuallyDrop::new(self).handle
     }
@@ -62,34 +40,22 @@ impl<'doc, 'lib: 'doc> DetachedObject<'doc, 'lib> {
 
 impl Drop for DetachedObject<'_, '_> {
     fn drop(&mut self) {
-        // Every constructor checked that the build exports
-        // `FPDFPageObj_Destroy`.
+        // Constructors check that `FPDFPageObj_Destroy` exists.
         if let Some(destroy) = ffi_fn!(FPDFPageObj_Destroy) {
-            // SAFETY: the object is on no page, so this is its only owner.
+            // SAFETY: we are the only owner.
             unsafe { destroy(self.handle) };
         }
     }
 }
 
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
-    /// Removes top-level object `index` from the page and returns it. The
-    /// objects after it move down one index.
+    /// Removes top-level object `index` and returns it.
     ///
-    /// Only top-level objects can be removed: PDFium can take a child out of
-    /// a Form XObject in memory, but `FPDFPage_GenerateContent` does not
-    /// rewrite the form's content stream, so the child would still be in a
-    /// saved file. To remove part of what a form draws, move its children
-    /// onto the page with [`Self::inline_form`] first; to remove all of it,
-    /// remove the form, the first index of a child's path
-    /// ([`Self::object_paths`]).
+    /// Top-level only: PDFium does not rewrite a Form XObject's stream, so a
+    /// child removed from a form would still be saved. Inline the form first
+    /// ([`Self::inline_form`]), or remove the whole form.
     ///
-    /// Returns [`PdfiumError::OperationFailed`] when there is no object at
-    /// `index`, when PDFium refuses the removal, or when the loaded pdfium
-    /// build does not export `FPDFPage_RemoveObject` and
-    /// `FPDFPageObj_Destroy`.
-    ///
-    /// A removal needs the page exclusively, so no handle into the page can
-    /// outlive the object it points to:
+    /// No handle into the page can outlive the removal:
     ///
     /// ```compile_fail,E0502
     /// fn remove_first(page: &mut liteparse_pdfium::Page<'_, '_>) {
@@ -111,8 +77,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             .object(index)
             .ok_or(PdfiumError::OperationFailed)?
             .handle();
-        // SAFETY: `object` is on this page, and `&mut self` rules out any
-        // other live handle to it.
+        // SAFETY: `object` is on this page; `&mut self` excludes other handles.
         if unsafe { remove(self.handle, object) } == 0 {
             return Err(PdfiumError::OperationFailed);
         }
@@ -123,14 +88,9 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         })
     }
 
-    /// Puts `object` on the page as top-level object `index`, shifting the
-    /// objects from `index` on; `index` equal to [`Self::object_count`]
-    /// appends it, so it draws over everything else.
-    ///
-    /// Returns [`PdfiumError::OperationFailed`] when `index` is past the end,
-    /// when `object` belongs to another document, or when the loaded pdfium
-    /// build does not export `FPDFPage_InsertObjectAtIndex`. The object is
-    /// consumed either way.
+    /// Inserts `object` as top-level object `index` (`object_count()`
+    /// appends). Fails if `index` is past the end or `object` is from
+    /// another document; the object is consumed either way.
     pub fn insert_object(
         &mut self,
         index: usize,
@@ -141,33 +101,22 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         }
         let insert = ffi_fn!(FPDFPage_InsertObjectAtIndex).ok_or(PdfiumError::OperationFailed)?;
         let handle = object.into_handle();
-        // SAFETY: PDFium takes ownership of `handle`, which nothing else owns.
-        // With the page and index checked above it cannot fail; if it did,
-        // the object is leaked rather than freed, because PDFium frees it on
-        // some failure paths and not on others.
+        // SAFETY: PDFium takes ownership. The checks above rule out failure;
+        // if it fails anyway, leak rather than risk a double free.
         if unsafe { insert(self.handle, handle, index) } == 0 {
             return Err(PdfiumError::OperationFailed);
         }
         Ok(())
     }
 
-    /// Replaces the Form XObject at top-level `index` with the objects it
-    /// draws, each moved onto the page where the form drew it, and returns
-    /// their new indices. The page looks the same, and its objects can then
-    /// be edited one by one; a nested form becomes a top-level form, which
-    /// can be inlined in turn.
+    /// Replaces the Form XObject at top-level `index` with its children,
+    /// placed where the form drew them, and returns their new indices.
+    /// Nested forms stay forms.
     ///
-    /// The form's children keep their own clips, moved with them. The clip
-    /// in force where the page draws the form belongs to the form object,
-    /// and PDFium has no call to give it to another object, so a form is
-    /// inlined only when that clip cuts nothing it draws: no clip, or
-    /// rectangles that hold every child. Otherwise, as when `index` is not
-    /// a form, this returns [`PdfiumError::OperationFailed`] and changes
-    /// nothing. PDFium does not report clipping by text (render modes 4 to
-    /// 7), so a form clipped that way is inlined unclipped.
-    ///
-    /// Inlining draws the form's content once, where it was; other places
-    /// that draw the same form keep drawing it.
+    /// The clip around the form cannot be moved to its children, so this
+    /// fails, changing nothing, unless that clip cuts nothing (none, or
+    /// rectangles holding every child). Text clips are not visible to
+    /// PDFium's API and are dropped.
     pub fn inline_form(&mut self, index: usize) -> Result<Range<usize>, PdfiumError> {
         let (Some(remove_child), Some(transform), Some(transform_clip)) = (
             ffi_fn!(FPDFFormObj_RemoveObject),
@@ -197,8 +146,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         let mut children = Vec::with_capacity(form.object().form_object_count().unwrap_or(0));
         while let Some(child) = form.object().form_object(0) {
             let handle = child.handle();
-            // SAFETY: `handle` is a child of `form`, which this call owns;
-            // once removed, the child is owned by the `DetachedObject` below.
+            // SAFETY: `handle` is a child of `form`, which we own.
             if unsafe { remove_child(form.handle, handle) } == 0 {
                 return Err(PdfiumError::OperationFailed);
             }
@@ -207,8 +155,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                 document: self.doc_handle,
                 _doc: PhantomData,
             };
-            // A child's matrix and clip are in the form's space; the form's
-            // matrix takes both to the page's.
+            // Move the child's matrix and clip from form to page space.
             if unsafe { transform(handle, &matrix) } == 0 {
                 return Err(PdfiumError::OperationFailed);
             }
@@ -232,21 +179,14 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         Ok(index..index + count)
     }
 
-    /// Writes the page's top-level objects, with every edit made to them,
-    /// into its content stream (`FPDFPage_GenerateContent`). Run it before
-    /// saving the document or closing the page, or the edits are lost.
+    /// Writes the edits into the page's content stream. Run before saving or
+    /// closing the page.
     ///
-    /// PDFium rewrites only the objects an edit touched, such as an inserted
-    /// object. In the pinned release it writes a rewritten text object
-    /// without its character and word spacing (`Tc`, `Tw`) while spacing
-    /// its glyphs as if they were still set, so text drawn with either
-    /// comes out tighter in the saved file than on the page in memory.
-    ///
-    /// Returns [`PdfiumError::OperationFailed`] when PDFium fails or the
-    /// loaded pdfium build does not export the function.
+    /// Known PDFium issue: rewritten text objects lose `Tc`/`Tw` (character
+    /// and word spacing), so such text saves tighter than it renders.
     pub fn generate_content(&self) -> Result<(), PdfiumError> {
         let generate = ffi_fn!(FPDFPage_GenerateContent).ok_or(PdfiumError::OperationFailed)?;
-        // SAFETY: the page is loaded and the `Library` lock is held for `'lib`.
+        // SAFETY: the page is loaded and the lock is held.
         if unsafe { generate(self.handle) } == 0 {
             return Err(PdfiumError::OperationFailed);
         }
@@ -254,9 +194,8 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     }
 }
 
-/// Whether the clip `form` is drawn under, which inlining cannot keep, cuts
-/// nothing the form draws: it has no clip, or each clip path is a rectangle
-/// holding the page-space bounds of every child. `m` is the form's matrix.
+/// Whether `form`'s clip cuts none of its children: no clip, or rectangles
+/// holding them all. `m` is the form's matrix.
 fn clip_cuts_nothing(form: &PageObject<'_, '_>, m: &Matrix) -> bool {
     let Some(paths) = form.clip_paths() else {
         return false;
@@ -294,9 +233,7 @@ fn transform_rect(m: &Matrix, r: RectF) -> RectF {
     }
 }
 
-/// The rectangle a clip path encloses, when it is drawn the way `re` draws
-/// one: a move and three or four lines along the axes through four distinct
-/// corners. `None` for any other shape.
+/// The rectangle a clip path draws, if it is one as `re` draws it.
 fn clip_rectangle(path: &[RawPathSegment]) -> Option<RectF> {
     let (first, lines) = path.split_first()?;
     if first.kind != Some(SegmentKind::MoveTo)
@@ -329,8 +266,7 @@ fn clip_rectangle(path: &[RawPathSegment]) -> Option<RectF> {
     })
 }
 
-/// Whether `outer` holds `inner`, allowing for the rounding of single-precision
-/// coordinates.
+/// Whether `outer` holds `inner`, allowing for `f32` rounding.
 fn holds(outer: &RectF, inner: &RectF) -> bool {
     const SLACK: f32 = 0.01;
     inner.left >= outer.left - SLACK
@@ -344,9 +280,8 @@ mod tests {
     use crate::test_pdf::{mentions, pdf, stream};
     use crate::{Document, Library, PageObjectKind, SaveMode};
 
-    /// Two pages. Page 0 draws, in content order: the text "Keep", the text
-    /// "Secret", a filled square, and a Form XObject holding the text "Inner"
-    /// and a filled square. Page 1 is empty.
+    /// Page 0: "Keep", "Secret", a square, and a form with "Inner" and a
+    /// square. Page 1 is empty.
     fn edit_pdf() -> Vec<u8> {
         let font = b"/Font << /F1 5 0 R >>";
         let content = b"BT /F1 12 Tf 10 50 Td (Keep) Tj ET BT /F1 12 Tf 10 20 Td (Secret) Tj ET 0 0 5 5 re f q /Fx1 Do Q";
@@ -451,8 +386,7 @@ mod tests {
         let text = page_text(&edited, 0);
         assert!(text.contains("Keep") && text.contains("Inner"), "{text:?}");
         assert!(!text.contains("Secret"), "{text:?}");
-        // The page is regenerated: what stays is in a compressed stream, as
-        // a hex string, where `mentions` still finds it.
+        // Kept text is now compressed hex; `mentions` must still see it.
         let saved = saved(&document);
         assert!(mentions(&saved, "Keep") && mentions(&bytes, "Secret"));
         assert!(!mentions(&saved, "Secret"));
@@ -558,9 +492,7 @@ mod tests {
         assert_eq!(page.object_count(), 3);
     }
 
-    /// A one-page PDF whose content is `page_content`, drawing Form XObject
-    /// `/Fx` (dictionary entries `form_dict`, content `form_content`), which
-    /// can draw form `/Fy`, a blue square.
+    /// A page drawing form `/Fx`, which may draw `/Fy` (a blue square).
     fn form_pdf(page_content: &[u8], form_dict: &str, form_content: &[u8]) -> Vec<u8> {
         let objects: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -586,8 +518,7 @@ mod tests {
         page.render(144.0).unwrap().buffer().to_vec()
     }
 
-    /// A page that draws one form, and the kinds of the objects inlining it
-    /// leaves on the page.
+    /// A page with one form, and the object kinds inlining it should leave.
     struct InlineCase {
         name: &'static str,
         page: &'static [u8],

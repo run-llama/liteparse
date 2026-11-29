@@ -36,12 +36,8 @@ pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether `text` appears anywhere in the file `pdf`: outside its streams
-/// as stored, or in any stream once inflated, written literally or as a
-/// hex string (PDFium writes the text it regenerates as hex). For checking
-/// that text a test removed is gone from a saved file, not only from what
-/// PDFium extracts. Compressed bytes are never searched, where a short
-/// needle could turn up by chance.
+/// Whether `text` appears in `pdf`, literally or as hex, outside streams or
+/// in any stream once inflated. Compressed bytes are not searched.
 pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
     let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
     let needles = [
