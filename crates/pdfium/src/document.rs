@@ -295,9 +295,6 @@ impl<'lib> Document<'lib> {
         let import_pages = ffi_fn!(FPDF_ImportPagesByIndex)?;
         let set_annotation_flags = ffi_fn!(FPDFAnnot_SetFlags)?;
         let flatten = ffi_fn!(FPDFPage_Flatten)?;
-        let remove_object = ffi_fn!(FPDFPage_RemoveObject)?;
-        let destroy_object = ffi_fn!(FPDFPageObj_Destroy)?;
-        let generate_content = ffi_fn!(FPDFPage_GenerateContent)?;
         let handle = unsafe { create_document() };
         if handle.is_null() {
             return None;
@@ -315,7 +312,7 @@ impl<'lib> Document<'lib> {
         if unsafe { import_pages(copy.handle, self.handle, &index, 1, 0) } == 0 {
             return None;
         }
-        let page = copy.page(0).ok()?;
+        let mut page = copy.page(0).ok()?;
         let annot_count = unsafe { ffi!(FPDFPage_GetAnnotCount(page.handle)) };
         for annot_index in 0..annot_count {
             let annot = unsafe { ffi!(FPDFPage_GetAnnot(page.handle, annot_index)) };
@@ -338,16 +335,13 @@ impl<'lib> Document<'lib> {
                 return None;
             }
         }
-        for object_index in (0..unsafe { ffi!(FPDFPage_CountObjects(page.handle)) }).rev() {
-            let object = unsafe { ffi!(FPDFPage_GetObject(page.handle, object_index)) };
-            if object.is_null() || unsafe { remove_object(page.handle, object) } == 0 {
-                return None;
-            }
-            unsafe { destroy_object(object) };
+        for object_index in (0..page.object_count()).rev() {
+            // Dropping the detached object frees it.
+            page.remove_object(object_index).ok()?;
         }
-        if unsafe { generate_content(page.handle) } == 0
-            || unsafe { flatten(page.handle, pdfium_sys::FLAT_NORMALDISPLAY as i32) }
-                != pdfium_sys::FLATTEN_SUCCESS as i32
+        page.generate_content().ok()?;
+        if unsafe { flatten(page.handle, pdfium_sys::FLAT_NORMALDISPLAY as i32) }
+            != pdfium_sys::FLATTEN_SUCCESS as i32
         {
             return None;
         }
