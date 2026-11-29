@@ -11,3 +11,4 @@ pdfium-sys = { package = "liteparse-pdfium-sys", version = "1.15.0", path = "../
 
 [dev-dependencies]
 blake3 = "1"
+flate2 = "1"
