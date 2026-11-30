@@ -1801,7 +1801,26 @@ fn misdecoded_ti_ligature(
     }
     let prev = at(i - 1);
     if c == '9' {
-        return prev.is_some_and(|x| x.is_lowercase());
+        if !prev.is_some_and(|x| x.is_lowercase()) {
+            return false;
+        }
+        // Hex literals and alphanumeric codes ("003d3c9f", "0076e9f4") carry lowercase hex
+        // letters around a real '9'; reject if the enclosing alphanumeric token has any other digit.
+        let has_other_digit = |step: i32| -> bool {
+            let mut k = i + step;
+            let mut n = 0;
+            while (0..char_count).contains(&k) && n < 32 {
+                match at(k) {
+                    Some(x) if x.is_ascii_digit() => return true,
+                    Some(x) if x.is_alphanumeric() => {}
+                    _ => break,
+                }
+                k += step;
+                n += 1;
+            }
+            false
+        };
+        return !has_other_digit(-1) && !has_other_digit(1);
     }
     // word-initial "ti" (":me", ":cket") follows a space; the width test below decides it
     if !prev.is_some_and(|x| x.is_lowercase() || x.is_whitespace()) {
@@ -2600,9 +2619,12 @@ fn extract_page_text_items_pass(
                 let thresh = if space_w > 0.0 {
                     // Tight setting squeezes word spaces below the font's space advance
                     // (2.3pt gaps against a 4.2pt space fused "believeIamjust"); the spaces
-                    // the page does print say how wide its word spaces really are.
+                    // the page does print say how wide its word spaces really are. Floor at
+                    // max(0.35 * space_w, 0.12 * em_vp) so condensed/overlapping spaces in
+                    // another part of the page never collapse `thresh` into intra-word kerning.
+                    let floor = (0.35 * space_w).max(0.12 * em_vp);
                     match calibrated {
-                        Some(cal) if cal < 0.7 * space_w => {
+                        Some(cal) if cal < 0.7 * space_w && cal >= floor => {
                             tight_spacing = true;
                             cal
                         }
@@ -2611,7 +2633,9 @@ fn extract_page_text_items_pass(
                 } else {
                     // No space-glyph metric: fall back to a fixed em fraction when we lack
                     // enough samples for the font.
-                    calibrated.unwrap_or(0.35 * em_vp)
+                    calibrated
+                        .map(|cal| cal.max(0.12 * em_vp))
+                        .unwrap_or(0.35 * em_vp)
                 };
                 if both_alnum && thresh > 0.0 && loose_gap > thresh {
                     seg.text.push(' ');
@@ -4389,7 +4413,19 @@ impl SegmentBuilder {
             return 5.0;
         }
         if self.text_width > 0.0 {
-            self.text_width / self.char_count as f32
+            // `text_width` is summed from `font.glyph_width(..., self.font_size)`, which is in
+            // unscaled text-space units when the font size is baked into Tm/CTM (`Tf ≈ 1.0`).
+            // Scale to viewport points using the rendered em height when it is materially larger
+            // than `font_size`, matching the viewport-space `gap` comparisons.
+            let raw = self.text_width / self.char_count as f32;
+            let em_h = self
+                .last_char_loose_height
+                .max((self.vp_bottom - self.vp_top).abs());
+            if self.font_size > 0.0 && em_h > self.font_size * 1.5 {
+                raw * (em_h / self.font_size)
+            } else {
+                raw
+            }
         } else {
             (self.vp_right - self.vp_left) / self.char_count as f32
         }
