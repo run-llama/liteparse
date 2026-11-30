@@ -72,14 +72,15 @@ pub use pdfium::{Document, Library};
 
 // ── Open ───────────────────────────────────────────────────────────────
 
-/// Open `input` and apply per-page orientation corrections.
+/// Open `input` and apply per-page orientation corrections. The document
+/// borrows `input`.
 ///
 /// `/Rotate` rewrites live in the open document only, so every reopen of the
 /// same input (extraction, OCR rounds, screenshots) must go through this
 /// function with the same `corrections` to see the same page geometry.
 pub fn open<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
     corrections: &[PageOrientationCorrection],
 ) -> Result<Document<'lib>, LiteParseError> {
