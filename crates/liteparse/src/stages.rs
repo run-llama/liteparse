@@ -279,6 +279,14 @@ impl OcrWindow {
         }
     }
 
+    /// Ask the engine to read large pages of dense small text in overlapping tiles
+    /// (`LiteParseConfig::ocr_tiling`). Off by default.
+    pub fn with_tiling(self, on: bool) -> Self {
+        Self {
+            inner: self.inner.with_tiling(on),
+        }
+    }
+
     /// How many more rasters can be submitted without waiting.
     pub fn available_capacity(&self) -> usize {
         self.inner.available_capacity()

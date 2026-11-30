@@ -58,6 +58,15 @@ pub struct Adaptive {
 
 /// The second pass is skipped unless it enlarges the detector input by at least this much.
 const ADAPTIVE_MIN_GAIN: f32 = 1.15;
+
+/// Least first-pass lines on a page read in tiles ([`Detector::dense_large_page`]).
+pub const TILE_MIN_BOXES: usize = 400;
+/// A detection pass's boxes, its resize scale and its faint candidates.
+pub type FirstPass = (Vec<Quad>, f64, Vec<Quad>);
+/// Largest median first-pass line height (pixels at the pass's scale) of a page read in tiles.
+pub const TILE_MAX_MEDIAN_H: f32 = 15.0;
+/// Least share of the page the first pass's line boxes cover on a page read in tiles.
+pub const TILE_MIN_TEXT_COVER: f32 = 0.15;
 /// Boxes lower than this at the first pass's scale are not counted as text lines when
 /// measuring the page: dot leaders and rule fragments come out 4-5 px high, the 3 pt print of
 /// a broadsheet page 10 px.
@@ -95,7 +104,22 @@ impl Detector {
     /// Line quads as [`Detector::detect`], and the faint short-token candidates of the same pass
     /// (empty without [`Detector::faint`]).
     pub fn detect_with_faint(&self, img: &Img) -> Result<(Vec<Quad>, Vec<Quad>), OcriaError> {
-        let (boxes, scale, faint) = self.detect_at(img, self.long_side)?;
+        let first = self.first_pass(img)?;
+        self.detect_with_faint_from(img, first)
+    }
+
+    /// The first detection pass at the detector's long side: boxes, the resize scale and the
+    /// faint candidates.
+    pub fn first_pass(&self, img: &Img) -> Result<FirstPass, OcriaError> {
+        self.detect_at(img, self.long_side)
+    }
+
+    /// [`Detector::detect_with_faint`] from a first pass already run on `img`.
+    pub fn detect_with_faint_from(
+        &self,
+        img: &Img,
+        (boxes, scale, faint): FirstPass,
+    ) -> Result<(Vec<Quad>, Vec<Quad>), OcriaError> {
         let Some(a) = self.adaptive else {
             return Ok((boxes, faint));
         };
@@ -116,6 +140,26 @@ impl Detector {
         Ok((merged, faint))
     }
 
+    /// Whether `img` is a large page of dense small text, which reads better in tiles
+    /// (`OcriaEngine::run_tiled`): larger than [`Adaptive`]'s second pass reaches (long side over
+    /// `max_side`), and its first pass finds at least [`TILE_MIN_BOXES`] lines, a median line
+    /// height of at most [`TILE_MAX_MEDIAN_H`] px at the pass's scale, and line boxes covering
+    /// at least [`TILE_MIN_TEXT_COVER`] of the page. Posters, maps, slides and drawings are large
+    /// too, but carry few or large lines; tiles cut their large type. Smaller pages answer at no
+    /// cost; larger ones only read the first pass the page's detection runs anyway.
+    /// `first`: the page's first pass ([`Detector::first_pass`]), run by the caller so the page's
+    /// own detection can reuse it when the page is not tiled.
+    pub fn dense_large_page(&self, img: &Img, first: &FirstPass) -> bool {
+        let Some(a) = self.adaptive else {
+            return false;
+        };
+        if img.w.max(img.h) <= a.max_side {
+            return false;
+        }
+        let (boxes, scale, _) = first;
+        dense_text(boxes, *scale, img.w, img.h)
+    }
+
     /// The long side for [`Adaptive`]'s second pass and the small print's line height in image
     /// pixels, or `None` when the page needs no second pass.
     fn adaptive_side(
@@ -125,6 +169,18 @@ impl Detector {
         scale: f64,
         img: &Img,
     ) -> Option<(usize, f32)> {
+        let h = self.small_print_h(a, boxes, scale, img)?;
+        let side = ((self.long_side as f32 * a.target_h / h) as usize).min(a.max_side) / 32 * 32;
+        // a pass never enlarges the page: at the image's own size it runs unscaled, which
+        // reads small print better than a resize that is a few percent short of it
+        let side = side.min(img.w.max(img.h));
+        (side as f32 >= self.long_side as f32 * ADAPTIVE_MIN_GAIN)
+            .then_some((side, h / scale as f32))
+    }
+
+    /// The small print's line height at the first pass's scale, when the page has small print
+    /// covering enough of it ([`Adaptive`]'s `min_h`, `quantile` and `min_cover`); else `None`.
+    fn small_print_h(&self, a: &Adaptive, boxes: &[Quad], scale: f64, img: &Img) -> Option<f32> {
         if boxes.len() < 8 {
             return None;
         }
@@ -168,12 +224,7 @@ impl Detector {
         if cover < a.min_cover {
             return None;
         }
-        let side = ((self.long_side as f32 * a.target_h / h) as usize).min(a.max_side) / 32 * 32;
-        // a pass never enlarges the page: at the image's own size it runs unscaled, which
-        // reads small print better than a resize that is a few percent short of it
-        let side = side.min(img.w.max(img.h));
-        (side as f32 >= self.long_side as f32 * ADAPTIVE_MIN_GAIN)
-            .then_some((side, h / scale as f32))
+        Some(h)
     }
 
     /// One detection pass with the page's long side resized to `long_side` (never enlarged);
@@ -311,7 +362,20 @@ fn faint_boxes(
     let weak: Vec<bool> = prob.iter().map(|&p| p > f.thresh).collect();
     let mut cands: Vec<(f32, Quad)> = Vec::new();
     for comp in components4(&weak, pw, ph) {
-        if comp.pixels.iter().any(|&(x, y)| mask[y * pw + x]) {
+        // above the detector's threshold in a line it kept; a region over the threshold whose
+        // component scored under `min_score` was dropped, and is a candidate like any other
+        let in_line = comp.pixels.iter().any(|&(x, y)| {
+            if !mask[y * pw + x] {
+                return false;
+            }
+            let (px, py) = to_img(x, y);
+            let (qx, qy) = to_img(x + 1, y + 1);
+            let (cx, cy) = ((px + qx) / 2.0, (py + qy) / 2.0);
+            lines
+                .iter()
+                .any(|l| cx >= l.0 && cx <= l.2 && cy >= l.1 && cy <= l.3)
+        });
+        if in_line {
             continue;
         }
         let (x0, y0) = to_img(comp.x0, comp.y0);
@@ -491,7 +555,19 @@ pub fn order_quad(q: &Quad) -> Quad {
     ];
     let e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]];
     let e2 = [q[2][0] - q[1][0], q[2][1] - q[1][1]];
-    let mut u = if norm(e1) >= norm(e2) { e1 } else { e2 };
+    // A near-square box (a lone "1", "si") has no long axis to trust: a few pixels decide which
+    // edge is longer, and a vertical "1" read along its height comes out as a dash. Read it
+    // along the edge nearer horizontal; sideways pages are turned whole before detection.
+    let (long, short) = if norm(e1) >= norm(e2) {
+        (e1, e2)
+    } else {
+        (e2, e1)
+    };
+    let mut u = if norm(long) < 1.5 * norm(short) && short[0].abs() > long[0].abs() {
+        short
+    } else {
+        long
+    };
     let n = norm(u) + 1e-6;
     u = [u[0] / n, u[1] / n];
     if u[0] < 0.0 {
@@ -672,8 +748,76 @@ pub fn merge_collinear(boxes: &[Quad], gap: f32) -> Vec<Quad> {
     out
 }
 
+/// The text-density half of [`Detector::dense_large_page`]: at least [`TILE_MIN_BOXES`] boxes,
+/// a median box height of at most [`TILE_MAX_MEDIAN_H`] px at the pass's `scale`, and boxes
+/// covering at least [`TILE_MIN_TEXT_COVER`] of a `w`×`h` page (boxes in page pixels).
+fn dense_text(boxes: &[Quad], scale: f64, w: usize, h: usize) -> bool {
+    if boxes.len() < TILE_MIN_BOXES {
+        return false;
+    }
+    let mut hs: Vec<f32> = boxes
+        .iter()
+        .map(|q| {
+            let (_, y0, _, y1) = extent(q);
+            (y1 - y0) * scale as f32
+        })
+        .collect();
+    hs.sort_by(f32::total_cmp);
+    let cover: f32 = boxes
+        .iter()
+        .map(|q| {
+            let (x0, y0, x1, y1) = extent(q);
+            (x1 - x0) * (y1 - y0)
+        })
+        .sum::<f32>()
+        / (w * h).max(1) as f32;
+    hs[hs.len() / 2] <= TILE_MAX_MEDIAN_H && cover >= TILE_MIN_TEXT_COVER
+}
+
 #[cfg(test)]
 mod tests {
+    fn rows(n: usize, w: f32, h: f32, gap: f32) -> Vec<Quad> {
+        (0..n)
+            .map(|i| {
+                let y = i as f32 * (h + gap);
+                [[0.0, y], [w, y], [w, y + h], [0.0, y + h]]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dense_text_needs_many_small_lines_covering_the_page() {
+        // 500 lines 40 px tall over a 6000x4000 page, seen at scale 0.25 (10 px): dense
+        let page = (6000, 4000);
+        assert!(dense_text(
+            &rows(500, 2000.0, 40.0, 0.0),
+            0.25,
+            page.0,
+            page.1
+        ));
+        // too few lines
+        assert!(!dense_text(
+            &rows(100, 2000.0, 40.0, 0.0),
+            0.25,
+            page.0,
+            page.1
+        ));
+        // large type: 100 px lines read 25 px tall at the pass's scale
+        assert!(!dense_text(
+            &rows(500, 2000.0, 100.0, 0.0),
+            0.25,
+            page.0,
+            page.1
+        ));
+        // many small labels covering little of the page (a map or drawing)
+        assert!(!dense_text(
+            &rows(500, 100.0, 40.0, 0.0),
+            0.25,
+            page.0,
+            page.1
+        ));
+    }
+
     use super::*;
 
     /// A 60 x 20 probability map at one image pixel per cell, with one detected line (cells
@@ -787,5 +931,32 @@ mod tests {
             prob[y * 60 + 50] = 0.2;
         }
         assert!(faint(&prob, &mask, &boxes, &img).is_empty());
+    }
+
+    #[test]
+    fn dropped_component_over_threshold_is_a_candidate() {
+        let (mut prob, mask, boxes, img) = page();
+        // a "1" over the detector's threshold whose component scored under `min_score`: in the
+        // mask, but in no detected line
+        for y in 8..12 {
+            prob[y * 60 + 40] = 0.58;
+        }
+        let mask: Vec<bool> = mask
+            .iter()
+            .zip(&prob)
+            .map(|(&m, &p)| m || p > 0.55)
+            .collect();
+        assert_eq!(faint(&prob, &mask, &boxes, &img).len(), 1);
+    }
+
+    #[test]
+    fn near_square_box_reads_along_its_horizontal_edge() {
+        // a lone "1": a pixel taller than wide
+        let q = [[10.0, 10.0], [37.0, 10.0], [37.0, 38.0], [10.0, 38.0]];
+        assert_eq!(order_quad(&q), q);
+        // a vertical line stays vertical
+        let v = [[10.0, 10.0], [30.0, 10.0], [30.0, 110.0], [10.0, 110.0]];
+        let o = order_quad(&v);
+        assert!((o[1][1] - o[0][1]).abs() > (o[1][0] - o[0][0]).abs());
     }
 }
