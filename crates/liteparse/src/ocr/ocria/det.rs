@@ -362,7 +362,20 @@ fn faint_boxes(
     let weak: Vec<bool> = prob.iter().map(|&p| p > f.thresh).collect();
     let mut cands: Vec<(f32, Quad)> = Vec::new();
     for comp in components4(&weak, pw, ph) {
-        if comp.pixels.iter().any(|&(x, y)| mask[y * pw + x]) {
+        // above the detector's threshold in a line it kept; a region over the threshold whose
+        // component scored under `min_score` was dropped, and is a candidate like any other
+        let in_line = comp.pixels.iter().any(|&(x, y)| {
+            if !mask[y * pw + x] {
+                return false;
+            }
+            let (px, py) = to_img(x, y);
+            let (qx, qy) = to_img(x + 1, y + 1);
+            let (cx, cy) = ((px + qx) / 2.0, (py + qy) / 2.0);
+            lines
+                .iter()
+                .any(|l| cx >= l.0 && cx <= l.2 && cy >= l.1 && cy <= l.3)
+        });
+        if in_line {
             continue;
         }
         let (x0, y0) = to_img(comp.x0, comp.y0);
@@ -542,7 +555,19 @@ pub fn order_quad(q: &Quad) -> Quad {
     ];
     let e1 = [q[1][0] - q[0][0], q[1][1] - q[0][1]];
     let e2 = [q[2][0] - q[1][0], q[2][1] - q[1][1]];
-    let mut u = if norm(e1) >= norm(e2) { e1 } else { e2 };
+    // A near-square box (a lone "1", "si") has no long axis to trust: a few pixels decide which
+    // edge is longer, and a vertical "1" read along its height comes out as a dash. Read it
+    // along the edge nearer horizontal; sideways pages are turned whole before detection.
+    let (long, short) = if norm(e1) >= norm(e2) {
+        (e1, e2)
+    } else {
+        (e2, e1)
+    };
+    let mut u = if norm(long) < 1.5 * norm(short) && short[0].abs() > long[0].abs() {
+        short
+    } else {
+        long
+    };
     let n = norm(u) + 1e-6;
     u = [u[0] / n, u[1] / n];
     if u[0] < 0.0 {
@@ -906,5 +931,32 @@ mod tests {
             prob[y * 60 + 50] = 0.2;
         }
         assert!(faint(&prob, &mask, &boxes, &img).is_empty());
+    }
+
+    #[test]
+    fn dropped_component_over_threshold_is_a_candidate() {
+        let (mut prob, mask, boxes, img) = page();
+        // a "1" over the detector's threshold whose component scored under `min_score`: in the
+        // mask, but in no detected line
+        for y in 8..12 {
+            prob[y * 60 + 40] = 0.58;
+        }
+        let mask: Vec<bool> = mask
+            .iter()
+            .zip(&prob)
+            .map(|(&m, &p)| m || p > 0.55)
+            .collect();
+        assert_eq!(faint(&prob, &mask, &boxes, &img).len(), 1);
+    }
+
+    #[test]
+    fn near_square_box_reads_along_its_horizontal_edge() {
+        // a lone "1": a pixel taller than wide
+        let q = [[10.0, 10.0], [37.0, 10.0], [37.0, 38.0], [10.0, 38.0]];
+        assert_eq!(order_quad(&q), q);
+        // a vertical line stays vertical
+        let v = [[10.0, 10.0], [30.0, 10.0], [30.0, 110.0], [10.0, 110.0]];
+        let o = order_quad(&v);
+        assert!((o[1][1] - o[0][1]).abs() > (o[1][0] - o[0][0]).abs());
     }
 }

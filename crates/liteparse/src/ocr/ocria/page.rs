@@ -765,6 +765,78 @@ pub fn is_short_token(text: &str) -> bool {
         && t.chars().any(char::is_alphanumeric)
 }
 
+/// The box a short token in `q` would have as a [`super::det::Faint`] candidate: its own
+/// extent across, padded, and the band of the level line whose middle half holds its centre
+/// (the nearest such line among `boxes`) down. `None` when no line runs level beside it. A
+/// lone glyph's own box comes out cut short or run into the rule under it, and reads unsure.
+pub fn row_box(q: &Quad, boxes: &[Quad], img: &Img) -> Option<Quad> {
+    // the side margin of a detected line, as `det::faint_boxes`
+    const PAD: f32 = 0.35;
+    let (x0, y0, x1, y1) = bounds(q);
+    let cy = (y0 + y1) / 2.0;
+    let (_, ry0, _, ry1) = boxes
+        .iter()
+        .filter(|b| *b != q && (b[1][1] - b[0][1]).abs() <= 0.1 * (b[1][0] - b[0][0]))
+        .map(bounds)
+        .filter(|r| {
+            let h = r.3 - r.1;
+            r.2 - r.0 >= 2.0 * h && cy >= r.1 + 0.25 * h && cy <= r.3 - 0.25 * h
+        })
+        .min_by(|a, b| {
+            (a.1 + a.3 - 2.0 * cy)
+                .abs()
+                .total_cmp(&(b.1 + b.3 - 2.0 * cy).abs())
+        })?;
+    let h = ry1 - ry0;
+    // a token no wider than a few glyphs of the row
+    if x1 - x0 > 2.0 * h {
+        return None;
+    }
+    let cx = (x0 + x1) / 2.0;
+    let half = ((x1 - x0) / 2.0).max(0.3 * h) + PAD * h;
+    let (bx0, bx1) = ((cx - half).max(0.0), (cx + half).min(img.w as f32));
+    let (by0, by1) = (ry0.max(0.0), ry1.min(img.h as f32));
+    Some([[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1]])
+}
+
+/// Whether a short token in `q` sits in a column gutter: lines close on both sides, each
+/// within one line height, in its row or the rows just above and below (a paragraph's last
+/// line stops short, the next one's first line is indented). A patent's line numbers stand
+/// between its two columns, and kept, join the lines either side; a table cell's token has a
+/// column of space around it.
+pub fn in_gutter(q: &Quad, boxes: &[Quad]) -> bool {
+    let (x0, y0, x1, y1) = bounds(q);
+    let cy = (y0 + y1) / 2.0;
+    let (mut left, mut right) = (false, false);
+    for b in boxes.iter().filter(|b| *b != q) {
+        let r = bounds(b);
+        let h = r.3 - r.1;
+        if r.2 - r.0 < 2.0 * h || cy < r.1 - 2.5 * h || cy > r.3 + 2.5 * h {
+            continue;
+        }
+        left |= r.2 <= x0 + 0.5 * h && x0 - r.2 < h;
+        right |= r.0 >= x1 - 0.5 * h && r.0 - x1 < h;
+    }
+    left && right
+}
+
+/// A table cell's symbol (a dash for "none", "?", "*") read at least this confidently. Rule
+/// fragments and specks read as "|", "." or "'", which are not symbols.
+pub const SYMBOL_CONF: f32 = 0.75;
+
+/// Whether `text` is a cell symbol: one to three characters, all from the symbols tables
+/// write in a cell of their own. The caller also checks that it sits in a row of text: a
+/// horizontal rule lies between rows, a cell's dash in the middle of one. Not currency signs:
+/// a table that sets "€" apart from its right-aligned amounts has one beside every number,
+/// and as items of their own they split and merge the amounts' cells.
+pub fn is_table_symbol(text: &str, conf: f32) -> bool {
+    const SYMBOLS: &str = "-\u{2013}\u{2014}?*%#+=/~";
+    let t = text.trim();
+    conf >= SYMBOL_CONF
+        && (1..=3).contains(&t.chars().count())
+        && t.chars().all(|c| SYMBOLS.contains(c))
+}
+
 /// A detector false positive on a picture: no letter or digit, or 1-2 unsure characters.
 pub fn is_junk(text: &str, conf: f32) -> bool {
     const JUNK_CONF: f32 = 0.8;
@@ -787,6 +859,51 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn row_box_takes_the_rows_band() {
+        let img = Img {
+            w: 400,
+            h: 100,
+            ch: 3,
+            data: vec![255; 400 * 100 * 3],
+        };
+        let q = |x0: f32, y0: f32, x1: f32, y1: f32| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let row = q(0.0, 20.0, 200.0, 48.0);
+        // a "1" cut short, and an "si" run into the rule under it
+        let r = row_box(&q(300.0, 28.0, 318.0, 42.0), &[row], &img).unwrap();
+        assert_eq!((r[0][1], r[2][1]), (20.0, 48.0));
+        assert!(r[0][0] < 300.0 && r[1][0] > 318.0);
+        let r = row_box(&q(300.0, 22.0, 340.0, 58.0), &[row], &img).unwrap();
+        assert_eq!((r[0][1], r[2][1]), (20.0, 48.0));
+        // off the row, or a long line
+        assert!(row_box(&q(300.0, 60.0, 318.0, 80.0), &[row], &img).is_none());
+        assert!(row_box(&q(220.0, 20.0, 380.0, 48.0), &[row], &img).is_none());
+    }
+
+    #[test]
+    fn gutter_tokens() {
+        let q = |x0: f32, x1: f32| [[x0, 20.0], [x1, 20.0], [x1, 48.0], [x0, 48.0]];
+        let lines = [q(0.0, 200.0), q(240.0, 440.0)];
+        // a line number between two columns' lines
+        assert!(in_gutter(&q(210.0, 230.0), &lines));
+        // a table cell's "1", far from both neighbours
+        let cells = [q(0.0, 200.0), q(400.0, 600.0)];
+        assert!(!in_gutter(&q(290.0, 310.0), &cells));
+        // a token beside one line only
+        assert!(!in_gutter(&q(210.0, 230.0), &lines[..1]));
+    }
+
+    #[test]
+    fn table_symbols() {
+        for t in ["-", "--", "\u{2013}", "?", "??", "*", "%"] {
+            assert!(is_table_symbol(t, 0.8), "{t:?}");
+        }
+        for t in ["|", ".", "'", "----", "1", "a-", "\u{20ac}", ""] {
+            assert!(!is_table_symbol(t, 0.99), "{t:?}");
+        }
+        assert!(!is_table_symbol("-", 0.6));
+    }
 
     #[test]
     fn short_tokens() {

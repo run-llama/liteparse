@@ -659,7 +659,48 @@ impl OcriaEngine {
             }
         }
         let img = turned.as_ref().unwrap_or(img0);
+        // a short token whose box reads as junk: read it again in its row's line band
+        if self.opts.junk && !flip && !sideways {
+            let mut retry: Vec<(usize, Quad)> = Vec::new();
+            for (k, (q, (text, conf, _))) in boxes.iter().zip(&reads).enumerate() {
+                if page::is_junk(text, *conf)
+                    && let Some(r) = page::row_box(q, &boxes, img)
+                {
+                    retry.push((k, r));
+                }
+            }
+            if !retry.is_empty() {
+                let crops: Vec<Img> = retry.iter().map(|(_, b)| page::crop(img, b)).collect();
+                let refs: Vec<&Img> = crops.iter().collect();
+                let res = self.rec_for(dom).read(&refs)?;
+                for ((k, _), (text, conf, _)) in retry.into_iter().zip(res) {
+                    let text = page::clean_latin(&text);
+                    // a detected box: the bar any detected box clears, not the faint one. It
+                    // keeps its own box: the band is wider, and reaching into a column gutter
+                    // it joins the lines either side into one
+                    if conf > reads[k].1
+                        && ((!page::is_junk(&text, conf) && page::is_short_token(&text))
+                            || page::is_table_symbol(&text, conf))
+                        && !page::in_gutter(&boxes[k], &boxes)
+                    {
+                        reads[k] = (text, conf, Vec::new());
+                    }
+                }
+            }
+        }
         let n_lines = boxes.len();
+        // a cell's symbol in a row of text: no letter or digit, and still no junk
+        let mut symbol: Vec<bool> = boxes
+            .iter()
+            .zip(&reads)
+            .map(|(q, (text, conf, _))| {
+                !flip
+                    && !sideways
+                    && page::is_table_symbol(text, *conf)
+                    && page::row_box(q, &boxes, img).is_some()
+                    && !page::in_gutter(q, &boxes)
+            })
+            .collect();
         if !faint.is_empty() && !flip {
             // with the page's recognizer: a lone glyph is too short for the router
             let crops: Vec<Img> = faint.iter().map(|b| page::crop(img, b)).collect();
@@ -667,15 +708,22 @@ impl OcriaEngine {
             let res = self.rec_for(dom).read(&refs)?;
             for (quad, (text, conf, _)) in faint.into_iter().zip(res) {
                 let text = page::clean_latin(&text);
-                if conf >= FAINT_CONF && page::is_short_token(&text) {
+                // a faint candidate sits in a row by construction
+                let sym = page::is_table_symbol(&text, conf);
+                if ((conf >= FAINT_CONF && page::is_short_token(&text)) || sym)
+                    && !page::in_gutter(&quad, &boxes[..n_lines])
+                {
                     boxes.push(quad);
                     reads.push((text, conf, Vec::new()));
+                    symbol.push(sym);
                 }
             }
         }
         let mut out = Vec::new();
         for (k, (quad, (text, conf, spans))) in boxes.iter().zip(reads).enumerate() {
-            if text.trim().is_empty() || (self.opts.junk && page::is_junk(&text, conf)) {
+            if text.trim().is_empty()
+                || (self.opts.junk && page::is_junk(&text, conf) && !symbol[k])
+            {
                 continue;
             }
             let pts = if self.opts.orient {
