@@ -2451,7 +2451,7 @@ fn extract_page_text_items_pass(
                 // period a hair loose, which would drop it entirely downstream.
                 // Content right after a dot-only run is a leader's value
                 // ("......4711000001"); 4+ dots so a "...word" ellipsis stays whole.
-                (c == '.' && seg.has_non_dot_content() && gap > char_w * 2.0)
+                (c == '.' && seg.has_non_dot_content() && gap > seg.avg_char_width() * 2.0)
                     || (c != '.' && !seg.has_non_dot_content() && seg.char_count >= 4)
             };
 
