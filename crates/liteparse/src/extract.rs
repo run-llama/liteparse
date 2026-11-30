@@ -2451,7 +2451,7 @@ fn extract_page_text_items_pass(
                 // period a hair loose, which would drop it entirely downstream.
                 // Content right after a dot-only run is a leader's value
                 // ("......4711000001"); 4+ dots so a "...word" ellipsis stays whole.
-                (c == '.' && seg.has_non_dot_content() && gap > seg.avg_char_width() * 2.0)
+                (c == '.' && seg.has_non_dot_content() && gap > char_w * 2.0)
                     || (c != '.' && !seg.has_non_dot_content() && seg.char_count >= 4)
             };
 
@@ -4413,19 +4413,7 @@ impl SegmentBuilder {
             return 5.0;
         }
         if self.text_width > 0.0 {
-            // `text_width` is summed from `font.glyph_width(..., self.font_size)`, which is in
-            // unscaled text-space units when the font size is baked into Tm/CTM (`Tf ≈ 1.0`).
-            // Scale to viewport points using the rendered em height when it is materially larger
-            // than `font_size`, matching the viewport-space `gap` comparisons.
-            let raw = self.text_width / self.char_count as f32;
-            let em_h = self
-                .last_char_loose_height
-                .max((self.vp_bottom - self.vp_top).abs());
-            if self.font_size > 0.0 && em_h > self.font_size * 1.5 {
-                raw * (em_h / self.font_size)
-            } else {
-                raw
-            }
+            self.text_width / self.char_count as f32
         } else {
             (self.vp_right - self.vp_left) / self.char_count as f32
         }
