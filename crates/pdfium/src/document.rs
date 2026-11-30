@@ -5,9 +5,8 @@ use crate::{ffi, ffi_fn};
 
 /// An open PDF document.
 ///
-/// The `'lib` lifetime ties this `Document` to the [`Library`] that opened
-/// it, statically guaranteeing that no PDFium calls happen after the
-/// process-wide PDFium lock has been released.
+/// `'lib` ties this `Document` to the [`Library`] lock and to any bytes it
+/// was loaded from.
 pub struct Document<'lib> {
     pub(crate) handle: pdfium_sys::FPDF_DOCUMENT,
     /// Per-page `/UserUnit` multipliers (see [`crate::user_unit`]); empty

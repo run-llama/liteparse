@@ -4413,9 +4413,9 @@ dependencies = [
 
 [[package]]
 name = "tesseract-rs"
-version = "0.4.2"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99db101a84f9cac51c4003fcbd575f9240f6943f3903e59542379fd38c96dee1"
+checksum = "8852340968501593df81071fd4c0692b6758b17976698d083d0f13c84d07e167"
 dependencies = [
  "cc",
  "cmake",

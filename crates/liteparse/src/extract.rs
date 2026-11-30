@@ -25,13 +25,10 @@ const DEDUP_MAX_CELLS_PER_ITEM: i64 = 64;
 
 /// Open a PDF from path or bytes with an optional password.
 ///
-/// The returned [`Document`] borrows from the provided [`Library`], which
-/// holds the process-global PDFium lock. The lock is released when the
-/// `Library` is dropped, so callers must keep `lib` alive for as long as any
-/// `Document` / `Page` / `TextPage` etc. derived from it is in use.
+/// The document borrows `lib` (the PDFium lock) and `input`.
 pub(crate) fn load_document_from_input<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
 ) -> Result<Document<'lib>, LiteParseError> {
     match input {

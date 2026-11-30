@@ -851,8 +851,8 @@ async fn parse_equals_composed_stages_with_form_fields_and_rendered_screenshots(
 #[serial]
 fn ocr_page_request_fields_merge_over_the_base() {
     let lib = Library::init();
-    let document =
-        stages::open(&lib, &PdfInput::Path(fixture("page_labels.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("page_labels.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let probe = LiteParse::new(everything_config());
     let extracted = stages::extract(&document, &probe.extract_request(None, usize::MAX)).unwrap();
     let numbers: Vec<u32> = extracted
@@ -904,7 +904,8 @@ fn ocr_page_request_fields_merge_over_the_base() {
 async fn render_for_ocr_selection_overrides_complexity_gate() {
     let parser = LiteParse::new(everything_config());
     let lib = Library::init();
-    let document = stages::open(&lib, &PdfInput::Path(fixture("sample.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("sample.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .unwrap()
         .pages;
@@ -972,7 +973,8 @@ fn merge_ocr_rejects_outcome_for_unknown_page() {
 async fn extracted_pages_round_trip_keeps_internal_fields() {
     let parser = LiteParse::new(everything_config());
     let lib = Library::init();
-    let document = stages::open(&lib, &PdfInput::Path(fixture("sample.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("sample.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .unwrap()
         .pages;
