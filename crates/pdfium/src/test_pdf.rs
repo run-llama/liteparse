@@ -35,3 +35,70 @@ pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"\nendstream");
     out
 }
+
+/// Whether `text` appears in `pdf`, literally or as hex, in the file or any
+/// inflated stream.
+pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
+    let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
+    let needles = [
+        text.as_bytes().to_vec(),
+        hex.clone().into_bytes(),
+        hex.to_lowercase().into_bytes(),
+    ];
+    let mut outside_streams = pdf.to_vec();
+    let mut haystacks = Vec::new();
+    for range in stream_ranges(pdf) {
+        haystacks.push(inflate(&pdf[range.clone()]));
+        outside_streams[range].fill(b' ');
+    }
+    haystacks.push(outside_streams);
+    haystacks.iter().any(|haystack| {
+        needles.iter().any(|needle| {
+            haystack
+                .windows(needle.len())
+                .any(|w| w == needle.as_slice())
+        })
+    })
+}
+
+/// `data` inflated, or as it is when it does not inflate.
+fn inflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut inflated = Vec::new();
+    match flate2::read::ZlibDecoder::new(data).read_to_end(&mut inflated) {
+        Ok(_) => inflated,
+        Err(_) => data.to_vec(),
+    }
+}
+
+/// Where the data of each stream in `pdf` lies.
+fn stream_ranges(pdf: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let find = |from: usize, needle: &[u8]| {
+        pdf[from..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|at| from + at)
+    };
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(keyword) = find(from, b"stream") {
+        let mut start = keyword + b"stream".len();
+        from = start;
+        if pdf[..keyword].ends_with(b"end") {
+            continue;
+        }
+        if pdf[start..].starts_with(b"\r\n") {
+            start += 2;
+        } else if pdf[start..].starts_with(b"\n") {
+            start += 1;
+        } else {
+            continue;
+        }
+        let Some(end) = find(start, b"endstream") else {
+            break;
+        };
+        ranges.push(start..end);
+        from = end + b"endstream".len();
+    }
+    ranges
+}

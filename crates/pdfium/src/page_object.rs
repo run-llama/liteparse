@@ -12,6 +12,7 @@
 //! [`Page::path_objects`]: crate::Page::path_objects
 //! [`Page::image_objects`]: crate::Page::image_objects
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use crate::bitmap::Bitmap;
@@ -92,16 +93,59 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     pub fn object(&self, index: usize) -> Option<PageObject<'_, 'lib>> {
         let index = std::os::raw::c_int::try_from(index).ok()?;
         let handle = unsafe { ffi!(FPDFPage_GetObject(self.handle, index)) };
-        (!handle.is_null()).then_some(PageObject {
-            handle,
-            page: self.handle,
-            _page: PhantomData,
-            _lib: PhantomData,
+        (!handle.is_null()).then(|| PageObject::from_handle(handle, self.handle))
+    }
+
+    /// The object at `path`: a top-level index, then a child index for each
+    /// Form XObject below it. `None` if the path leads nowhere.
+    pub fn object_at(&self, path: &[usize]) -> Option<PageObject<'_, 'lib>> {
+        let (&first, rest) = path.split_first()?;
+        rest.iter().try_fold(self.object(first)?, |object, &index| {
+            object.form_object(index)
         })
+    }
+
+    /// Every object's path ([`Self::object_at`]), keyed by [`PageObject::id`]
+    /// (e.g. [`TextChar::object_id`]). Stale after an edit.
+    ///
+    /// [`TextChar::object_id`]: crate::TextChar::object_id
+    pub fn object_paths(&self) -> HashMap<usize, Vec<usize>> {
+        let mut paths = HashMap::new();
+        let mut pending: Vec<(PageObject<'_, 'lib>, Vec<usize>)> = (0..self.object_count())
+            .filter_map(|index| Some((self.object(index)?, vec![index])))
+            .collect();
+        while let Some((object, path)) = pending.pop() {
+            for index in 0..object.form_object_count().unwrap_or(0) {
+                if let Some(child) = object.form_object(index) {
+                    let mut child_path = path.clone();
+                    child_path.push(index);
+                    pending.push((child, child_path));
+                }
+            }
+            paths.insert(object.id(), path);
+        }
+        paths
     }
 }
 
 impl<'page, 'lib> PageObject<'page, 'lib> {
+    /// `page` may be null for an object on no page.
+    pub(crate) fn from_handle(
+        handle: pdfium_sys::FPDF_PAGEOBJECT,
+        page: pdfium_sys::FPDF_PAGE,
+    ) -> Self {
+        PageObject {
+            handle,
+            page,
+            _page: PhantomData,
+            _lib: PhantomData,
+        }
+    }
+
+    pub(crate) fn handle(&self) -> pdfium_sys::FPDF_PAGEOBJECT {
+        self.handle
+    }
+
     /// An identity for this object that is stable while the page is loaded, so a
     /// caller can tell "the same form" apart from "a different form" across two
     /// visits without holding the object.
@@ -251,12 +295,7 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
     pub fn form_object(&self, index: usize) -> Option<PageObject<'page, 'lib>> {
         let index = std::os::raw::c_ulong::try_from(index).ok()?;
         let handle = unsafe { ffi!(FPDFFormObj_GetObject(self.handle, index)) };
-        (!handle.is_null()).then_some(PageObject {
-            handle,
-            page: self.page,
-            _page: PhantomData,
-            _lib: PhantomData,
-        })
+        (!handle.is_null()).then(|| PageObject::from_handle(handle, self.page))
     }
 
     /// A path's fill/stroke mode (`FPDFPath_GetDrawMode`); `None` for non-paths.
