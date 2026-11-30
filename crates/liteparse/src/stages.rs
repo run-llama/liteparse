@@ -557,6 +557,8 @@ pub fn run_layout_model(
             pp.model_blocks = pm.blocks;
             // split lines the projection ran across two of the model's blocks (narrow gutters)
             crate::resegment::resegment_by_model_blocks(pp);
+            // reorder blocks when the model ships a reading-order head (no-op otherwise)
+            crate::resegment::reorder_by_model_order(pp);
         }
     }
 }

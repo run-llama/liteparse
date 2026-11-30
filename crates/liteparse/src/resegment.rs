@@ -382,9 +382,218 @@ pub(crate) fn resegment_by_model_blocks(page: &mut ParsedPage) -> usize {
     n_split
 }
 
+/// Minimum absolute mean antisymmetric order logit required for the model's reading-order head
+/// to override XY-cut order between a pair of layout blocks.
+const ORDER_CONFIDENCE_TAU: f32 = 2.0;
+
+/// Reorder projected lines by the layout model's reading-order head when the loaded model carries
+/// one (`ModelBlock::prec` populated).
+///
+/// For each pair of blocks `(a, b)`, the model's order decision is accepted only when
+/// `|prec[a][b]| > ORDER_CONFIDENCE_TAU`; otherwise XY-cut order (each block's first projected
+/// line) is kept. Blocks are ranked by Copeland wins over those pairwise decisions (ties broken
+/// by XY-cut order), and lines follow their block's rank while preserving XY-cut order inside
+/// each block. Numeric page footers remain at the end of the page, and non-table region paths
+/// are rebuilt from block indices so downstream markdown grouping follows the new order.
+///
+/// Returns the number of lines whose index changed. Models without a reading-order head leave
+/// `page.projected_lines` untouched and return `0`.
+pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
+    let blocks = &page.model_blocks;
+    let nl = page.projected_lines.len();
+    if blocks.len() < 2 || nl < 2 || blocks.iter().all(|b| b.prec.is_empty()) {
+        return 0;
+    }
+    let block_idx = |l: &ProjectedLine| -> Option<usize> {
+        let cx = l.bbox.x + l.bbox.width / 2.0;
+        let cy = l.bbox.y + l.bbox.height / 2.0;
+        blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                !b.prec.is_empty()
+                    && b.bbox.x <= cx
+                    && cx <= b.bbox.x + b.bbox.width
+                    && b.bbox.y <= cy
+                    && cy <= b.bbox.y + b.bbox.height
+            })
+            .min_by(|a, b| {
+                (a.1.bbox.width * a.1.bbox.height).total_cmp(&(b.1.bbox.width * b.1.bbox.height))
+            })
+            .map(|(i, _)| i)
+    };
+    let nbk = blocks.len();
+    let mut first = vec![usize::MAX; nbk];
+    for (k, l) in page.projected_lines.iter().enumerate() {
+        if let Some(b) = block_idx(l) {
+            first[b] = first[b].min(k);
+        }
+    }
+    let mut wins = vec![0i32; nbk];
+    for a in 0..nbk {
+        for b in (a + 1)..nbk {
+            if first[a] == usize::MAX || first[b] == usize::MAX {
+                continue;
+            }
+            let p = blocks[a].prec.get(b).copied().unwrap_or(0.0);
+            let a_first = if p.abs() > ORDER_CONFIDENCE_TAU {
+                p > 0.0
+            } else {
+                first[a] < first[b]
+            };
+            if a_first {
+                wins[a] += 1;
+            } else {
+                wins[b] += 1;
+            }
+        }
+    }
+    let mut bidx: Vec<usize> = (0..nbk).collect();
+    bidx.sort_by(|&a, &b| wins[b].cmp(&wins[a]).then(first[a].cmp(&first[b])));
+    let mut grank = vec![u32::MAX; nbk];
+    for (r, &b) in bidx.iter().enumerate() {
+        grank[b] = r as u32;
+    }
+    let mut carry = -1f32;
+    let bk: Vec<f32> = page
+        .projected_lines
+        .iter()
+        .map(|l| {
+            let r = block_idx(l)
+                .map(|b| grank[b] as f32)
+                .unwrap_or(carry + 0.5);
+            carry = r;
+            r
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..nl).collect();
+    order.sort_by(|&a, &b| bk[a].total_cmp(&bk[b]).then(a.cmp(&b)));
+    let moved = order.iter().enumerate().filter(|(r, k)| *r != **k).count();
+    if moved == 0 {
+        return 0;
+    }
+    let blocks = &page.model_blocks;
+    let block_of = |l: &ProjectedLine| -> Option<usize> {
+        let cx = l.bbox.x + l.bbox.width / 2.0;
+        let cy = l.bbox.y + l.bbox.height / 2.0;
+        blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.bbox.x <= cx
+                    && cx <= b.bbox.x + b.bbox.width
+                    && b.bbox.y <= cy
+                    && cy <= b.bbox.y + b.bbox.height
+            })
+            .min_by(|a, b| {
+                (a.1.bbox.width * a.1.bbox.height).total_cmp(&(b.1.bbox.width * b.1.bbox.height))
+            })
+            .map(|(i, _)| i)
+    };
+    let old = std::mem::take(&mut page.projected_lines);
+    let mut out: Vec<ProjectedLine> = Vec::with_capacity(nl);
+    // never NUMERIC_FOOTER_PATH ([u16::MAX]): markdown splits the page at the first line carrying it
+    let mut prev_path: Vec<u16> = vec![u16::MAX - 1, u16::MAX];
+    let is_footer = |l: &ProjectedLine| l.region_path == crate::projection::NUMERIC_FOOTER_PATH;
+    let (body, mut foot): (Vec<usize>, Vec<usize>) =
+        order.into_iter().partition(|&k| !is_footer(&old[k]));
+    foot.sort_unstable();
+    for k in body {
+        let mut l = old[k].clone();
+        // Table and figure-text lines keep the projection's region path (table extraction groups
+        // by it); other lines take their block's path under a prefix no XY-cut path uses.
+        l.region_path = match block_of(&l) {
+            Some(b) if matches!(BLOCK_CLASSES[blocks[b].class], "Table" | "FigureText") => {
+                l.region_path.clone()
+            }
+            Some(b) => vec![u16::MAX - 1, b as u16],
+            None => prev_path.clone(),
+        };
+        prev_path = l.region_path.clone();
+        out.push(l);
+    }
+    out.extend(foot.into_iter().map(|k| old[k].clone()));
+    page.projected_lines = out;
+    moved
+}
+
 #[cfg(test)]
 mod tests {
-    use super::numeric_token;
+    use super::{numeric_token, reorder_by_model_order};
+    use crate::markdown_layout::test_helpers::{line as th_line, page as th_page};
+    use crate::table_model::ModelBlock;
+    use crate::types::{ParsedPage, ProjectedLine, Rect};
+
+    fn mk_line(text: &str, x: f32, y: f32, path: Vec<u16>) -> ProjectedLine {
+        let mut l = th_line(text, x, y, 12.0, 10.0);
+        l.bbox.width = 80.0;
+        l.region_path = path;
+        l
+    }
+
+    fn mk_page(lines: Vec<ProjectedLine>, blocks: Vec<ModelBlock>) -> ParsedPage {
+        let mut p = th_page(lines);
+        p.model_blocks = blocks;
+        p
+    }
+
+    #[test]
+    fn order_head_noop_without_prec_and_below_tau() {
+        let b0 = ModelBlock {
+            bbox: Rect { x: 0.0, y: 0.0, width: 100.0, height: 40.0 },
+            class: 0,
+            text: "A".into(),
+            prec: Vec::new(),
+        };
+        let b1 = ModelBlock {
+            bbox: Rect { x: 200.0, y: 0.0, width: 100.0, height: 40.0 },
+            class: 0,
+            text: "B".into(),
+            prec: Vec::new(),
+        };
+        let mut p = mk_page(
+            vec![
+                mk_line("A1", 10.0, 10.0, vec![0]),
+                mk_line("B1", 210.0, 10.0, vec![1]),
+            ],
+            vec![b0, b1],
+        );
+        assert_eq!(reorder_by_model_order(&mut p), 0);
+
+        // Low-confidence reversal (|prec| = 1.5 <= 2.0) keeps XY-cut order.
+        p.model_blocks[0].prec = vec![0.0, -1.5];
+        p.model_blocks[1].prec = vec![1.5, 0.0];
+        assert_eq!(reorder_by_model_order(&mut p), 0);
+        assert_eq!(p.projected_lines[0].text, "A1");
+    }
+
+    #[test]
+    fn order_head_reorders_confident_blocks_and_keeps_footer_last() {
+        let b0 = ModelBlock {
+            bbox: Rect { x: 0.0, y: 0.0, width: 100.0, height: 60.0 },
+            class: 0,
+            text: "A".into(),
+            prec: vec![0.0, -3.5],
+        };
+        let b1 = ModelBlock {
+            bbox: Rect { x: 200.0, y: 0.0, width: 100.0, height: 60.0 },
+            class: 0,
+            text: "B".into(),
+            prec: vec![3.5, 0.0],
+        };
+        let mut p = mk_page(
+            vec![
+                mk_line("A1", 10.0, 10.0, vec![0]),
+                mk_line("A2", 10.0, 30.0, vec![0]),
+                mk_line("B1", 210.0, 10.0, vec![1]),
+                mk_line("1", 250.0, 750.0, crate::projection::NUMERIC_FOOTER_PATH.to_vec()),
+            ],
+            vec![b0, b1],
+        );
+        assert!(reorder_by_model_order(&mut p) > 0);
+        let texts: Vec<&str> = p.projected_lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["B1", "A1", "A2", "1"]);
+    }
 
     #[test]
     fn numeric_tokens_are_margins() {

@@ -470,6 +470,9 @@ pub struct TableNet {
     pair_geo: Linear,
     /// block class head (layout models)
     cls: Option<Linear>,
+    /// optional reading-order head (asymmetric pair channel: own q.k + pair geometry)
+    ord_qk: Option<Linear>,
+    ord_geo: Option<Linear>,
     /// 2D pair-geometry attention bias MLP: (attn_geo.0, attn_geo.2)
     attn_geo: Option<(Linear, Linear)>,
     /// Evoformer-lite triangular pair refiner
@@ -520,6 +523,7 @@ impl OnnxBackend {
                 cls: cls.to_vec(),
                 n_cls: cshape[2] as usize,
                 n_pair: pshape[1] as usize,
+                order: Vec::new(),
             })
         })();
         if let Ok(mut idle) = self.idle.lock() {
@@ -539,6 +543,8 @@ pub struct Logits {
     pub n_cls: usize,
     /// pair heads present in `pair`: 4, or 5 with same_block (layout blocks)
     pub n_pair: usize,
+    /// reading-order logits [n, n] (unit i before unit j); empty without the order head
+    pub order: Vec<f32>,
 }
 
 impl Logits {
@@ -549,6 +555,15 @@ impl Logits {
     #[inline]
     pub fn pair(&self, k: usize, i: usize, j: usize) -> f32 {
         self.pair[(k * self.n + i) * self.n + j]
+    }
+    /// reading-order logit: unit i before unit j (0 without the order head)
+    #[inline]
+    pub fn order(&self, i: usize, j: usize) -> f32 {
+        if self.order.is_empty() {
+            0.0
+        } else {
+            self.order[i * self.n + j]
+        }
     }
 }
 
@@ -606,6 +621,8 @@ impl TableNet {
         } else {
             None
         };
+        let ord_qk = t.linear("ord_qk").ok();
+        let ord_geo = t.linear("ord_geo").ok();
         let attn_geo = if header.cfg.pair_bias {
             Some((t.linear("attn_geo.0")?, t.linear("attn_geo.2")?))
         } else {
@@ -720,6 +737,8 @@ impl TableNet {
             qk,
             pair_geo,
             cls,
+            ord_qk,
+            ord_geo,
             attn_geo,
             pair_ref,
             img,
@@ -853,6 +872,8 @@ impl TableNet {
             qk: Linear::empty(),
             pair_geo: Linear::empty(),
             cls: None,
+            ord_qk: None,
+            ord_geo: None,
             attn_geo: None,
             pair_ref: None,
             img: None,
@@ -874,6 +895,7 @@ impl TableNet {
             cls: Vec::new(),
             n_cls: 0,
             n_pair: 4,
+            order: Vec::new(),
         }
     }
 
@@ -1229,6 +1251,32 @@ impl TableNet {
                 }
             }
         }
+        // reading-order head (asymmetric q_o k_o^T * scale + pairwise geometry)
+        let mut order = Vec::new();
+        if let (Some(oq), Some(_)) = (&self.ord_qk, &self.ord_geo) {
+            let oqk = oq.forward(&x, n); // [n, 2 * pd]: (q | k)
+            order = vec![0f32; n * n];
+            let orow = (2 * pd) as isize;
+            // SAFETY: q = columns 0..pd, k = columns pd..2pd of oqk (n x 2pd) into order (n x n)
+            unsafe {
+                gemm(
+                    n,
+                    pd,
+                    n,
+                    scale,
+                    oqk.as_ptr(),
+                    orow,
+                    1,
+                    oqk.as_ptr().add(pd),
+                    1,
+                    orow,
+                    0.0,
+                    order.as_mut_ptr(),
+                    n as isize,
+                    1,
+                );
+            }
+        }
         // + linear term over pairwise geometry
         if let Some(ga) = geo_all.as_deref() {
             for i in 0..n {
@@ -1237,6 +1285,10 @@ impl TableNet {
                     for h in 0..nh {
                         let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
                         pair[(h * n + i) * n + j] += dot(g, w) + self.pair_geo.b[h];
+                    }
+                    if !order.is_empty() {
+                        let og = self.ord_geo.as_ref().unwrap();
+                        order[i * n + j] += dot(g, &og.w[..ng]) + og.b[0];
                     }
                 }
             }
@@ -1252,6 +1304,10 @@ impl TableNet {
                         let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
                         pair[(h * n + i) * n + j] += dot(&g, w) + self.pair_geo.b[h];
                     }
+                    if !order.is_empty() {
+                        let og = self.ord_geo.as_ref().unwrap();
+                        order[i * n + j] += dot(&g, &og.w[..ng]) + og.b[0];
+                    }
                 }
             }
         }
@@ -1266,6 +1322,7 @@ impl TableNet {
             cls,
             n_cls,
             n_pair: nh,
+            order,
         }
     }
 

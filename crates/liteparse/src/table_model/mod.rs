@@ -212,6 +212,10 @@ pub struct ModelBlock {
     pub class: usize,
     /// the units' text in reading order
     pub text: String,
+    /// reading-order preference over every other block of the page (mean antisymmetric logit:
+    /// > 0 means this block precedes the other), indexed like `PageModel::blocks`; empty when
+    /// the loaded model has no reading-order head
+    pub prec: Vec<f32>,
 }
 
 /// What the model found on a page: its tables and (layout models) every unit's block class and
@@ -781,6 +785,7 @@ fn run_page_framed(
         }
     }
     let mut blocks = Vec::new();
+    let mut block_units: Vec<Vec<usize>> = Vec::new();
     if cl.n_pair == 5 && cl.n_cls > 0 && layout_net.is_none() {
         let keep: Vec<usize> = (0..n).filter(|&i| !units[i].minor).collect();
         let c = cl.n_cls;
@@ -845,7 +850,35 @@ fn run_page_framed(
                     },
                     class,
                     text,
+                    prec: Vec::new(),
                 });
+                block_units.push(g);
+            }
+        }
+        // Pairwise reading-order preference between blocks (mean antisymmetric order logit over
+        // their unit pairs: > 0 means block `a` precedes block `b`).
+        if !cl.order.is_empty() && blocks.len() > 1 {
+            let nb = blocks.len();
+            let mut prec = vec![vec![0f32; nb]; nb];
+            for a in 0..nb {
+                for b in (a + 1)..nb {
+                    let mut s = 0f32;
+                    let mut k = 0usize;
+                    for &i in &block_units[a] {
+                        for &j in &block_units[b] {
+                            s += (cl.order(i, j) - cl.order(j, i)) * 0.5;
+                            k += 1;
+                        }
+                    }
+                    if k > 0 {
+                        let m = s / k as f32;
+                        prec[a][b] = m;
+                        prec[b][a] = -m;
+                    }
+                }
+            }
+            for (a, p) in prec.into_iter().enumerate() {
+                blocks[a].prec = p;
             }
         }
     }
