@@ -344,6 +344,7 @@ async fn http_ocr_preserves_original_jpeg_png_bytes_and_content_types() {
                     ]
                     .into(),
                     tiling: false,
+                    hires: None,
                 },
             )
             .await

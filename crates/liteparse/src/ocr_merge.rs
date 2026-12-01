@@ -77,6 +77,10 @@ pub struct OcrRaster {
     /// [`OcrRenderOptions::page_request_fields`] merged over them.
     #[serde(default)]
     pub request_fields: BTreeMap<String, String>,
+    /// High-resolution greyscale render of the page for the engine's selective small-print
+    /// pass (`LP_HIRES`); never serialized.
+    #[serde(skip)]
+    pub hires: Option<std::sync::Arc<crate::ocr::HiresImage>>,
 }
 
 /// How [`render_pages_for_ocr`] picks and rasterizes pages.
@@ -128,11 +132,16 @@ pub struct OcrRenderOptions {
     /// Per-page form fields merged over `request_fields`, keyed by 1-based
     /// page number (`LiteParseConfig::ocr_page_request_fields`).
     pub page_request_fields: HashMap<u32, HashMap<String, String>>,
+    /// The engine may tile large pages (`LiteParseConfig::ocr_tiling`): a page whose render was
+    /// capped below the requested resolution also gets a greyscale render at its source
+    /// resolution, for tiles to be cut from (see `OcrRaster::hires`).
+    pub tiling: bool,
 }
 
 impl Default for OcrRenderOptions {
     fn default() -> Self {
         Self {
+            tiling: false,
             max_rasters: 0,
             dpi: crate::config::DEFAULT_DPI,
             page_images: HashMap::new(),
@@ -255,6 +264,7 @@ impl OcrTaskPool {
             dpi: raster.dpi,
             request_fields: raster.request_fields.clone(),
             tiling: self.tiling,
+            hires: raster.hires.clone(),
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -992,6 +1002,26 @@ const DESPECKLE_MIN_DPI: f32 = 200.0;
 /// backgrounds run in the hundreds; a clean scan has a handful.
 const DESPECKLE_MIN_DENSITY_PER_SQ_IN: f32 = 50.0;
 
+/// The dpi at which the largest page-covering image renders at its own pixel size.
+fn native_image_dpi(page_obj: &pdfium::Page) -> Option<f32> {
+    let (pw, ph) = (page_obj.width(), page_obj.height());
+    (0..page_obj.object_count())
+        .filter_map(|i| {
+            let obj = page_obj.object(i)?;
+            if !matches!(obj.kind(), pdfium::PageObjectKind::Image) {
+                return None;
+            }
+            let b = obj.bounds()?;
+            let (w, h) = (b.right - b.left, (b.top - b.bottom).abs());
+            if w < pw * 0.5 || h < ph * 0.5 {
+                return None;
+            }
+            let m = obj.image_metadata()?;
+            Some(m.width as f32 / w * 72.0)
+        })
+        .reduce(f32::max)
+}
+
 /// True if a top-level 1-bpp image covers the page. Checks both orientations
 /// because object bounds ignore `/Rotate`.
 fn is_bilevel_scan(page_obj: &pdfium::Page) -> bool {
@@ -1184,6 +1214,7 @@ pub(crate) fn render_pages_for_ocr_capped(
         despeckle_scans,
         request_fields,
         page_request_fields,
+        tiling,
     } = options;
     let (dpi, grayscale, render_form_fields, continue_on_page_error) = (
         *dpi,
@@ -1266,6 +1297,7 @@ pub(crate) fn render_pages_for_ocr_capped(
             let mask_native = has_native_text
                 && !replace_native
                 && matches!(garbled_scope(page), GarbledScope::None);
+            let image_was_rendered = !page_images.contains_key(&(page.page_number as u32));
             let (mut image, eff_dpi) = if let Some(source) =
                 page_images.get(&(page.page_number as u32))
             {
@@ -1280,10 +1312,21 @@ pub(crate) fn render_pages_for_ocr_capped(
                     max_long_edge.unwrap_or(0),
                 );
                 if long_edge_pt > 0.0 {
-                    let max_dpi = MAX_OCR_RENDER_LONG_EDGE_PX * 72.0 / long_edge_pt;
+                    let max_dpi = std::env::var("LP_RENDER_CAP")
+                        .ok()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(MAX_OCR_RENDER_LONG_EDGE_PX)
+                        * 72.0
+                        / long_edge_pt;
                     if eff_dpi > max_dpi {
                         eff_dpi = max_dpi;
                     }
+                }
+                if std::env::var_os("LP_SRC_RES").is_some()
+                    && let Some(nd) = native_image_dpi(&page_obj)
+                {
+                    eprintln!("[srcres] render dpi {:.1} -> native {:.1}", eff_dpi, nd);
+                    eff_dpi = nd;
                 }
                 let bitmap = page_obj.render_with_form(eff_dpi, form.as_ref())?;
                 let width = bitmap.width() as u32;
@@ -1357,7 +1400,42 @@ pub(crate) fn render_pages_for_ocr_capped(
                 Vec::new()
             };
 
+            // Selective high-res pass (prototype, `LP_HIRES`): a greyscale render of the page at
+            // its embedded image's native resolution (else `LP_HIRES_SCALE` x the OCR dpi), long
+            // edge capped at `LP_HIRES_CAP`, for the engine to re-read small lines from.
+            let capped = image_was_rendered && eff_dpi < dpi * 0.99;
+            let hires = if std::env::var_os("LP_HIRES").is_some() || (*tiling && capped) {
+                let env = |k: &str, d: f32| {
+                    std::env::var(k)
+                        .ok()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(d)
+                };
+                let long_pt = page.page_width.max(page.page_height);
+                let target =
+                    native_image_dpi(&page_obj).unwrap_or(eff_dpi * env("LP_HIRES_SCALE", 2.5));
+                let hd = target.min(env("LP_HIRES_CAP", 14000.0) * 72.0 / long_pt.max(1.0));
+                if hd >= eff_dpi * 1.2 {
+                    let bitmap = page_obj.render_with_form(hd, form.as_ref())?;
+                    let (w, h) = (bitmap.width() as usize, bitmap.height() as usize);
+                    eprintln!(
+                        "[hires] page {} render {:.0} dpi -> hires {:.0} dpi ({}x{})",
+                        page.page_number, eff_dpi, hd, w, h
+                    );
+                    Some(std::sync::Arc::new(crate::ocr::HiresImage {
+                        data: bitmap.to_luma(),
+                        w,
+                        h,
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             Ok(Some(OcrRaster {
+                hires,
                 page_number: page.page_number,
                 image,
                 dpi: eff_dpi,
@@ -4085,6 +4163,7 @@ mod tests {
 
     fn make_rendered(idx: usize) -> OcrRaster {
         OcrRaster {
+            hires: None,
             has_native_text: false,
             image_rects: Vec::new(),
             replace_native: false,

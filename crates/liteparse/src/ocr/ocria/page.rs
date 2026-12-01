@@ -367,6 +367,24 @@ pub fn shift_result(r: &mut crate::ocr::OcrResult, dx: f32, dy: f32) {
     }
 }
 
+/// Scale a result's coordinates by `k` (a tile read at another resolution, back to page pixels).
+pub fn scale_result(r: &mut crate::ocr::OcrResult, k: f32) {
+    for v in r.bbox.iter_mut() {
+        *v *= k;
+    }
+    if let Some(poly) = r.polygon.as_mut() {
+        for p in poly.iter_mut() {
+            p[0] *= k;
+            p[1] *= k;
+        }
+    }
+    for w in r.words.iter_mut() {
+        for v in w.bbox.iter_mut() {
+            *v *= k;
+        }
+    }
+}
+
 /// Minimum blank-run width, in line heights, for a column gutter.
 const GUTTER_MIN: f64 = 0.4;
 

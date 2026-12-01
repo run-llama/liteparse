@@ -83,7 +83,10 @@ impl Detector {
             pool,
             long_side,
             thresh,
-            min_score: 0.6,
+            min_score: std::env::var("LP_DET_MINSCORE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.6),
             merge,
             adaptive: None,
             faint: None,
@@ -153,11 +156,128 @@ impl Detector {
         let Some(a) = self.adaptive else {
             return false;
         };
+        let (boxes, scale, _) = first;
+        {
+            let mut hs: Vec<f32> = boxes
+                .iter()
+                .map(|q| {
+                    let (_, y0, _, y1) = extent(q);
+                    (y1 - y0) * *scale as f32
+                })
+                .collect();
+            hs.sort_by(f32::total_cmp);
+            let cover: f32 = boxes
+                .iter()
+                .map(|q| {
+                    let (x0, y0, x1, y1) = extent(q);
+                    (x1 - x0) * (y1 - y0)
+                })
+                .sum::<f32>()
+                / (img.w * img.h).max(1) as f32;
+            eprintln!(
+                "[tiledbg] img={}x{} max_side={} boxes={} scale={:.3} median_h={:?} cover={:.3}",
+                img.w,
+                img.h,
+                a.max_side,
+                boxes.len(),
+                scale,
+                hs.get(hs.len() / 2),
+                cover
+            );
+        }
         if img.w.max(img.h) <= a.max_side {
             return false;
         }
-        let (boxes, scale, _) = first;
+        if std::env::var("LP_TILE_FORCE").is_ok() {
+            return true;
+        }
         dense_text(boxes, *scale, img.w, img.h)
+    }
+
+    /// Tiles for a page whose body lines are `line_h` px high: large enough that the detector,
+    /// reading each tile at its long side, sees them near the adaptive pass's target height
+    /// (never smaller than `base`), overlapping by a third so a column line lies whole in one.
+    pub fn tiling_for(&self, line_h: f32, base: super::Tiling) -> super::Tiling {
+        let target = self.adaptive.map_or(22.0, |a| a.target_h);
+        let size = ((self.long_side as f32 * line_h / target) as usize).max(base.size);
+        super::Tiling {
+            size,
+            overlap: (size / 3).max(base.overlap),
+        }
+    }
+
+    /// Whether the page's body text is too small for any whole-page pass to resolve: its line
+    /// height measured at the image's own resolution (the detector run unscaled on a few probe
+    /// crops), shrunk to the adaptive pass's largest side, falls under the adaptive pass's
+    /// `min_h`. Such a page (a sheet of many pages, a large-format plan) loses most of its lines
+    /// unless it is read in tiles; a page whose lines merely are many reads best whole.
+    /// Returns the measured line height (image pixels) when the page needs tiles.
+    pub fn lines_too_small(&self, img: &Img) -> Result<Option<f32>, OcriaError> {
+        let Some(a) = self.adaptive else {
+            return Ok(None);
+        };
+        let long = img.w.max(img.h);
+        if long <= a.max_side {
+            return Ok(None);
+        }
+        let c = self.long_side.min(img.w).min(img.h);
+        let mut hs: Vec<(f32, f32)> = Vec::new();
+        for &(fx, fy) in &[
+            (0.25f32, 0.25f32),
+            (0.75, 0.25),
+            (0.5, 0.5),
+            (0.25, 0.75),
+            (0.75, 0.75),
+        ] {
+            let x0 = ((fx * img.w as f32) as usize)
+                .saturating_sub(c / 2)
+                .min(img.w - c);
+            let y0 = ((fy * img.h as f32) as usize)
+                .saturating_sub(c / 2)
+                .min(img.h - c);
+            let crop = img.crop_rect(x0, y0, x0 + c, y0 + c);
+            let (boxes, scale, _) = self.detect_at(&crop, c)?;
+            hs.extend(
+                boxes
+                    .iter()
+                    .map(|q| {
+                        (
+                            quad_h(q) * scale as f32,
+                            norm([q[1][0] - q[0][0], q[1][1] - q[0][1]]),
+                        )
+                    })
+                    .filter(|&(h, _)| h >= ADAPTIVE_MIN_TEXT_H),
+            );
+        }
+        if hs.len() < 8 {
+            return Ok(None);
+        }
+        // the line height half the measured line length lies under
+        hs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total: f32 = hs.iter().map(|x| x.1).sum();
+        let mut acc = 0f32;
+        let mut h = hs.last().unwrap().0;
+        for &(hk, len) in &hs {
+            acc += len;
+            if acc >= 0.5 * total {
+                h = hk;
+                break;
+            }
+        }
+        let at_max = h * a.max_side as f32 / long as f32;
+        let min_h = std::env::var("LP_TILE_NEED_H")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(a.min_h);
+        eprintln!(
+            "[tilegate] native line h {:.1} px, at whole-page max side {} -> {:.1} px (min {}): tile {}",
+            h,
+            a.max_side,
+            at_max,
+            min_h,
+            at_max < min_h
+        );
+        Ok((at_max < min_h).then_some(h))
     }
 
     /// The long side for [`Adaptive`]'s second pass and the small print's line height in image
@@ -229,7 +349,7 @@ impl Detector {
 
     /// One detection pass with the page's long side resized to `long_side` (never enlarged);
     /// also returns the resize scale and the faint candidates.
-    fn detect_at(
+    pub fn detect_at(
         &self,
         img: &Img,
         long_side: usize,
@@ -605,7 +725,10 @@ pub fn order_quad(q: &Quad) -> Quad {
 /// longest member's axis.
 pub fn merge_collinear(boxes: &[Quad], gap: f32) -> Vec<Quad> {
     const MAX_TILT: f32 = 0.35;
-    const MAX_PERP: f32 = 0.35;
+    let max_perp: f32 = std::env::var("LP_MERGE_PERP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.35);
     const MIN_H_RATIO: f32 = 0.6;
     const MAX_DANGLE: f32 = 0.07;
     let n = boxes.len();
@@ -654,7 +777,7 @@ pub fn merge_collinear(boxes: &[Quad], gap: f32) -> Vec<Quad> {
                 let ok = along > 0.0
                     && hgt[a].min(hgt[b]) / hgt[a].max(hgt[b]) >= MIN_H_RATIO
                     && (u[a][0] * u[b][0] + u[a][1] * u[b][1]).abs() >= cos_min
-                    && perp <= MAX_PERP * hm
+                    && perp <= max_perp * hm
                     && g <= gap * hm
                     && g >= -0.5 * len[a].min(len[b]);
                 if ok {
@@ -771,7 +894,12 @@ fn dense_text(boxes: &[Quad], scale: f64, w: usize, h: usize) -> bool {
         })
         .sum::<f32>()
         / (w * h).max(1) as f32;
-    hs[hs.len() / 2] <= TILE_MAX_MEDIAN_H && cover >= TILE_MIN_TEXT_COVER
+    hs[hs.len() / 2] <= TILE_MAX_MEDIAN_H
+        && cover
+            >= std::env::var("LP_TILE_COVER")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(TILE_MIN_TEXT_COVER)
 }
 
 #[cfg(test)]
