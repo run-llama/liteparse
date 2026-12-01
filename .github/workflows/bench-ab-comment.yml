@@ -1,0 +1,67 @@
+name: Bench A/B comment
+
+# Posts (or updates) the Bench A/B report on its PR. A separate workflow because a PR from a fork
+# runs Bench A/B with a read-only token. This one runs from main and never checks out or runs PR
+# code: it reads the report artifact as text and posts it.
+
+on:
+  workflow_run:
+    workflows: [Bench A/B]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-ab-report
+          path: report
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+        continue-on-error: true
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const run = context.payload.workflow_run;
+            // The PR comes from the run, not from the artifact: a pull_request run by its head
+            // commit (fork PRs leave run.pull_requests empty), a dispatch by its run name.
+            let pr;
+            if (run.event === 'pull_request') {
+              pr = run.pull_requests?.[0]?.number;
+              if (!pr) {
+                const open = await github.paginate(github.rest.pulls.list,
+                  { owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100 });
+                pr = open.find(p => p.head.sha === run.head_sha)?.number;
+              }
+            } else {
+              pr = Number((run.display_title.match(/^Bench A\/B PR (\d+)$/) || [])[1]);
+            }
+            if (!pr) { core.info('no PR for this run'); return; }
+
+            let body;
+            if (fs.existsSync('report/report.md')) {
+              body = fs.readFileSync('report/report.md', 'utf8').slice(0, 60000);
+            } else {
+              body = `<!-- bench-ab -->\n## Benchmark A/B\n\nNo report: the run ended ${run.conclusion}.`;
+            }
+            body += `\n\n[Run](${run.html_url}) · ${run.head_sha.slice(0, 7)}`;
+
+            const comments = await github.paginate(github.rest.issues.listComments,
+              { owner: context.repo.owner, repo: context.repo.repo, issue_number: pr, per_page: 100 });
+            const mine = comments.find(c => c.user.type === 'Bot' && c.body.startsWith('<!-- bench-ab -->'));
+            if (mine) {
+              await github.rest.issues.updateComment(
+                { owner: context.repo.owner, repo: context.repo.repo, comment_id: mine.id, body });
+            } else {
+              await github.rest.issues.createComment(
+                { owner: context.repo.owner, repo: context.repo.repo, issue_number: pr, body });
+            }
