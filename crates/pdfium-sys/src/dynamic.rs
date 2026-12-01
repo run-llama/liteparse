@@ -160,6 +160,12 @@ pub struct PdfiumBindings {
     pub FPDFPageObj_HasTransparency: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BOOL>,
     pub FPDFPageObj_CountMarks:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
+    pub FPDFText_SetCharcodes:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const u32, usize) -> FPDF_BOOL>,
+    pub FPDFText_SetPositions:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const f32, usize) -> FPDF_BOOL>,
+    pub FPDFPageObj_SetMatrix:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
     /// Fork API (chromium/8193+): a text object's own glyphs, which a text
     /// page may merge or drop.
     pub FPDFTextObj_CountGlyphs:
@@ -686,6 +692,9 @@ impl PdfiumBindings {
             FPDFPageObj_TransformClipPath: load_fn_opt!(lib, "FPDFPageObj_TransformClipPath"),
             FPDFPageObj_HasTransparency: load_fn_opt!(lib, "FPDFPageObj_HasTransparency"),
             FPDFPageObj_CountMarks: load_fn_opt!(lib, "FPDFPageObj_CountMarks"),
+            FPDFText_SetCharcodes: load_fn_opt!(lib, "FPDFText_SetCharcodes"),
+            FPDFText_SetPositions: load_fn_opt!(lib, "FPDFText_SetPositions"),
+            FPDFPageObj_SetMatrix: load_fn_opt!(lib, "FPDFPageObj_SetMatrix"),
             FPDFTextObj_CountGlyphs: load_fn_opt!(lib, "FPDFTextObj_CountGlyphs"),
             FPDFTextObj_GetGlyphs: load_fn_opt!(lib, "FPDFTextObj_GetGlyphs"),
             FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),

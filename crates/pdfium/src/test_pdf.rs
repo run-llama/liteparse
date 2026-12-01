@@ -37,7 +37,7 @@ pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 /// Whether `text` appears in `pdf`, literally or as hex, in the file or any
-/// inflated stream.
+/// inflated stream, including split across the strings of a `TJ` array.
 pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
     let hex: String = text.bytes().map(|b| format!("{b:02X}")).collect();
     let needles = [
@@ -52,6 +52,8 @@ pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
         outside_streams[range].fill(b' ');
     }
     haystacks.push(outside_streams);
+    let joined: Vec<Vec<u8>> = haystacks.iter().map(|h| join_tj_strings(h)).collect();
+    haystacks.extend(joined);
     haystacks.iter().any(|haystack| {
         needles.iter().any(|needle| {
             haystack
@@ -59,6 +61,57 @@ pub(crate) fn mentions(pdf: &[u8], text: &str) -> bool {
                 .any(|w| w == needle.as_slice())
         })
     })
+}
+
+/// The contents of the strings in each `[...]` array of `data`, joined, so
+/// `[(He) -20 (llo)]` gives `Hello` and `[<48> 5 <65>]` gives `4865`.
+fn join_tj_strings(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'[' => depth += 1,
+            b']' if depth > 0 => {
+                depth -= 1;
+                out.push(b' ');
+            }
+            b'(' if depth > 0 => {
+                let mut nesting = 1;
+                i += 1;
+                while i < data.len() {
+                    match data[i] {
+                        // Keep escapes as written, so `\(` cannot close.
+                        b'\\' if i + 1 < data.len() => {
+                            out.extend_from_slice(&data[i..i + 2]);
+                            i += 2;
+                            continue;
+                        }
+                        b'(' => nesting += 1,
+                        b')' => nesting -= 1,
+                        _ => {}
+                    }
+                    if nesting == 0 {
+                        break;
+                    }
+                    out.push(data[i]);
+                    i += 1;
+                }
+            }
+            b'<' if depth > 0 => {
+                i += 1;
+                while i < data.len() && data[i] != b'>' {
+                    if !data[i].is_ascii_whitespace() {
+                        out.push(data[i]);
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }
 
 /// `data` inflated, or as it is when it does not inflate.
@@ -101,4 +154,18 @@ fn stream_ranges(pdf: &[u8]) -> Vec<std::ops::Range<usize>> {
         from = end + b"endstream".len();
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_finds_words_split_across_tj_strings() {
+        let page = |content: &[u8]| pdf(&[stream("", content)]);
+        assert!(mentions(&page(b"[(He) -20 (llo)] TJ"), "Hello"));
+        assert!(mentions(&page(b"[<48> .0001 <656C> 3 <6C6F>] TJ"), "Hello"));
+        assert!(mentions(&page(b"[(a\\)b) 5 (c)] TJ"), "a\\)bc"));
+        assert!(!mentions(&page(b"[(Hel) -20 (p)] TJ (lo) Tj"), "Hello"));
+    }
 }
