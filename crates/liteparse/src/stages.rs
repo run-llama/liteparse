@@ -550,7 +550,7 @@ pub fn run_layout_model(
     };
     #[cfg(target_arch = "wasm32")]
     let models: Vec<crate::table_model::PageModel> = inputs.iter().map(run).collect();
-    for ((page_number, _), pm) in inputs.iter().zip(models) {
+    for ((page_number, input), pm) in inputs.iter().zip(models) {
         if let Some(pp) = pages.iter_mut().find(|p| p.page_number == *page_number) {
             pp.model_tables = pm.tables;
             pp.model_classes = pm.classes;
@@ -559,6 +559,73 @@ pub fn run_layout_model(
             crate::resegment::resegment_by_model_blocks(pp);
             // reorder blocks when the model ships a reading-order head (no-op otherwise)
             crate::resegment::reorder_by_model_order(pp);
+            // decode display-math blocks on scanned/OCR pages when optional MathReader is installed
+            #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+            if input.ocr {
+                apply_scanned_formulas(pp, input);
+            }
+        }
+    }
+}
+
+/// On scanned/OCR pages only, decode LayoutNet `"Formula"` blocks via the optional KV-cached
+/// `MathReader` (`mr_enc.onnx` + `mr_dec.onnx`) and replace their projected OCR lines with
+/// `$$<latex>$$`. No-op when the math ONNX files are absent or on born-digital pages.
+#[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+fn apply_scanned_formulas(page: &mut ParsedPage, input: &LayoutInput) {
+    let formula_blocks: Vec<crate::types::Rect> = page
+        .model_blocks
+        .iter()
+        .filter(|b| crate::table_model::BLOCK_CLASSES.get(b.class) == Some(&"Formula"))
+        .map(|b| b.bbox.clone())
+        .collect();
+    if formula_blocks.is_empty() || page.projected_lines.is_empty() {
+        return;
+    }
+    let Some(mr) = crate::ocr::ocria::math::MathReader::global() else {
+        return;
+    };
+    for bbox in &formula_blocks {
+        let Some((grey, cw, ch)) = input.crop_grey(bbox) else {
+            continue;
+        };
+        let Some(latex) = mr.read(&grey, cw, ch) else {
+            continue;
+        };
+        // Find all projected lines whose center falls inside this Formula block.
+        let mut hit_indices = Vec::new();
+        for (i, line) in page.projected_lines.iter().enumerate() {
+            let cx = line.bbox.x + line.bbox.width * 0.5;
+            let cy = line.bbox.y + line.bbox.height * 0.5;
+            if cx >= bbox.x
+                && cx <= bbox.x + bbox.width
+                && cy >= bbox.y
+                && cy <= bbox.y + bbox.height
+            {
+                hit_indices.push(i);
+            }
+        }
+        if hit_indices.is_empty() {
+            continue;
+        }
+        let first = hit_indices[0];
+        let formula_text = format!("$${latex}$$");
+        let mut first_line = page.projected_lines[first].clone();
+        first_line.bbox = bbox.clone();
+        first_line.text = formula_text.clone();
+        if let Some(mut sp) = first_line.spans.into_iter().next() {
+            sp.text = formula_text;
+            sp.x = bbox.x;
+            sp.y = bbox.y;
+            sp.width = bbox.width;
+            sp.height = bbox.height;
+            first_line.spans = vec![sp];
+        } else {
+            first_line.spans = Vec::new();
+        }
+        page.projected_lines[first] = first_line;
+        for &idx in hit_indices[1..].iter().rev() {
+            page.projected_lines.remove(idx);
         }
     }
 }

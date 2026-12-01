@@ -57,6 +57,22 @@ impl PageInput {
         }
     }
 
+    /// Crop a page-point rectangle from the page render as grayscale bytes (used for scanned
+    /// display-math blocks when the optional MathReader ONNX model is installed).
+    #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+    pub fn crop_grey(&self, bbox: &crate::types::Rect) -> Option<(Vec<u8>, usize, usize)> {
+        let (raw, _, _) = self.raw.as_ref()?;
+        let pad_x = (bbox.width as f64 * 0.04).clamp(2.0, 12.0);
+        let pad_y = (bbox.height as f64 * 0.12).clamp(2.0, 12.0);
+        raw.crop_grey(
+            (bbox.x as f64 - pad_x).max(0.0),
+            (bbox.y as f64 - pad_y).max(0.0),
+            (bbox.x as f64 + bbox.width as f64 + pad_x).min(self.wh.0),
+            (bbox.y as f64 + bbox.height as f64 + pad_y).min(self.wh.1),
+            self.wh,
+        )
+    }
+
     /// Render the page for the ruling lines and the image branch, for an input built by
     /// [`page_input`] with neither. The render (unlike the units, whose character boxes PDFium
     /// reports differently once extraction has run on the page) is the same from a reopened

@@ -627,6 +627,48 @@ impl RawRaster {
         }
         g
     }
+
+    /// Crop a page-point rectangle `(x0, y0, x1, y1)` out of the raw render as grayscale bytes.
+    pub(crate) fn crop_grey(
+        &self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        page_wh: (f64, f64),
+    ) -> Option<(Vec<u8>, usize, usize)> {
+        if self.w < 4 || self.h < 4 || page_wh.0 <= 0.0 || page_wh.1 <= 0.0 {
+            return None;
+        }
+        let sx = self.w as f64 / page_wh.0;
+        let sy = self.h as f64 / page_wh.1;
+        let px0 = ((x0 * sx).floor() as isize).clamp(0, self.w as isize) as usize;
+        let py0 = ((y0 * sy).floor() as isize).clamp(0, self.h as isize) as usize;
+        let px1 = ((x1 * sx).ceil() as isize).clamp(0, self.w as isize) as usize;
+        let py1 = ((y1 * sy).ceil() as isize).clamp(0, self.h as isize) as usize;
+        if px1 <= px0 + 3 || py1 <= py0 + 3 {
+            return None;
+        }
+        let cw = px1 - px0;
+        let ch = py1 - py0;
+        let bpp = self.bpp;
+        let mut g = vec![0u8; cw * ch];
+        for y in 0..ch {
+            let src = &self.buf[(py0 + y) * self.stride + px0 * bpp
+                ..(py0 + y) * self.stride + (px0 + cw) * bpp];
+            let dst = &mut g[y * cw..(y + 1) * cw];
+            if bpp == 1 {
+                dst.copy_from_slice(src);
+            } else {
+                for (d, p) in dst.iter_mut().zip(src.chunks_exact(bpp)) {
+                    *d =
+                        ((4899 * p[0] as u32 + 9617 * p[1] as u32 + 1868 * p[2] as u32 + (1 << 13))
+                            >> 14) as u8;
+                }
+            }
+        }
+        Some((g, cw, ch))
+    }
 }
 
 impl std::fmt::Debug for RawRaster {
