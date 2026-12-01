@@ -166,6 +166,18 @@ pub struct PdfiumBindings {
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const f32, usize) -> FPDF_BOOL>,
     pub FPDFPageObj_SetMatrix:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
+    /// Fork API (chromium/8193+): a text object's own glyphs, which a text
+    /// page may merge or drop.
+    pub FPDFTextObj_CountGlyphs:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
+    pub FPDFTextObj_GetGlyphs: Option<
+        unsafe extern "C" fn(
+            FPDF_PAGEOBJECT,
+            std::os::raw::c_int,
+            std::os::raw::c_int,
+            *mut FPDF_GLYPH_LP,
+        ) -> std::os::raw::c_int,
+    >,
     /// `fpdf_save.h`: writing a document back out (see
     /// `Document::save_to_bytes`). Optional: a trimmed build without them
     /// cannot save, which a read-only parse never needs.
@@ -683,6 +695,8 @@ impl PdfiumBindings {
             FPDFText_SetCharcodes: load_fn_opt!(lib, "FPDFText_SetCharcodes"),
             FPDFText_SetPositions: load_fn_opt!(lib, "FPDFText_SetPositions"),
             FPDFPageObj_SetMatrix: load_fn_opt!(lib, "FPDFPageObj_SetMatrix"),
+            FPDFTextObj_CountGlyphs: load_fn_opt!(lib, "FPDFTextObj_CountGlyphs"),
+            FPDFTextObj_GetGlyphs: load_fn_opt!(lib, "FPDFTextObj_GetGlyphs"),
             FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
             FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),

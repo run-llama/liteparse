@@ -1790,6 +1790,25 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn FPDFFont_GetCharGlyphIndex(font: FPDF_FONT, char_code: u32) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct FPDF_GLYPH_LP_ {
+    pub char_code: ::std::os::raw::c_uint,
+    pub x: f32,
+    pub y: f32,
+}
+pub type FPDF_GLYPH_LP = FPDF_GLYPH_LP_;
+unsafe extern "C" {
+    pub fn FPDFTextObj_CountGlyphs(text_object: FPDF_PAGEOBJECT) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn FPDFTextObj_GetGlyphs(
+        text_object: FPDF_PAGEOBJECT,
+        start_index: ::std::os::raw::c_int,
+        count: ::std::os::raw::c_int,
+        buffer: *mut FPDF_GLYPH_LP,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn FPDFGlyphPath_CountGlyphSegments(glyphpath: FPDF_GLYPHPATH) -> ::std::os::raw::c_int;
 }
