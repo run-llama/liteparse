@@ -3,30 +3,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PDFIUM_RELEASE_TAG: &str = "chromium/8172";
+const PDFIUM_RELEASE_TAG: &str = "chromium/8193";
 const PDFIUM_RELEASE_URL: &str = "https://github.com/run-llama/pdfium-binaries/releases/download";
 
 /// The release `PDFIUM_SHA256` describes; it must equal `PDFIUM_RELEASE_TAG`.
 /// `node scripts/update-pdfium-sha256.mjs` rewrites it and every hash below
 /// for the current `PDFIUM_RELEASE_TAG`. Renovate runs it when it bumps the
 /// tag; after changing the tag by hand, run it yourself.
-const PDFIUM_SHA256_TAG: &str = "chromium/8172";
+const PDFIUM_SHA256_TAG: &str = "chromium/8193";
 
 /// sha256 of each `<asset>.tgz` in the `PDFIUM_SHA256_TAG` release. A download
 /// that does not match is rejected. packages/python/scripts/download-pdfium.sh
 /// reads this table too, so keep one `("<asset>", "<sha256>"),` per line.
 #[rustfmt::skip]
 const PDFIUM_SHA256: &[(&str, &str)] = &[
-    ("pdfium-mac-arm64", "7d4b806918e178bdb535563f58753f7cd946b2336cd9a5e65c3889768fa4b44d"),
-    ("pdfium-mac-x64", "27b848eaa96bb561fc5bce049bc7a4367715abbe1d1d7a422294e54b1aa4b311"),
-    ("pdfium-linux-x64", "8562f2b56bff77b1a9f559807fb4133a3897d5228973b3593cf56fc537c3cb8d"),
-    ("pdfium-linux-musl-x64", "78880dffefdde91e770fa6c83bad8020a064212a933e821fe6824ca9dc694a21"),
-    ("pdfium-linux-arm64", "b14f40a2671ecaf6ef2c2119fa8dc0f6273b32d6144ba191ed22065dce00e367"),
-    ("pdfium-linux-arm", "f532e2a1176b66c08704c6320425260b25a440fa208cbdbfe32a44fd4d19ba79"),
-    ("pdfium-win-x64", "e09408aadee8acf729b4c8c852985f05e1ee40652620d251f7ac1eba2e70cd02"),
-    ("pdfium-win-arm64", "2f6475b3f5e3293d5472b3ec4e8c85cf72d92c5c8cf8c509e1438ffcf0bc00ac"),
-    ("pdfium-win-x86", "4921903223eef6587bfac5b91cbe506e91546e88acc7cf33c944f8112f4c10c5"),
-    ("pdfium-wasi-wasm", "4c279f7b1068ff69ae44ead83e91385a92b16062c23a4459986791e126c70ccc"),
+    ("pdfium-mac-arm64", "aa30b19e440283100ca716ed3f9cd920a2069e52de0dfbcfc614ab3f21df6ff8"),
+    ("pdfium-mac-x64", "ad35a5b886f72134bbdb817f17ff7c76df50faf191d8f75688ece68f22506975"),
+    ("pdfium-linux-x64", "710f32f225a40161fe08d0abadb900661a85a7995ce618d7e56825ec6521df75"),
+    ("pdfium-linux-musl-x64", "09b7daa839e403b4c4fbc430b97428982b5ac5a6caa7eaf46bf04b97309a30da"),
+    ("pdfium-linux-arm64", "fd2706a65384f997619e02f11c2689bc5624ca66803e019b400d540b7e7d4f75"),
+    ("pdfium-linux-arm", "8783c82198d997f6b8205afffec3cb053460cbec30a64861f7e3deededdbf378"),
+    ("pdfium-win-x64", "65806cf686e162a01703d7f4da9ae0ff9a2070f076b3e2620de15ecad838f950"),
+    ("pdfium-win-arm64", "8da78ef32520c3aab385ad4421f87fd9f09b4667d20e3316e907fa9441187ee1"),
+    ("pdfium-win-x86", "237353a419cd154274c85d73ae01cf6a5ea7ece5d22e2900e97aabb65b4dc916"),
+    ("pdfium-wasi-wasm", "5d9d26b5aec930f8ed22a5275f3b426f8a04faab1a108f890ba5994b24e99e49"),
 ];
 
 /// Download attempts before the build fails, and the wait before the first
