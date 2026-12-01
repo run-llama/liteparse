@@ -302,7 +302,7 @@ impl LiteParse {
     fn open_document<'lib>(
         &self,
         lib: &'lib Library,
-        input: &PdfInput,
+        input: &'lib PdfInput,
         password: Option<&str>,
     ) -> Result<pdfium::Document<'lib>, LiteParseError> {
         stages::open(
@@ -995,6 +995,8 @@ impl LiteParse {
                     t_tin.elapsed().as_secs_f64() * 1000.0
                 ));
             }
+            // Close the documents before handing out the input they read from.
+            drop((pristine_document, document));
             #[cfg(target_arch = "wasm32")]
             let repaired_input: Option<crate::types::PdfInput> = None;
             // `lib` is dropped here, releasing the PDFium lock.
@@ -1028,7 +1030,8 @@ impl LiteParse {
             let ocr_input = repaired_input.as_ref().unwrap_or(validated_input);
             let mut scan_start = 0usize;
             let mut ocr_tasks =
-                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers);
+                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers)
+                    .with_tiling(self.config.ocr_tiling);
             // Deferred table-input renders: inputs before `table_next` have theirs.
             let deferred_net = table_net.filter(|_| defer_table_inputs);
             let mut table_next = 0usize;

@@ -668,6 +668,7 @@ pub fn classify_page_with_filters(
     let mut blocks = stitch_regions(blocks, &region_boundaries);
     for b in blocks.iter_mut() {
         super::table_fix::fix_block(&mut b.block);
+        super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
     }
     blocks.extend(footer_lines.iter().map(|line| {
         PositionedBlock::sourced(
@@ -1527,11 +1528,11 @@ fn classify_region(
                 state.reset_list();
                 let inline = render_line_inline(line);
                 let raw = collapse_whitespace(text);
-                // Strike has no block-level Paragraph flag, so a struck line
-                // must keep the per-line `inline` rendering (which emits `~~…~~`)
+                // Strike, underline, mono, and script have no block-level Paragraph flag,
+                // so a line carrying any of them must keep the per-line `inline` rendering
                 // rather than take the uniform raw-text fast path.
                 let uniform = line_uniform_style(line)
-                    .filter(|s| !s.strike)
+                    .filter(|s| !s.strike && !s.underline && !s.mono && !s.sup && !s.sub)
                     .map(|s| (s.bold, s.italic));
                 state.paragraph = Some(ParaAccum {
                     raw,

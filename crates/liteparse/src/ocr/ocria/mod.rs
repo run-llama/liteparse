@@ -65,6 +65,27 @@ type PageReads = (Vec<rec::Read>, bool, usize);
 /// specks read as "|", "l" or a letter pair at 0.5-0.7; the lone "1"s of issue #615 read at 0.97+.
 const FAINT_CONF: f32 = 0.9;
 
+/// A page read at no more than this confidence, from at least `SIDEWAYS_RETRY_MIN_BOXES`
+/// boxes, is tried a quarter turn round before its read is kept (see `run_page`).
+const SIDEWAYS_RETRY_MAX_CONF: f32 = 0.56;
+const SIDEWAYS_RETRY_MIN_BOXES: usize = 4;
+/// ...and at most this share of its boxes are long horizontal lines: a page read upright
+/// has plenty, a page on its side has almost none.
+const SIDEWAYS_RETRY_MAX_LONG_SHARE: f32 = 0.45;
+/// How much better the turned page's sample must read than the upright page did.
+const SIDEWAYS_RETRY_MARGIN: f32 = 0.15;
+
+/// Mean confidence of a page's reads, weighted by characters.
+fn read_conf(reads: &[rec::Read]) -> f32 {
+    let (mut num, mut den) = (0f32, 0f32);
+    for (t, c, _) in reads {
+        let n = t.trim().chars().count().max(1) as f32;
+        num += c * n;
+        den += n;
+    }
+    if den > 0.0 { num / den } else { 0.0 }
+}
+
 /// Detector thresholds for a model without `det.meta.json`.
 const DET_THRESH: f32 = 0.5;
 const DET_MERGE: f32 = 0.6;
@@ -87,6 +108,12 @@ const DET_ADAPTIVE: Option<det::Adaptive> = Some(det::Adaptive {
 });
 #[cfg(target_arch = "wasm32")]
 const DET_ADAPTIVE: Option<det::Adaptive> = None;
+
+/// A tiled page's first-pass line at least this many times the page's median line height is also
+/// read once at page scale (`OcriaEngine::with_large_lines`).
+const TILE_LARGE_LINE: f32 = 2.5;
+/// Least height, as a share of a large line's box, of a tile reading it replaces.
+const LARGE_PIECE_H: f32 = 0.4;
 
 /// Pipeline switches and thresholds. The defaults are the benchmarked configuration.
 #[derive(Clone, Debug)]
@@ -112,6 +139,21 @@ pub struct OcriaOptions {
     pub junk: bool,
     /// Read faint short tokens next to detected lines, kept at `FAINT_CONF` (None = off).
     pub faint: Option<det::Faint>,
+    /// Tile geometry for large pages of dense small text, used when a request asks for tiling
+    /// (`OcrOptions::tiling`; see [`Detector::dense_large_page`], [`OcriaEngine::run_tiled`]).
+    /// None = never tile.
+    pub tiles: Option<Tiling>,
+}
+
+/// Tile geometry for [`OcriaEngine::run_tiled`], in image pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Tiling {
+    /// Tile side. Smaller than the detector's long side, so each tile is detected unscaled and
+    /// covers few enough lines that neighbouring columns don't run together.
+    pub size: usize,
+    /// Overlap between neighbouring tiles. A line is kept from the tile whose core holds its
+    /// centre, so only a line longer than the overlap can come back cut.
+    pub overlap: usize,
 }
 
 impl Default for OcriaOptions {
@@ -129,6 +171,10 @@ impl Default for OcriaOptions {
             faint: Some(det::Faint {
                 thresh: 0.1,
                 max: 24,
+            }),
+            tiles: Some(Tiling {
+                size: 1024,
+                overlap: 300,
             }),
         }
     }
@@ -348,8 +394,20 @@ impl OcriaEngine {
 
     /// OCR one page image (RGB or grey, row-major).
     pub fn run(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<OcrResult>, OcriaError> {
+        self.run_with(data, width, height, false)
+    }
+
+    /// [`Self::run`], reading a large page of dense small text in tiles when `tiling` is set and
+    /// the engine has a tile geometry (`OcriaOptions::tiles`).
+    pub fn run_with(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        tiling: bool,
+    ) -> Result<Vec<OcrResult>, OcriaError> {
         let t0 = web_time::Instant::now();
-        let out = self.run_page(data, width, height);
+        let out = self.run_page(data, width, height, tiling);
         self.pages
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.run_us.fetch_add(
@@ -359,7 +417,13 @@ impl OcriaEngine {
         out
     }
 
-    fn run_page(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<OcrResult>, OcriaError> {
+    fn run_page(
+        &self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        tiling: bool,
+    ) -> Result<Vec<OcrResult>, OcriaError> {
         let (w, h) = (width as usize, height as usize);
         let ch = if data.len() == w * h { 1 } else { 3 };
         let mut img0 = Img {
@@ -377,26 +441,174 @@ impl OcriaEngine {
                 data: img0.data.iter().flat_map(|&v| [v, v, v]).collect(),
             };
         }
-        let (mut boxes, mut faint) = self.det.detect_with_faint(&img0)?;
+        // the first pass decides tiling; an untiled page's detection continues from it
+        let first = self.det.first_pass(&img0)?;
+        if tiling
+            && let Some(t) = self.opts.tiles
+            && self.det.dense_large_page(&img0, &first)
+        {
+            return self.run_tiled(&img0, t, &first.0);
+        }
+        self.run_image_in(&img0, false, Some(first))
+    }
+
+    /// A page of small print too large for the detector's passes, read in overlapping tiles. Each
+    /// tile goes through the whole page pipeline ([`Self::run_image`]) at full resolution, and a
+    /// line is kept from the one tile whose core holds its centre: a tile's core is the tile minus
+    /// half the overlap on every side it shares with another tile, so the cores partition the page.
+    /// A line one tile sees whole and its neighbour sees cut has two different centres, so both
+    /// can pass; [`page::dedup_tiled`] keeps one.
+    /// `first`: the whole page's first-pass boxes. Its large lines (headlines, mastheads) are
+    /// wider than the tile overlap and come back cut from the tiles, so they are also read once
+    /// at page scale ([`Self::with_large_lines`]).
+    fn run_tiled(
+        &self,
+        img: &Img,
+        t: Tiling,
+        first: &[Quad],
+    ) -> Result<Vec<OcrResult>, OcriaError> {
+        let xs = page::tile_starts(img.w, t.size, t.overlap);
+        let ys = page::tile_starts(img.h, t.size, t.overlap);
+        // (result, whether it touches an edge its tile shares with another tile: maybe cut)
+        let mut out: Vec<(OcrResult, bool)> = Vec::new();
+        for (yi, &y0) in ys.iter().enumerate() {
+            let y1 = (y0 + t.size).min(img.h);
+            let (cy0, cy1) = page::tile_core(&ys, yi, img.h, t.size);
+            for (xi, &x0) in xs.iter().enumerate() {
+                let x1 = (x0 + t.size).min(img.w);
+                let (cx0, cx1) = page::tile_core(&xs, xi, img.w, t.size);
+                let tile = img.crop_rect(x0, y0, x1, y1);
+                for mut r in self.run_image_in(&tile, true, None)? {
+                    let (gx, gy) = (
+                        (r.bbox[0] + r.bbox[2]) / 2.0 + x0 as f32,
+                        (r.bbox[1] + r.bbox[3]) / 2.0 + y0 as f32,
+                    );
+                    if !(cx0 <= gx && gx < cx1 && cy0 <= gy && gy < cy1) {
+                        continue;
+                    }
+                    const EDGE: f32 = 6.0;
+                    let (tw, th) = ((x1 - x0) as f32, (y1 - y0) as f32);
+                    let cut = (r.bbox[0] <= EDGE && x0 > 0)
+                        || (r.bbox[2] >= tw - EDGE && x1 < img.w)
+                        || (r.bbox[1] <= EDGE && y0 > 0)
+                        || (r.bbox[3] >= th - EDGE && y1 < img.h);
+                    page::shift_result(&mut r, x0 as f32, y0 as f32);
+                    out.push((r, cut));
+                }
+            }
+        }
+        let mut out = page::dedup_tiled(out);
+        let large = page::large_lines(first, TILE_LARGE_LINE);
+        if !large.is_empty() {
+            out = self.with_large_lines(img, out, &large)?;
+        }
+        out.sort_by(|a, b| {
+            a.bbox[1]
+                .total_cmp(&b.bbox[1])
+                .then(a.bbox[0].total_cmp(&b.bbox[0]))
+        });
+        Ok(out)
+    }
+
+    /// Read `large` (page-scale boxes of a tiled page) once on the whole page, and let each reading
+    /// replace the tile readings of its pieces (centred in its box, at least [`LARGE_PIECE_H`] of
+    /// its height) when it reads at least as confidently as they
+    /// do, by character-weighted confidence. A large box that is really a few body lines run
+    /// together, or a picture, reads worse than its tiles and changes nothing.
+    fn with_large_lines(
+        &self,
+        img: &Img,
+        mut out: Vec<OcrResult>,
+        large: &[Quad],
+    ) -> Result<Vec<OcrResult>, OcriaError> {
+        let (reads, flip, _) = self.read(img, large, None)?;
+        if flip {
+            // the tiles read upright: a page-scale vote for upside down is not to be trusted here
+            return Ok(out);
+        }
+        for (quad, (text, conf, spans)) in large.iter().zip(reads) {
+            if text.trim().is_empty() || (self.opts.junk && page::is_junk(&text, conf)) {
+                continue;
+            }
+            let pts = if self.opts.orient {
+                page::reading_frame(quad, false, false, img.w)
+            } else {
+                *quad
+            };
+            let (x0, y0, x1, y1) = page::bounds(&pts);
+            // a tile reading of a piece of this line: centred in its box and of its type size (a
+            // smaller line the box also covers, such as a date line under a masthead, stays)
+            let inside = |r: &OcrResult| {
+                let (gx, gy) = ((r.bbox[0] + r.bbox[2]) / 2.0, (r.bbox[1] + r.bbox[3]) / 2.0);
+                x0 <= gx
+                    && gx <= x1
+                    && y0 <= gy
+                    && gy <= y1
+                    && r.bbox[3] - r.bbox[1] >= LARGE_PIECE_H * (y1 - y0)
+            };
+            let (mut num, mut den) = (0f32, 0f32);
+            for r in out.iter().filter(|r| inside(r)) {
+                let n = r.text.trim().chars().count() as f32;
+                num += r.confidence * n;
+                den += n;
+            }
+            if den > 0.0 && conf < num / den {
+                continue;
+            }
+            out.retain(|r| !inside(r));
+            let upright = pts[1][0] > pts[0][0]
+                && (pts[1][1] - pts[0][1]).abs() < 0.2 * (pts[1][0] - pts[0][0]);
+            let words = if upright {
+                word_boxes(&text, &spans, &pts)
+            } else {
+                Vec::new()
+            };
+            out.push(OcrResult {
+                text,
+                bbox: [x0.trunc(), y0.trunc(), x1.trunc(), y1.trunc()],
+                confidence: conf,
+                polygon: Some(pts),
+                words,
+                rotation: None,
+                faint: false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// OCR one RGB page image: the whole pipeline (detection, orientation, gutters, reading,
+    /// filters).
+    /// [`Self::run_image`]; `tile`: the image is one tile of a page already read upright, so it
+    /// makes no orientation decision of its own (a tile of a few lines can look sideways).
+    /// `first`: the first detection pass, when the caller already ran it on `img0`.
+    fn run_image_in(
+        &self,
+        img0: &Img,
+        tile: bool,
+        first: Option<det::FirstPass>,
+    ) -> Result<Vec<OcrResult>, OcriaError> {
+        let (mut boxes, mut faint) = match first {
+            Some(first) => self.det.detect_with_faint_from(img0, first)?,
+            None => self.det.detect_with_faint(img0)?,
+        };
         let mut sideways = false;
         let mut flip_hint: Option<bool> = None;
-        let turned;
-        let mut img = &img0;
+        let mut turned: Option<Img> = None;
         let tall = page::mostly_tall(&boxes);
-        if self.opts.orient && (page::looks_sideways(&boxes) || tall) {
+        if self.opts.orient && !tile && (page::looks_sideways(&boxes) || tall) {
             // maybe a page scanned on its side: detect again a quarter turn counter-clockwise and
             // keep that when it finds far more lines (the router's flip vote finishes 270 deg)
-            turned = img0.rot90(1);
-            let tboxes = self.det.detect(&turned)?;
+            let t = img0.rot90(1);
+            let tboxes = self.det.detect(&t)?;
             // a numeric table also has few long boxes, and turned, each stacked column of numbers
             // reads as one long line: the turn must also read better, not only find longer boxes
             // a page of upright boxes needs no line count: the turn must read clearly better
             let longer = page::long_lines(&tboxes) > 2 * page::long_lines(&boxes) + 5;
             let margin = if longer { 0.05 } else { 0.1 };
             if longer || tall {
-                let (conf_t, flip_t) = self.sample_conf(&turned, &tboxes)?;
+                let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
                 if conf_t > self.sample_conf(&img0, &boxes)?.0 + margin {
-                    img = &turned;
+                    turned = Some(t);
                     boxes = tboxes;
                     faint.clear();
                     sideways = true;
@@ -406,15 +618,89 @@ impl OcriaEngine {
                 }
             }
         }
+        let img = turned.as_ref().unwrap_or(img0);
         if self.opts.gutter {
             boxes = page::split_gutters(img, &boxes);
         }
-        let (mut reads, flip, dom) = if boxes.is_empty() {
+        let (mut reads, mut flip, mut dom) = if boxes.is_empty() {
             (Vec::new(), false, 0)
         } else {
             self.read(img, &boxes, flip_hint)?
         };
+        // Dense small print on its side can merge into a few wide blobs that pass for lines,
+        // so the box shapes above never suggest a turn; the read then comes out as garbage
+        // with low confidence and few long lines. Only then, try the quarter turn: a coarse
+        // detection first (it must find far more long lines), then the full detection and a
+        // sample read, which must read clearly better than the page just did.
+        if self.opts.orient
+            && !tile
+            && !sideways
+            && boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
+            && read_conf(&reads) < SIDEWAYS_RETRY_MAX_CONF
+            && (page::long_lines(&boxes) as f32)
+                <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32
+        {
+            let t = img0.rot90(1);
+            let coarse = self.det.detect_coarse(&t)?;
+            if page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
+                let tboxes = self.det.detect(&t)?;
+                let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
+                if conf_t > read_conf(&reads) + SIDEWAYS_RETRY_MARGIN {
+                    let t = turned.insert(t);
+                    boxes = if self.opts.gutter {
+                        page::split_gutters(t, &tboxes)
+                    } else {
+                        tboxes
+                    };
+                    faint.clear();
+                    sideways = true;
+                    (reads, flip, dom) = self.read(t, &boxes, Some(flip_t))?;
+                }
+            }
+        }
+        let img = turned.as_ref().unwrap_or(img0);
+        // a short token whose box reads as junk: read it again in its row's line band
+        if self.opts.junk && !flip && !sideways {
+            let mut retry: Vec<(usize, Quad)> = Vec::new();
+            for (k, (q, (text, conf, _))) in boxes.iter().zip(&reads).enumerate() {
+                if page::is_junk(text, *conf)
+                    && let Some(r) = page::row_box(q, &boxes, img)
+                {
+                    retry.push((k, r));
+                }
+            }
+            if !retry.is_empty() {
+                let crops: Vec<Img> = retry.iter().map(|(_, b)| page::crop(img, b)).collect();
+                let refs: Vec<&Img> = crops.iter().collect();
+                let res = self.rec_for(dom).read(&refs)?;
+                for ((k, _), (text, conf, _)) in retry.into_iter().zip(res) {
+                    let text = page::clean_latin(&text);
+                    // a detected box: the bar any detected box clears, not the faint one. It
+                    // keeps its own box: the band is wider, and reaching into a column gutter
+                    // it joins the lines either side into one
+                    if conf > reads[k].1
+                        && ((!page::is_junk(&text, conf) && page::is_short_token(&text))
+                            || page::is_table_symbol(&text, conf))
+                        && !page::in_gutter(&boxes[k], &boxes)
+                    {
+                        reads[k] = (text, conf, Vec::new());
+                    }
+                }
+            }
+        }
         let n_lines = boxes.len();
+        // a cell's symbol in a row of text: no letter or digit, and still no junk
+        let mut symbol: Vec<bool> = boxes
+            .iter()
+            .zip(&reads)
+            .map(|(q, (text, conf, _))| {
+                !flip
+                    && !sideways
+                    && page::is_table_symbol(text, *conf)
+                    && page::row_box(q, &boxes, img).is_some()
+                    && !page::in_gutter(q, &boxes)
+            })
+            .collect();
         if !faint.is_empty() && !flip {
             // with the page's recognizer: a lone glyph is too short for the router
             let crops: Vec<Img> = faint.iter().map(|b| page::crop(img, b)).collect();
@@ -422,15 +708,22 @@ impl OcriaEngine {
             let res = self.rec_for(dom).read(&refs)?;
             for (quad, (text, conf, _)) in faint.into_iter().zip(res) {
                 let text = page::clean_latin(&text);
-                if conf >= FAINT_CONF && page::is_short_token(&text) {
+                // a faint candidate sits in a row by construction
+                let sym = page::is_table_symbol(&text, conf);
+                if ((conf >= FAINT_CONF && page::is_short_token(&text)) || sym)
+                    && !page::in_gutter(&quad, &boxes[..n_lines])
+                {
                     boxes.push(quad);
                     reads.push((text, conf, Vec::new()));
+                    symbol.push(sym);
                 }
             }
         }
         let mut out = Vec::new();
         for (k, (quad, (text, conf, spans))) in boxes.iter().zip(reads).enumerate() {
-            if text.trim().is_empty() || (self.opts.junk && page::is_junk(&text, conf)) {
+            if text.trim().is_empty()
+                || (self.opts.junk && page::is_junk(&text, conf) && !symbol[k])
+            {
                 continue;
             }
             let pts = if self.opts.orient {
@@ -680,7 +973,7 @@ impl OcrEngine for OcriaEngine {
         image_data: &'c [u8],
         width: u32,
         height: u32,
-        _options: &'b OcrOptions,
+        options: &'b OcrOptions,
     ) -> Pin<
         Box<
             dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>>
@@ -689,7 +982,7 @@ impl OcrEngine for OcriaEngine {
         >,
     > {
         Box::pin(async move {
-            self.run(image_data, width, height)
+            self.run_with(image_data, width, height, options.tiling)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
@@ -706,10 +999,10 @@ impl OcrEngine for OcriaEngine {
         image_data: &'c [u8],
         width: u32,
         height: u32,
-        _options: &'b OcrOptions,
+        options: &'b OcrOptions,
     ) -> super::OcrFuture<'a> {
         Box::pin(async move {
-            self.run(image_data, width, height)
+            self.run_with(image_data, width, height, options.tiling)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
@@ -794,7 +1087,7 @@ impl OcrEngine for LazyEngine {
         image_data: &'c [u8],
         width: u32,
         height: u32,
-        _options: &'b OcrOptions,
+        options: &'b OcrOptions,
     ) -> Pin<
         Box<
             dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>>
@@ -806,7 +1099,7 @@ impl OcrEngine for LazyEngine {
             let engine = shared_engine()
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             engine
-                .run(image_data, width, height)
+                .run_with(image_data, width, height, options.tiling)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
@@ -864,4 +1157,20 @@ pub fn shared_engine() -> Result<Arc<OcriaEngine>, LiteParseError> {
         })
         .clone()
         .map_err(LiteParseError::Ocr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_conf;
+
+    #[test]
+    fn read_conf_weights_by_characters() {
+        let reads = vec![
+            ("a long confident line".to_string(), 0.9, Vec::new()),
+            ("x".to_string(), 0.1, Vec::new()),
+        ];
+        let c = read_conf(&reads);
+        assert!(c > 0.85 && c < 0.9, "{c}");
+        assert_eq!(read_conf(&[]), 0.0);
+    }
 }
