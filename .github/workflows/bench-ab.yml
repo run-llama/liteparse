@@ -2,7 +2,8 @@ name: Bench A/B
 
 # A/B of ParseBench-2, OmniParseBench and olmOCR-bench for changes to the parser: `lit` built from
 # the PR (merged into main) against `lit` built from main, every benchmark split into shards that
-# run as parallel jobs. Bench A/B comment (bench-ab-comment.yml) posts the report on the PR.
+# run as parallel jobs. The report is the run's summary page (headline numbers also as annotations),
+# with diffs of every changed output in its bench-ab-report artifact.
 #
 #   - no OCR: every run. Main's results are cached by every push to main (keyed by the trees that
 #     make `lit`, scripts/bench-ab/key.sh), so a PR usually builds and runs only its own side.
@@ -367,12 +368,10 @@ jobs:
 
       - name: Compare
         if: github.event_name != 'push'
-        env:
-          PR: ${{ github.event.pull_request.number || inputs.pr }}
         run: |
           python3 scripts/bench-ab/compare.py ab/base ab/head report ab/latency
-          echo "$PR" > report/pr
           cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r line; do echo "::notice title=Bench A/B::$line"; done < report/headline.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'push'

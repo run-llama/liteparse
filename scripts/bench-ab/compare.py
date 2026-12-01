@@ -3,7 +3,8 @@
     python3 compare.py BASE_DIR HEAD_DIR OUT_DIR [LATENCY_DIR]
 
 Each tree is laid out <bench>/<mode>/<shard>/{summary.json, docs.jsonl, outputs/} as the runners
-(scripts/bench-ab/<bench>.sh run) write it. OUT_DIR gets report.md (the PR comment), and
+(scripts/bench-ab/<bench>.sh run) write it. OUT_DIR gets report.md (the run's summary page), headline.txt (one line per
+benchmark, for annotations), and
 diffs/<bench>/<mode>/<doc>.diff for every document whose output changed. A doc line in docs.jsonl
 carries either "pass" (one test: olmOCR, OPB) or "metrics" (scores of one case: ParseBench).
 LATENCY_DIR holds <mode>/latency.json from latency.py.
@@ -22,9 +23,9 @@ sys.path.insert(0, str(HERE))
 BENCHES = {"parsebench": "ParseBench-2", "opb": "OmniParseBench", "olmocr": "olmOCR-bench"}
 MODES = {"noocr": "no OCR", "ocria": "OCRia-nano-1"}
 TOP = 8          # documents listed per direction
-INLINE_DIFFS = 3  # regressed documents whose diff is shown in the comment
+INLINE_DIFFS = 3  # regressed documents whose diff is shown in the report
 DIFF_LINES = 30
-DIFF_WIDTH = 160  # a paragraph is one line in markdown; clip it in the comment (the artifact has it whole)
+DIFF_WIDTH = 160  # a paragraph is one line in markdown; clip it in the report (the artifact has it whole)
 
 
 def load(tree: Path, bench: str, mode: str):
@@ -110,6 +111,8 @@ def latency(root: Path) -> list[str]:
                      "Change in head vs base (geometric mean over documents, 95% interval); 🔴/🟢 when the "
                      "interval excludes zero and the change is at least 3%.", "",
                      "| Mode | Docs | Wall | CPU | Base total | Head total |", "|---|---:|---:|---:|---:|---:|"]
+        HEADLINES.append(f"Latency ({mode_title}): wall {pct(r['overall'].get('wall') or {})}, "
+                         f"CPU {pct(r['overall'].get('cpu') or {})}")
         rows = [(mode_title, r["overall"])] + [(f"{mode_title} · {BENCHES.get(b, b)}", v) for b, v in r["by_bench"].items()]
         for label, v in rows:
             w = v.get("wall") or {}
@@ -128,8 +131,11 @@ def latency(root: Path) -> list[str]:
     return lines
 
 
+HEADLINES: list[str] = []
+
+
 def compare(base: Path, head: Path, out: Path, lat: Path | None = None) -> str:
-    lines = ["<!-- bench-ab -->", "## Benchmark A/B", ""]
+    lines = ["## Benchmark A/B", ""]
     headline_rows, sections = [], []
     for bench, title in BENCHES.items():
         for mode, mode_title in MODES.items():
@@ -172,6 +178,8 @@ def compare(base: Path, head: Path, out: Path, lat: Path | None = None) -> str:
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_text(diff)
                     changed.append((name, diff))
+            HEADLINES.append(f"{label}: {fmt(ca['headline'])} → {fmt(cb['headline'])} "
+                             f"({fmt_delta(ca['headline'], cb['headline'])}), flips +{gains}/−{losses}")
             headline_rows.append(f"| {label} | {fmt(ca['headline'])} | {fmt(cb['headline'])} | "
                                  f"{fmt_delta(ca['headline'], cb['headline'])} | "
                                  f"+{gains} / −{losses} | {len(changed)}{note} |")
@@ -217,6 +225,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     report = compare(base, head, out, lat)
     (out / "report.md").write_text(report)
+    (out / "headline.txt").write_text("".join(h + "\n" for h in HEADLINES))
     print(report)
 
 
