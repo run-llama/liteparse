@@ -1,4 +1,4 @@
-//! Removing and inserting a page's top-level objects.
+//! Removing, inserting and inlining a page's top-level objects.
 //!
 //! Edits take `&mut Page`, so no [`PageObject`] or text handle can outlive
 //! an object it points to. [`Page::generate_content`] writes the edits;
@@ -6,12 +6,13 @@
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
+use std::ops::Range;
 
 use crate::document::Document;
 use crate::error::PdfiumError;
 use crate::ffi_fn;
 use crate::page::Page;
-use crate::page_object::PageObject;
+use crate::page_object::{PageObject, PageObjectKind};
 
 /// A page object on no page, owned by the caller and freed on drop. It
 /// borrows its document, which owns the resources it draws with.
@@ -46,8 +47,8 @@ impl Drop for DetachedObject<'_, '_> {
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// Removes top-level object `index` and returns it.
     ///
-    /// Top-level only: PDFium never rewrites a form's stream. Remove the form
-    /// (`path[0]`) instead.
+    /// Top-level only: PDFium never rewrites a form's stream. Inline the form
+    /// ([`Self::inline_form`]) or remove it (`path[0]`) instead.
     ///
     /// No handle into the page can outlive the removal:
     ///
@@ -100,6 +101,98 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             return Err(PdfiumError::OperationFailed);
         }
         Ok(())
+    }
+
+    /// Replaces the Form XObject at top-level `index` with its children,
+    /// placed where the form drew them, and returns their new indices.
+    /// Nested forms stay forms.
+    ///
+    /// Fails, changing nothing, if the form is clipped, transparent or in
+    /// marked content (such as optional content): PDFium cannot move those
+    /// onto its children. An `/OC` entry in the form's own dictionary is not
+    /// visible through PDFium's API and is lost. After these checks only a
+    /// PDFium failure can stop it part-way, with the form removed.
+    pub fn inline_form(&mut self, index: usize) -> Result<Range<usize>, PdfiumError> {
+        let (
+            Some(remove_child),
+            Some(transform),
+            Some(transform_clip),
+            Some(get_clip),
+            Some(count_clip_paths),
+            Some(has_transparency),
+            Some(count_marks),
+        ) = (
+            ffi_fn!(FPDFFormObj_RemoveObject),
+            ffi_fn!(FPDFPageObj_TransformF),
+            ffi_fn!(FPDFPageObj_TransformClipPath),
+            ffi_fn!(FPDFPageObj_GetClipPath),
+            ffi_fn!(FPDFClipPath_CountPaths),
+            ffi_fn!(FPDFPageObj_HasTransparency),
+            ffi_fn!(FPDFPageObj_CountMarks),
+        )
+        else {
+            return Err(PdfiumError::OperationFailed);
+        };
+        let form = self
+            .object(index)
+            .filter(|object| object.kind() == PageObjectKind::Form)
+            .ok_or(PdfiumError::OperationFailed)?;
+        let m = form.matrix().ok_or(PdfiumError::OperationFailed)?;
+        let handle = form.handle();
+        // SAFETY: `handle` is a live object on this page. A clip of text
+        // only has zero paths; no clip at all reads -1.
+        let clipped = unsafe {
+            let clip = get_clip(handle);
+            !clip.is_null() && count_clip_paths(clip) != -1
+        };
+        if clipped || unsafe { has_transparency(handle) != 0 || count_marks(handle) != 0 } {
+            return Err(PdfiumError::OperationFailed);
+        }
+
+        let form = self.remove_object(index)?;
+        let matrix = pdfium_sys::FS_MATRIX {
+            a: m.a,
+            b: m.b,
+            c: m.c,
+            d: m.d,
+            e: m.e,
+            f: m.f,
+        };
+        let mut children = Vec::with_capacity(form.object().form_object_count().unwrap_or(0));
+        while let Some(child) = form.object().form_object(0) {
+            let handle = child.handle();
+            // SAFETY: `handle` is a child of `form`, which we own.
+            if unsafe { remove_child(form.handle, handle) } == 0 {
+                return Err(PdfiumError::OperationFailed);
+            }
+            let child = DetachedObject {
+                handle,
+                document: self.doc_handle,
+                _doc: PhantomData,
+            };
+            // Move the child's matrix and clip from form to page space.
+            // SAFETY: `handle` is a live child we own.
+            if unsafe { transform(handle, &matrix) } == 0 {
+                return Err(PdfiumError::OperationFailed);
+            }
+            unsafe {
+                transform_clip(
+                    handle,
+                    m.a.into(),
+                    m.b.into(),
+                    m.c.into(),
+                    m.d.into(),
+                    m.e.into(),
+                    m.f.into(),
+                )
+            };
+            children.push(child);
+        }
+        let count = children.len();
+        for (offset, child) in children.into_iter().enumerate() {
+            self.insert_object(index + offset, child)?;
+        }
+        Ok(index..index + count)
     }
 
     /// Writes the edits into the page's content stream. Run before saving or
@@ -327,5 +420,180 @@ mod tests {
 
         // Only the removal that succeeded changed the page.
         assert_eq!(page.object_count(), 3);
+    }
+
+    /// A page drawing form `/Fx`, which may draw `/Fy` (a blue square).
+    fn form_pdf(page_content: &[u8], form_dict: &str, form_content: &[u8]) -> Vec<u8> {
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [8 0 R] /D << /OFF [8 0 R] >> >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Fx 6 0 R >> /Font << /F1 5 0 R >> /ExtGState << /Half << /ca 0.5 >> >> /Properties << /Off 8 0 R >> >> >>".to_vec(),
+            stream("", page_content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            stream(
+                &format!(
+                    "/Type /XObject /Subtype /Form /Resources << /Font << /F1 5 0 R >> /XObject << /Fy 7 0 R >> >> {form_dict}"
+                ),
+                form_content,
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200]",
+                b"0 0 1 rg 0 0 8 8 re f",
+            ),
+            b"<< /Type /OCG /Name (Off) >>".to_vec(),
+        ];
+        pdf(&objects)
+    }
+
+    fn pixels(page: &crate::Page<'_, '_>) -> Vec<u8> {
+        page.render(144.0).unwrap().buffer().to_vec()
+    }
+
+    /// A page with one form, and the object kinds inlining it should leave.
+    struct InlineCase {
+        name: &'static str,
+        page: &'static [u8],
+        form_dict: &'static str,
+        form: &'static [u8],
+        inlined: &'static [PageObjectKind],
+    }
+
+    #[test]
+    fn an_inlined_form_draws_the_same_page() {
+        use PageObjectKind::{Form, Path, Text};
+        let full = "/BBox [0 0 200 200]";
+        let cases = [
+            InlineCase {
+                name: "text and a square, under the form's matrix and the page's",
+                page: b"q 2 0 0 2 10 10 cm /Fx Do Q",
+                form_dict: "/BBox [0 0 200 200] /Matrix [1 0 0 1 5 5]",
+                form: b"BT /F1 8 Tf 2 2 Td (Hi) Tj ET 1 0 0 rg 20 0 10 10 re f",
+                inlined: &[Text, Path],
+            },
+            InlineCase {
+                name: "rotated",
+                page: b"q 0 1 -1 0 150 10 cm /Fx Do Q",
+                form_dict: full,
+                form: b"BT /F1 8 Tf 2 2 Td (Hi) Tj ET 0 0 10 4 re f",
+                inlined: &[Text, Path],
+            },
+            InlineCase {
+                name: "a clip inside the form, scaled",
+                page: b"q 3 0 0 3 10 10 cm /Fx Do Q",
+                form_dict: "/BBox [0 0 15 15] /Matrix [1 0 0 1 2 2]",
+                form: b"q 0 0 10 30 re W n 0 0 50 50 re f Q 20 0 4 4 re f",
+                inlined: &[Path, Path],
+            },
+            InlineCase {
+                name: "a page-wide clip, which PDFium drops",
+                page: b"0 0 200 100 re W n q 2 0 0 2 10 10 cm /Fx Do Q",
+                form_dict: full,
+                form: b"0 0 20 20 re f",
+                inlined: &[Path],
+            },
+            InlineCase {
+                name: "a nested form stays a form",
+                page: b"q 1 0 0 1 20 20 cm /Fx Do Q",
+                form_dict: "/BBox [0 0 200 200] /Matrix [2 0 0 2 0 0]",
+                form: b"/Fy Do 30 0 5 5 re f",
+                inlined: &[Form, Path],
+            },
+            InlineCase {
+                name: "an empty form",
+                page: b"/Fx Do",
+                form_dict: full,
+                form: b"",
+                inlined: &[],
+            },
+        ];
+        let library = Library::init();
+        for case in cases {
+            let name = case.name;
+            let bytes = form_pdf(case.page, case.form_dict, case.form);
+            let document = library.load_document_from_bytes(&bytes, None).unwrap();
+            let mut page = document.page(0).unwrap();
+            let before = pixels(&page);
+
+            assert_eq!(
+                page.inline_form(0).unwrap(),
+                0..case.inlined.len(),
+                "{name}"
+            );
+            assert!(pixels(&page) == before, "{name}: in memory");
+            page.generate_content().unwrap();
+            drop(page);
+
+            let saved = saved(&document);
+            let edited = library.load_document_from_bytes(&saved, None).unwrap();
+            assert_eq!(kinds(&edited, 0), case.inlined, "{name}");
+            assert!(pixels(&edited.page(0).unwrap()) == before, "{name}: saved");
+        }
+    }
+
+    #[test]
+    fn a_form_inlining_would_change_is_not_inlined() {
+        let library = Library::init();
+        let full = "/BBox [0 0 200 200]";
+        let group = "/BBox [0 0 200 200] /Group << /S /Transparency >>";
+        for (page_content, form_dict) in [
+            (&b"q 0 0 30 30 re W n /Fx Do Q"[..], full),
+            (b"q 0 0 m 60 0 l 0 60 l h W n /Fx Do Q", full),
+            // Clipped by text.
+            (b"BT /F1 40 Tf 7 Tr 0 10 Td (HI) Tj ET /Fx Do", full),
+            // A transparency group under page alpha.
+            (b"/Half gs /Fx Do", group),
+            // Hidden optional content.
+            (b"/OC /Off BDC /Fx Do EMC", full),
+        ] {
+            let bytes = form_pdf(page_content, form_dict, b"0 0 50 50 re f 20 20 50 50 re f");
+            let document = library.load_document_from_bytes(&bytes, None).unwrap();
+            let mut page = document.page(0).unwrap();
+            let before = pixels(&page);
+            let objects = page.object_count();
+            let form = objects - 1;
+
+            let what = String::from_utf8_lossy(page_content);
+            assert!(page.inline_form(form).is_err(), "{what}");
+            assert_eq!(page.object_count(), objects, "{what}");
+            assert_eq!(page.object(form).unwrap().kind(), PageObjectKind::Form);
+            assert!(pixels(&page) == before, "{what}");
+        }
+    }
+
+    #[test]
+    fn text_from_an_inlined_form_can_be_removed_on_its_own() {
+        let bytes = edit_pdf();
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+
+        assert!(page.inline_form(0).is_err(), "not a form");
+        assert_eq!(page.inline_form(3).unwrap(), 3..5);
+        page.generate_content().unwrap();
+        drop(page);
+        let path = path_of(&document, "Inner");
+        assert_eq!(path, [3]);
+        let mut page = document.page(0).unwrap();
+        drop(page.remove_object(path[0]).unwrap());
+        page.generate_content().unwrap();
+        drop(page);
+
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
+        let text = page_text(&edited, 0);
+        assert!(
+            text.contains("Secret") && !text.contains("Inner"),
+            "{text:?}"
+        );
+        assert!(mentions(&bytes, "Inner") && !mentions(&saved, "Inner"));
+        assert_eq!(
+            kinds(&edited, 0),
+            [
+                PageObjectKind::Text,
+                PageObjectKind::Text,
+                PageObjectKind::Path,
+                PageObjectKind::Path
+            ]
+        );
     }
 }
