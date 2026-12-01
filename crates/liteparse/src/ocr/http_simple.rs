@@ -657,6 +657,7 @@ mod tests {
             language: "en".into(),
             dpi: 150.0,
             request_fields,
+            tiling: false,
         };
         engine.recognize(&[255u8; 3], 1, 1, &opts).await.unwrap();
         server.await.unwrap()
@@ -702,6 +703,7 @@ mod tests {
             language: "eng".into(),
             dpi: 150.0,
             request_fields: BTreeMap::new(),
+            tiling: false,
         };
         let r = e.recognize(&[0u8; 4], 1, 1, &opts).await;
         assert!(r.is_err());
@@ -742,6 +744,7 @@ mod tests {
             language: "eng".into(),
             dpi: 150.0,
             request_fields: BTreeMap::new(),
+            tiling: false,
         };
         let r = e.recognize(&[0u8; 4], 1, 1, &opts).await;
         assert!(r.is_err());

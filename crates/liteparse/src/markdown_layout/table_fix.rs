@@ -81,6 +81,116 @@ pub(super) fn fix_block(block: &mut Block) {
     }
 }
 
+/// Apply underline (`<u>…</u>`) and strikethrough (`~~…~~`) decorations from
+/// `page.text_items` onto cells of a `Block::Table` or `Block::MergedTable`.
+/// Runs after `fix_block` so table-structure rules see plain cell text; zero
+/// work on pages without underlined or struck-through items.
+pub(super) fn decorate_table_cells(block: &mut Block, items: &[crate::types::TextItem]) {
+    if !matches!(block, Block::Table { .. } | Block::MergedTable { .. }) {
+        return;
+    }
+    let pieces: Vec<&crate::types::TextItem> = items
+        .iter()
+        .flat_map(|it| {
+            if it.style_pieces.is_empty() {
+                std::slice::from_ref(it)
+            } else {
+                it.style_pieces.as_slice()
+            }
+        })
+        .filter(|it| !it.text.trim().is_empty())
+        .collect();
+    if !pieces.iter().any(|p| p.underline || p.strike) {
+        return;
+    }
+
+    let wrap = |s: &str, u: bool, st: bool| -> String {
+        let mut out = if u {
+            format!("<u>{s}</u>")
+        } else {
+            s.to_string()
+        };
+        if st {
+            out = format!("~~{out}~~");
+        }
+        out
+    };
+
+    let apply = |text: &mut String, bbox: Option<&Rect>| {
+        let trimmed = text.trim();
+        let Some(cb) = bbox else {
+            return;
+        };
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut inside: Vec<&crate::types::TextItem> = pieces
+            .iter()
+            .copied()
+            .filter(|p| {
+                let cx = p.x + p.width * 0.5;
+                let cy = p.y + p.height * 0.5;
+                cx >= cb.x - 2.0
+                    && cx <= cb.x + cb.width + 2.0
+                    && cy >= cb.y - 2.0
+                    && cy <= cb.y + cb.height + 2.0
+            })
+            .collect();
+        if !inside.iter().any(|p| p.underline || p.strike) {
+            return;
+        }
+        let first = (inside[0].underline, inside[0].strike);
+        if inside.iter().all(|p| (p.underline, p.strike) == first) {
+            *text = wrap(trimmed, first.0, first.1);
+            return;
+        }
+        // Mixed cell: wrap each decorated piece's trimmed text in place (longest first
+        // so shorter substrings don't match inside already-wrapped pieces).
+        inside.sort_by(|a, b| b.text.trim().len().cmp(&a.text.trim().len()));
+        let mut cur = trimmed.to_string();
+        for p in inside {
+            if !p.underline && !p.strike {
+                continue;
+            }
+            let pt = p.text.trim();
+            if pt.is_empty() {
+                continue;
+            }
+            let wrapped = wrap(pt, p.underline, p.strike);
+            if !cur.contains(&wrapped)
+                && let Some(pos) = cur.find(pt)
+            {
+                cur.replace_range(pos..pos + pt.len(), &wrapped);
+            }
+        }
+        cur = cur.replace("</u> <u>", " ").replace("~~ ~~", " ");
+        *text = cur;
+    };
+
+    match block {
+        Block::Table { header, rows } => {
+            if let Some(h) = header.as_mut() {
+                for c in h.iter_mut() {
+                    apply(&mut c.text, c.bbox.as_ref());
+                }
+            }
+            for r in rows.iter_mut() {
+                for c in r.iter_mut() {
+                    apply(&mut c.text, c.bbox.as_ref());
+                }
+            }
+        }
+        Block::MergedTable { rows, .. } => {
+            for r in rows.iter_mut() {
+                for c in r.iter_mut() {
+                    apply(&mut c.text, c.bbox.as_ref());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn span_of(c: &Cell) -> SpanCell {
     SpanCell {
         text: c.text.clone(),
