@@ -459,6 +459,168 @@ impl PairRefiner {
     }
 }
 
+struct AxialBlock {
+    rn: LayerNorm,
+    ra_in: Linear,
+    ra_out: Linear,
+    cn: LayerNorm,
+    ca_in: Linear,
+    ca_out: Linear,
+    fn_norm: LayerNorm,
+    ff0: Linear,
+    ff2: Linear,
+    heads: usize,
+}
+
+impl AxialBlock {
+    fn mha_1d(in_proj: &Linear, out_proj: &Linear, heads: usize, x: &[f32], len: usize, d: usize) -> Vec<f32> {
+        let hd = d / heads;
+        let qkv = in_proj.forward(x, len); // [len, 3d]
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut ctx = vec![0f32; len * d];
+        let mut scores = vec![0f32; len * len];
+        for hh in 0..heads {
+            unsafe {
+                gemm(
+                    len,
+                    hd,
+                    len,
+                    scale,
+                    qkv.as_ptr().add(hh * hd),
+                    3 * d as isize,
+                    1,
+                    qkv.as_ptr().add(d + hh * hd),
+                    1,
+                    3 * d as isize,
+                    0.0,
+                    scores.as_mut_ptr(),
+                    len as isize,
+                    1,
+                );
+            }
+            for row in scores.chunks_exact_mut(len) {
+                let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut z = 0f32;
+                for v in row.iter_mut() {
+                    *v = (*v - mx).exp();
+                    z += *v;
+                }
+                let inv = 1.0 / z;
+                for v in row.iter_mut() {
+                    *v *= inv;
+                }
+            }
+            unsafe {
+                gemm(
+                    len,
+                    len,
+                    hd,
+                    1.0,
+                    scores.as_ptr(),
+                    len as isize,
+                    1,
+                    qkv.as_ptr().add(2 * d + hh * hd),
+                    3 * d as isize,
+                    1,
+                    0.0,
+                    ctx.as_mut_ptr().add(hh * hd),
+                    d as isize,
+                    1,
+                );
+            }
+        }
+        out_proj.forward(&ctx, len)
+    }
+
+    fn forward(&self, x: &mut [f32], n_rows: usize, n_cols: usize, d: usize) {
+        let total = n_rows * n_cols;
+        // Row-wise self-attention across C for each row r
+        let h = self.rn.forward(x, total);
+        for r in 0..n_rows {
+            let off = r * n_cols * d;
+            let out = Self::mha_1d(&self.ra_in, &self.ra_out, self.heads, &h[off..off + n_cols * d], n_cols, d);
+            for (xv, ov) in x[off..off + n_cols * d].iter_mut().zip(out) {
+                *xv += ov;
+            }
+        }
+        // Column-wise self-attention across R for each col c
+        let h = self.cn.forward(x, total);
+        let mut col_buf = vec![0f32; n_rows * d];
+        for c in 0..n_cols {
+            for r in 0..n_rows {
+                let src = (r * n_cols + c) * d;
+                col_buf[r * d..(r + 1) * d].copy_from_slice(&h[src..src + d]);
+            }
+            let out = Self::mha_1d(&self.ca_in, &self.ca_out, self.heads, &col_buf, n_rows, d);
+            for r in 0..n_rows {
+                let dst = (r * n_cols + c) * d;
+                for k in 0..d {
+                    x[dst + k] += out[r * d + k];
+                }
+            }
+        }
+        // FFN (ReLU)
+        let h = self.fn_norm.forward(x, total);
+        let mut f = self.ff0.forward(&h, total);
+        for v in f.iter_mut() {
+            *v = v.max(0.0);
+        }
+        let f = self.ff2.forward(&f, total);
+        for (xv, fv) in x.iter_mut().zip(f) {
+            *xv += fv;
+        }
+    }
+}
+
+struct AxialGridHead {
+    cell_proj: Linear,
+    blocks: Vec<AxialBlock>,
+    merge_r: Linear,
+    merge_d: Linear,
+    hdr: Linear,
+    d: usize,
+}
+
+impl AxialGridHead {
+    /// `grid_feats`: [R * C, x_dim + 7]. Returns `(merge_r [R*(C-1)], merge_d [(R-1)*C], hdr [R*C])`.
+    fn forward(&self, grid_feats: &[f32], n_rows: usize, n_cols: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let total = n_rows * n_cols;
+        let d = self.d;
+        let mut h = self.cell_proj.forward(grid_feats, total);
+        for blk in &self.blocks {
+            blk.forward(&mut h, n_rows, n_cols, d);
+        }
+        // merge_r: cat(h[r, c], h[r, c+1]) -> [R * (C-1), 2*d]
+        let nr = n_rows * (n_cols - 1);
+        let mut cat_r = vec![0f32; nr * 2 * d];
+        for r in 0..n_rows {
+            for c in 0..(n_cols - 1) {
+                let dst = (r * (n_cols - 1) + c) * 2 * d;
+                let a = (r * n_cols + c) * d;
+                let b = (r * n_cols + c + 1) * d;
+                cat_r[dst..dst + d].copy_from_slice(&h[a..a + d]);
+                cat_r[dst + d..dst + 2 * d].copy_from_slice(&h[b..b + d]);
+            }
+        }
+        let mr = self.merge_r.forward(&cat_r, nr);
+        // merge_d: cat(h[r, c], h[r+1, c]) -> [(R-1) * C, 2*d]
+        let nd = (n_rows - 1) * n_cols;
+        let mut cat_d = vec![0f32; nd * 2 * d];
+        for r in 0..(n_rows - 1) {
+            for c in 0..n_cols {
+                let dst = (r * n_cols + c) * 2 * d;
+                let a = (r * n_cols + c) * d;
+                let b = ((r + 1) * n_cols + c) * d;
+                cat_d[dst..dst + d].copy_from_slice(&h[a..a + d]);
+                cat_d[dst + d..dst + 2 * d].copy_from_slice(&h[b..b + d]);
+            }
+        }
+        let md = self.merge_d.forward(&cat_d, nd);
+        let hd = self.hdr.forward(&h, total);
+        (mr, md, hd)
+    }
+}
+
 pub struct TableNet {
     pub cfg: NetConfig,
     pub feat_dim: usize,
@@ -477,6 +639,8 @@ pub struct TableNet {
     attn_geo: Option<(Linear, Linear)>,
     /// Evoformer-lite triangular pair refiner
     pair_ref: Option<PairRefiner>,
+    /// Optional embedded 2D axial grid head for table cell spans & headers (tn14_axial)
+    axial: Option<AxialGridHead>,
     img: Option<ImgBranch>,
     /// The same model exported to ONNX, run through ONNX Runtime when the model package ships it
     /// (see [`TableNet::attach_onnx`]); `forward` falls back to the Rust implementation otherwise.
@@ -524,6 +688,7 @@ impl OnnxBackend {
                 n_cls: cshape[2] as usize,
                 n_pair: pshape[1] as usize,
                 order: Vec::new(),
+                x: Vec::new(),
             })
         })();
         if let Ok(mut idle) = self.idle.lock() {
@@ -545,6 +710,8 @@ pub struct Logits {
     pub n_pair: usize,
     /// reading-order logits [n, n] (unit i before unit j); empty without the order head
     pub order: Vec<f32>,
+    /// contextualized unit embeddings [n, d]; populated only when the model carries `axial`
+    pub x: Vec<f32>,
 }
 
 impl Logits {
@@ -663,6 +830,44 @@ impl TableNet {
         } else {
             None
         };
+        let axial = if t.0.contains_key("axial.cell_proj.weight") {
+            let cell_proj = t.linear("axial.cell_proj")?;
+            let d = cell_proj.n_out;
+            let mut blocks = Vec::new();
+            let mut b = 0;
+            while t.0.contains_key(&format!("axial.blocks.{b}.rn.weight")) {
+                let p = format!("axial.blocks.{b}");
+                let (ws, w) = t.take(&format!("{p}.ra.in_proj_weight"))?;
+                let (_, bi) = t.take(&format!("{p}.ra.in_proj_bias"))?;
+                let ra_in = Linear { w, b: bi, n_out: ws[0], n_in: ws[1] };
+                let (cws, cw) = t.take(&format!("{p}.ca.in_proj_weight"))?;
+                let (_, cbi) = t.take(&format!("{p}.ca.in_proj_bias"))?;
+                let ca_in = Linear { w: cw, b: cbi, n_out: cws[0], n_in: cws[1] };
+                blocks.push(AxialBlock {
+                    rn: t.norm(&format!("{p}.rn"))?,
+                    ra_in,
+                    ra_out: t.linear(&format!("{p}.ra.out_proj"))?,
+                    cn: t.norm(&format!("{p}.cn"))?,
+                    ca_in,
+                    ca_out: t.linear(&format!("{p}.ca.out_proj"))?,
+                    fn_norm: t.norm(&format!("{p}.fn"))?,
+                    ff0: t.linear(&format!("{p}.ff.0"))?,
+                    ff2: t.linear(&format!("{p}.ff.2"))?,
+                    heads: 4,
+                });
+                b += 1;
+            }
+            Some(AxialGridHead {
+                cell_proj,
+                blocks,
+                merge_r: t.linear("axial.merge_r")?,
+                merge_d: t.linear("axial.merge_d")?,
+                hdr: t.linear("axial.hdr")?,
+                d,
+            })
+        } else {
+            None
+        };
         let mut layers = Vec::new();
         for l in 0..header.cfg.layers {
             let p = format!("enc.layers.{l}");
@@ -741,6 +946,7 @@ impl TableNet {
             ord_geo,
             attn_geo,
             pair_ref,
+            axial,
             img,
             #[cfg(feature = "ocria-nano")]
             onnx: None,
@@ -876,6 +1082,7 @@ impl TableNet {
             ord_geo: None,
             attn_geo: None,
             pair_ref: None,
+            axial: None,
             img: None,
             onnx: Some(OnnxBackend {
                 path: model.to_path_buf(),
@@ -896,6 +1103,7 @@ impl TableNet {
             n_cls: 0,
             n_pair: 4,
             order: Vec::new(),
+            x: Vec::new(),
         }
     }
 
@@ -1315,6 +1523,7 @@ impl TableNet {
             Some(c) => (c.forward(&x, n), c.n_out),
             None => (Vec::new(), 0),
         };
+        let x_out = if self.axial.is_some() { x } else { Vec::new() };
         Logits {
             n,
             node,
@@ -1323,7 +1532,28 @@ impl TableNet {
             n_cls,
             n_pair: nh,
             order,
+            x: x_out,
         }
+    }
+
+    /// Whether the loaded model carries the embedded 2D axial grid head (`tn14_axial`).
+    pub fn has_axial(&self) -> bool {
+        self.axial.is_some()
+    }
+
+    /// Run the embedded 2D axial grid head on `[n_rows * n_cols, d + 7]` grid features.
+    /// Returns `(merge_r [R*(C-1)], merge_d [(R-1)*C], hdr [R*C])`.
+    pub fn axial_grid(
+        &self,
+        grid_feats: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let ax = self.axial.as_ref()?;
+        if n_rows < 2 || n_cols < 2 {
+            return None;
+        }
+        Some(ax.forward(grid_feats, n_rows, n_cols))
     }
 
     /// Pair inputs of tablenet.py `pair_geometry` for (i, j), into `g`.
@@ -1461,5 +1691,61 @@ mod accelerate {
             c: *mut f32,
             ldc: i32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zero_lin(n_in: usize, n_out: usize, bias: f32) -> Linear {
+        Linear {
+            w: vec![0.0; n_out * n_in],
+            b: vec![bias; n_out],
+            n_out,
+            n_in,
+        }
+    }
+
+    fn unit_ln(d: usize) -> LayerNorm {
+        LayerNorm {
+            g: vec![1.0; d],
+            b: vec![0.0; d],
+        }
+    }
+
+    #[test]
+    fn axial_grid_head_shapes_and_finite() {
+        let d = 8;
+        let x_dim = 16;
+        let blk = AxialBlock {
+            rn: unit_ln(d),
+            ra_in: zero_lin(d, 3 * d, 0.1),
+            ra_out: zero_lin(d, d, 0.0),
+            cn: unit_ln(d),
+            ca_in: zero_lin(d, 3 * d, -0.1),
+            ca_out: zero_lin(d, d, 0.0),
+            fn_norm: unit_ln(d),
+            ff0: zero_lin(d, 2 * d, 0.2),
+            ff2: zero_lin(2 * d, d, 0.0),
+            heads: 2,
+        };
+        let head = AxialGridHead {
+            cell_proj: zero_lin(x_dim + 7, d, 0.5),
+            blocks: vec![blk],
+            merge_r: zero_lin(2 * d, 1, 1.25),
+            merge_d: zero_lin(2 * d, 1, -0.75),
+            hdr: zero_lin(d, 1, 0.5),
+            d,
+        };
+        let (r, c) = (3, 4);
+        let feats = vec![0.25f32; r * c * (x_dim + 7)];
+        let (mr, md, hd) = head.forward(&feats, r, c);
+        assert_eq!(mr.len(), r * (c - 1));
+        assert_eq!(md.len(), (r - 1) * c);
+        assert_eq!(hd.len(), r * c);
+        assert!(mr.iter().all(|v| (*v - 1.25).abs() < 1e-5));
+        assert!(md.iter().all(|v| (*v + 0.75).abs() < 1e-5));
+        assert!(hd.iter().all(|v| (*v - 0.5).abs() < 1e-5));
     }
 }

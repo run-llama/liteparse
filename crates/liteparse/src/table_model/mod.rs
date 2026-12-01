@@ -585,6 +585,313 @@ fn rotate_image(im: &features::PageImage, q: u8) -> features::PageImage {
     }
 }
 
+/// Refine an unruled table's cell spans (`rowspan`/`colspan`) and `head_rows` using `TableNet`'s
+/// embedded 2D axial grid head (`tn14_axial`). Keeps `decode_grid`'s row/col bands, places each
+/// unit into its center `(r, c)` slot (matching training), predicts `(merge_r, merge_d, hdr)`,
+/// and applies greedy strictly-rectangular merging.
+fn refine_grid_axial(
+    net: &net::TableNet,
+    logits: &net::Logits,
+    units: &[decode::DUnit],
+    group: &[usize],
+    grid: &decode::Grid,
+) -> Option<decode::Grid> {
+    let n_rows = grid.n_rows;
+    let n_cols = grid.n_cols;
+    let d = net.cfg.d;
+    if n_rows < 2 || n_cols < 2 || n_rows > 110 || n_cols > 48 || logits.x.len() < logits.n * d {
+        return None;
+    }
+    let (mut tx0, mut ty0, mut tx1, mut ty1) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &i in group {
+        let b = units[i].bx;
+        tx0 = tx0.min(b[0]);
+        ty0 = ty0.min(b[1]);
+        tx1 = tx1.max(b[2]);
+        ty1 = ty1.max(b[3]);
+    }
+    let tw = (tx1 - tx0).max(1.0);
+    let th = (ty1 - ty0).max(1.0);
+    let nx = |v: f64| ((v - tx0) / tw).clamp(0.0, 1.0) as f32;
+    let ny = |v: f64| ((v - ty0) / th).clamp(0.0, 1.0) as f32;
+
+    let mut row_lo = vec![f32::INFINITY; n_rows];
+    let mut row_hi = vec![f32::NEG_INFINITY; n_rows];
+    let mut col_lo = vec![f32::INFINITY; n_cols];
+    let mut col_hi = vec![f32::NEG_INFINITY; n_cols];
+    for c in &grid.cells {
+        if c.r0 == c.r1 && c.r0 < n_rows {
+            row_lo[c.r0] = row_lo[c.r0].min(ny(c.bx[1]));
+            row_hi[c.r0] = row_hi[c.r0].max(ny(c.bx[3]));
+        }
+        if c.c0 == c.c1 && c.c0 < n_cols {
+            col_lo[c.c0] = col_lo[c.c0].min(nx(c.bx[0]));
+            col_hi[c.c0] = col_hi[c.c0].max(nx(c.bx[2]));
+        }
+    }
+    let fill_bands = |lo: &mut [f32], hi: &mut [f32]| {
+        let n = lo.len();
+        let valid: Vec<usize> = (0..n)
+            .filter(|&k| lo[k].is_finite() && hi[k].is_finite() && hi[k] > lo[k])
+            .collect();
+        if valid.is_empty() {
+            for k in 0..n {
+                lo[k] = k as f32 / n as f32;
+                hi[k] = (k + 1) as f32 / n as f32;
+            }
+            return;
+        }
+        for k in 0..n {
+            if lo[k].is_finite() && hi[k].is_finite() && hi[k] > lo[k] {
+                continue;
+            }
+            let lt = valid.iter().copied().rev().find(|&j| j < k);
+            let rt = valid.iter().copied().find(|&j| j > k);
+            let (c, h) = match (lt, rt) {
+                (Some(li), Some(ri)) => {
+                    let t = (k - li) as f32 / (ri - li) as f32;
+                    let c = (1.0 - t) * 0.5 * (lo[li] + hi[li]) + t * 0.5 * (lo[ri] + hi[ri]);
+                    let h = 0.5 * ((hi[li] - lo[li]) + (hi[ri] - lo[ri]));
+                    (c, h)
+                }
+                (Some(li), None) => {
+                    let h = hi[li] - lo[li];
+                    (hi[li] + (k - li) as f32 * h - 0.5 * h, h)
+                }
+                (None, Some(ri)) => {
+                    let h = hi[ri] - lo[ri];
+                    (lo[ri] - (ri - k) as f32 * h + 0.5 * h, h)
+                }
+                (None, None) => (0.5, 1.0 / n as f32),
+            };
+            lo[k] = (c - 0.45 * h).clamp(0.0, 1.0);
+            hi[k] = (c + 0.45 * h).clamp((lo[k] + 1e-3).min(1.0), 1.0);
+        }
+        for k in 0..(n - 1) {
+            if hi[k] > lo[k + 1] {
+                let m = 0.5 * (hi[k] + lo[k + 1]);
+                hi[k] = (lo[k] + 1e-4).max(m);
+                lo[k + 1] = (hi[k + 1] - 1e-4).min(m);
+            }
+        }
+    };
+    fill_bands(&mut row_lo, &mut row_hi);
+    fill_bands(&mut col_lo, &mut col_hi);
+
+    let row_mid: Vec<f32> = (0..n_rows).map(|r| 0.5 * (row_lo[r] + row_hi[r])).collect();
+    let col_mid: Vec<f32> = (0..n_cols).map(|c| 0.5 * (col_lo[c] + col_hi[c])).collect();
+
+    let cell_dim = d + 7;
+    let total = n_rows * n_cols;
+    let mut grid_feats = vec![0f32; total * cell_dim];
+    let mut cnt = vec![0u32; total];
+    for &ui in group {
+        let b = units[ui].bx;
+        let ux = nx(0.5 * (b[0] + b[2]));
+        let uy = ny(0.5 * (b[1] + b[3]));
+        let r = (0..n_rows)
+            .min_by(|&a, &b| (row_mid[a] - uy).abs().total_cmp(&(row_mid[b] - uy).abs()))
+            .unwrap_or(0);
+        let c = (0..n_cols)
+            .min_by(|&a, &b| (col_mid[a] - ux).abs().total_cmp(&(col_mid[b] - ux).abs()))
+            .unwrap_or(0);
+        let slot = r * n_cols + c;
+        let dst = &mut grid_feats[slot * cell_dim..slot * cell_dim + d];
+        let src = &logits.x[ui * d..(ui + 1) * d];
+        for k in 0..d {
+            dst[k] += src[k];
+        }
+        cnt[slot] += 1;
+    }
+    for r in 0..n_rows {
+        for c in 0..n_cols {
+            let slot = r * n_cols + c;
+            let dst = &mut grid_feats[slot * cell_dim..(slot + 1) * cell_dim];
+            if cnt[slot] > 0 {
+                let inv = 1.0 / cnt[slot] as f32;
+                for v in &mut dst[..d] {
+                    *v *= inv;
+                }
+                dst[d] = 1.0;
+            }
+            dst[d + 1] = col_lo[c];
+            dst[d + 2] = row_lo[r];
+            dst[d + 3] = col_hi[c];
+            dst[d + 4] = row_hi[r];
+            dst[d + 5] = col_hi[c] - col_lo[c];
+            dst[d + 6] = row_hi[r] - row_lo[r];
+        }
+    }
+
+    let (merge_r, merge_d, hdr) = net.axial_grid(&grid_feats, n_rows, n_cols)?;
+
+    // Map each non-empty decode_grid cell to its single (r, c) slot: exact when r0==r1/c0==c1,
+    // and nearest band center within [r0..=r1] x [c0..=c1] when decode_grid already spanned it.
+    let cell_slots: Vec<Option<(usize, usize)>> = grid
+        .cells
+        .iter()
+        .map(|cell| {
+            if cell.text.trim().is_empty() {
+                return None;
+            }
+            let r_lo = cell.r0.min(n_rows - 1);
+            let r_hi = cell.r1.min(n_rows - 1).max(r_lo);
+            let c_lo = cell.c0.min(n_cols - 1);
+            let c_hi = cell.c1.min(n_cols - 1).max(c_lo);
+            let sr = if r_lo == r_hi {
+                r_lo
+            } else {
+                let uy = ny(0.5 * (cell.bx[1] + cell.bx[3]));
+                (r_lo..=r_hi)
+                    .min_by(|&a, &b| (row_mid[a] - uy).abs().total_cmp(&(row_mid[b] - uy).abs()))
+                    .unwrap_or(r_lo)
+            };
+            let sc = if c_lo == c_hi {
+                c_lo
+            } else {
+                let ux = nx(0.5 * (cell.bx[0] + cell.bx[2]));
+                (c_lo..=c_hi)
+                    .min_by(|&a, &b| (col_mid[a] - ux).abs().total_cmp(&(col_mid[b] - ux).abs()))
+                    .unwrap_or(c_lo)
+            };
+            Some((sr, sc))
+        })
+        .collect();
+
+    // Greedy strictly-rectangular merge (descending logit order).
+    // Trained with pos_weight=4.0 (Bayes shift +ln(4) ≈ +1.39); threshold 2.0 yields high-precision
+    // spans while `comp_occ` prevents chaining two distinct already-occupied cells together.
+    const MERGE_TH: f32 = 2.0;
+    let mut owner: Vec<usize> = (0..total).collect();
+    let mut comps: Vec<(usize, usize, usize, usize, usize)> = (0..total)
+        .map(|idx| {
+            let r = idx / n_cols;
+            let c = idx % n_cols;
+            (r, r, c, c, 1)
+        })
+        .collect();
+    let mut comp_occ = vec![false; total];
+    for slot in cell_slots.iter().flatten() {
+        comp_occ[slot.0 * n_cols + slot.1] = true;
+    }
+    let mut edges: Vec<(f32, usize, usize)> = Vec::new();
+    for r in 0..n_rows {
+        for c in 0..(n_cols - 1) {
+            let w = merge_r[r * (n_cols - 1) + c];
+            if w > MERGE_TH {
+                edges.push((w, r * n_cols + c, r * n_cols + c + 1));
+            }
+        }
+    }
+    for r in 0..(n_rows - 1) {
+        for c in 0..n_cols {
+            let w = merge_d[r * n_cols + c];
+            if w > MERGE_TH {
+                edges.push((w, r * n_cols + c, (r + 1) * n_cols + c));
+            }
+        }
+    }
+    edges.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, a, b) in edges {
+        let ca = owner[a];
+        let cb = owner[b];
+        if ca == cb || (comp_occ[ca] && comp_occ[cb]) {
+            continue;
+        }
+        let (ar0, ar1, ac0, ac1, an) = comps[ca];
+        let (br0, br1, bc0, bc1, bn) = comps[cb];
+        let same_rows = ar0 == br0 && ar1 == br1 && (ac1 + 1 == bc0 || bc1 + 1 == ac0);
+        let same_cols = ac0 == bc0 && ac1 == bc1 && (ar1 + 1 == br0 || br1 + 1 == ar0);
+        if !same_rows && !same_cols {
+            continue;
+        }
+        comps[ca] = (ar0.min(br0), ar1.max(br1), ac0.min(bc0), ac1.max(bc1), an + bn);
+        comp_occ[ca] = comp_occ[ca] || comp_occ[cb];
+        comps[cb].4 = 0;
+        for r in br0..=br1 {
+            for c in bc0..=bc1 {
+                owner[r * n_cols + c] = ca;
+            }
+        }
+    }
+
+    // Preserve decode_grid's exact cell->slot assignment (avoiding Euclidean re-bucketing drift)
+    // and collect cells into their merged rectangular components.
+    let mut comp_to_idx: Vec<usize> = vec![usize::MAX; total];
+    let mut rect_cells: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (cid, &(r0, r1, c0, c1, sz)) in comps.iter().enumerate() {
+        if sz > 0 {
+            comp_to_idx[cid] = rect_cells.len();
+            rect_cells.push((r0, r1, c0, c1));
+        }
+    }
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); rect_cells.len()];
+    for (ci, slot) in cell_slots.iter().enumerate() {
+        let Some((sr, sc)) = slot else {
+            continue;
+        };
+        let cid = owner[sr * n_cols + sc];
+        let bi = comp_to_idx[cid];
+        if bi < buckets.len() {
+            buckets[bi].push(ci);
+        }
+    }
+
+    let mut cells = Vec::with_capacity(rect_cells.len());
+    for ((r0, r1, c0, c1), cis) in rect_cells.into_iter().zip(buckets) {
+        if cis.is_empty() {
+            continue;
+        }
+        if cis.len() == 1 {
+            let src = &grid.cells[cis[0]];
+            cells.push(decode::GridCell {
+                r0,
+                c0,
+                r1,
+                c1,
+                text: src.text.clone(),
+                bx: src.bx,
+            });
+            continue;
+        }
+        let boxes: Vec<[f64; 4]> = cis.iter().map(|&i| grid.cells[i].bx).collect();
+        let text = decode::reading_order(&boxes)
+            .into_iter()
+            .map(|k| grid.cells[cis[k]].text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut bx = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for &i in &cis {
+            let p = grid.cells[i].bx;
+            bx = [bx[0].min(p[0]), bx[1].min(p[1]), bx[2].max(p[2]), bx[3].max(p[3])];
+        }
+        cells.push(decode::GridCell {
+            r0,
+            c0,
+            r1,
+            c1,
+            text,
+            bx,
+        });
+    }
+    cells.sort_by_key(|c| (c.r0, c.c0));
+
+    let mut head_rows = Vec::new();
+    for r in 0..n_rows {
+        let n_hdr = (0..n_cols).filter(|&c| hdr[r * n_cols + c] > 0.0).count();
+        if n_hdr * 2 >= n_cols {
+            head_rows.push(r);
+        }
+    }
+    Some(decode::Grid {
+        cells,
+        head_rows,
+        n_rows,
+        n_cols,
+    })
+}
+
 /// The page's tables: features, model, decoding.
 fn run_page_framed(
     net: &net::TableNet,
@@ -668,6 +975,16 @@ fn run_page_framed(
                 }
                 None => grid.merge_unruled_rows(&r.h),
             }
+        }
+        // When the model carries the embedded 2D axial grid head (`tn14_axial`), refine cell
+        // spans (`rowspan`/`colspan`) and header rows on unruled tables using the full 2D grid.
+        if !ruled
+            && net.has_axial()
+            && grid.n_rows >= 2
+            && grid.n_cols >= 2
+            && let Some(refined) = refine_grid_axial(net, &logits, &du, &g, &grid)
+        {
+            grid = refined;
         }
         // one column is a list or a stack of lines, not a table (seen on OCR pages: a
         // signature block's lines grouped into a 1-wide grid); tables of contents, charts and
