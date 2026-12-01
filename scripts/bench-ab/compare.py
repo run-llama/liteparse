@@ -1,11 +1,12 @@
 """Compare two bench-ab result trees and write the PR report.
 
-    python3 compare.py BASE_DIR HEAD_DIR OUT_DIR
+    python3 compare.py BASE_DIR HEAD_DIR OUT_DIR [LATENCY_DIR]
 
 Each tree is laid out <bench>/<mode>/<shard>/{summary.json, docs.jsonl, outputs/} as the runners
 (scripts/bench-ab/<bench>.sh run) write it. OUT_DIR gets report.md (the PR comment), and
 diffs/<bench>/<mode>/<doc>.diff for every document whose output changed. A doc line in docs.jsonl
 carries either "pass" (one test: olmOCR, OPB) or "metrics" (scores of one case: ParseBench).
+LATENCY_DIR holds <mode>/latency.json from latency.py.
 """
 from __future__ import annotations
 
@@ -83,7 +84,51 @@ def fmt_delta(a: float | None, b: float | None) -> str:
     return f"{'🟢 +' if d > 0 else '🔴 '}{d:.2f}"
 
 
-def compare(base: Path, head: Path, out: Path) -> str:
+def pct(x: dict) -> str:
+    """head/base as a change, marked when the interval excludes no change and it's at least 3%."""
+    if not x:
+        return "—"
+    c, lo, hi = (x["ratio"] - 1) * 100, (x["lo"] - 1) * 100, (x["hi"] - 1) * 100
+    mark = ""
+    if lo > 0 and c >= 3:
+        mark = "🔴 "
+    elif hi < 0 and c <= -3:
+        mark = "🟢 "
+    return f"{mark}{c:+.1f}% [{lo:+.1f}, {hi:+.1f}]"
+
+
+def latency(root: Path) -> list[str]:
+    lines = []
+    for mode, mode_title in MODES.items():
+        f = root / mode / "latency.json"
+        if not f.exists():
+            continue
+        r = json.loads(f.read_text())
+        if not lines:
+            lines = ["### Latency", "",
+                     "`lit parse` per document, both binaries on one runner, interleaved, one parse at a time. "
+                     "Change in head vs base (geometric mean over documents, 95% interval); 🔴/🟢 when the "
+                     "interval excludes zero and the change is at least 3%.", "",
+                     "| Mode | Docs | Wall | CPU | Base total | Head total |", "|---|---:|---:|---:|---:|---:|"]
+        rows = [(mode_title, r["overall"])] + [(f"{mode_title} · {BENCHES.get(b, b)}", v) for b, v in r["by_bench"].items()]
+        for label, v in rows:
+            w = v.get("wall") or {}
+            lines.append(f"| {label} | {w.get('n', 0)} | {pct(w)} | {pct(v.get('cpu') or {})} | "
+                         f"{w.get('base_total', 0):.2f} s | {w.get('head_total', 0):.2f} s |")
+        slow = sorted((d for d in r["docs"] if d["base_ok"] and d["head_ok"] and d["head_wall"] - d["base_wall"] > 0.02),
+                      key=lambda d: d["head_wall"] / d["base_wall"], reverse=True)[:5]
+        if slow:
+            lines += ["", f"Slowest relative to base ({mode_title}): " + ", ".join(
+                f"`{d['bench']}/{d['doc']}` ({d['base_wall'] * 1000:.0f} → {d['head_wall'] * 1000:.0f} ms)" for d in slow)]
+        failed = [d for d in r["docs"] if not d["head_ok"] and d["base_ok"]]
+        if failed:
+            lines += ["", f"⚠️ head failed on {len(failed)} documents base parsed: "
+                      + ", ".join(f"`{d['bench']}/{d['doc']}`" for d in failed[:5])]
+        lines.append("")
+    return lines
+
+
+def compare(base: Path, head: Path, out: Path, lat: Path | None = None) -> str:
     lines = ["<!-- bench-ab -->", "## Benchmark A/B", ""]
     headline_rows, sections = [], []
     for bench, title in BENCHES.items():
@@ -161,15 +206,16 @@ def compare(base: Path, head: Path, out: Path) -> str:
             sections.append("\n".join(s))
 
     lines += ["| Benchmark | Base | Head | Δ | Flips | Outputs changed |", "|---|---:|---:|---:|---:|---:|",
-              *headline_rows, "", *sections,
+              *headline_rows, "", *(latency(lat) if lat else []), *sections,
               "Diffs of every changed output are in the `bench-ab-report` artifact of the run."]
     return "\n".join(lines)
 
 
 def main():
     base, head, out = map(Path, sys.argv[1:4])
+    lat = Path(sys.argv[4]) if len(sys.argv) > 4 else None
     out.mkdir(parents=True, exist_ok=True)
-    report = compare(base, head, out)
+    report = compare(base, head, out, lat)
     (out / "report.md").write_text(report)
     print(report)
 
