@@ -1,7 +1,9 @@
 //! Removing characters from text objects, leaving the other glyphs in place.
 //!
 //! Each object is rewritten in place, so it keeps its font, colours, clip,
-//! graphics state and marked content.
+//! graphics state and marked content. Glyphs come from the object itself
+//! (`FPDFTextObj_GetGlyphs`), not the text page, which merges spaces, drops
+//! overstrikes and hides duplicate objects.
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,37 +29,62 @@ struct Rewrite {
     glyphs: Vec<Glyph>,
 }
 
+type GlyphFns = (
+    unsafe extern "C" fn(pdfium_sys::FPDF_PAGEOBJECT) -> std::os::raw::c_int,
+    unsafe extern "C" fn(
+        pdfium_sys::FPDF_PAGEOBJECT,
+        std::os::raw::c_int,
+        std::os::raw::c_int,
+        *mut pdfium_sys::FPDF_GLYPH_LP,
+    ) -> std::os::raw::c_int,
+);
+
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// Removes the characters at `chars` and returns how many glyphs went.
     /// Other glyphs stay put; emptied objects are removed. Generated
-    /// characters are skipped, and removing any character of a ligature
-    /// removes the glyph.
+    /// characters are skipped. Removing any character of a ligature removes
+    /// the glyph, and glyphs the text page hides under a removed one (an
+    /// overstrike, or a fake-bold or shadow copy of its object) go with it.
     ///
     /// `chars` are indices into [`Page::text`] of this page as it is now;
     /// any edit to the page invalidates them.
     ///
     /// Fails, changing nothing, for an index out of range, a character in a
-    /// form (inline it first), vertical text, or `/ActualText`.
-    /// `/ActualText` properties are kept, not edited. Every check runs
-    /// before the first change, so only a failing PDFium call can leave
-    /// the page part-edited.
+    /// form (inline it first), vertical text, `/ActualText`, or a character
+    /// that matches none of its object's glyphs. `/ActualText` properties
+    /// are kept, not edited. Every check runs before the first change, so
+    /// only a failing PDFium call can leave the page part-edited.
     pub fn remove_chars(&mut self, chars: &[i32]) -> Result<usize, PdfiumError> {
-        let (Some(set_codes), Some(set_positions), Some(set_matrix), Some(_), Some(_)) = (
+        let (
+            Some(set_codes),
+            Some(set_positions),
+            Some(set_matrix),
+            Some(count_glyphs),
+            Some(get_glyphs),
+            Some(_),
+            Some(_),
+        ) = (
             ffi_fn!(FPDFText_SetCharcodes),
             ffi_fn!(FPDFText_SetPositions),
             ffi_fn!(FPDFPageObj_SetMatrix),
+            ffi_fn!(FPDFTextObj_CountGlyphs),
+            ffi_fn!(FPDFTextObj_GetGlyphs),
             // For `remove_object`.
             ffi_fn!(FPDFPage_RemoveObject),
             ffi_fn!(FPDFPageObj_Destroy),
-        ) else {
+        )
+        else {
             return Err(PdfiumError::OperationFailed);
         };
-        let rewrites = self.plan_char_removal(chars)?;
+        let rewrites = self.plan_char_removal(chars, (count_glyphs, get_glyphs))?;
         let mut removed = 0;
         let mut emptied = Vec::new();
         for rewrite in &rewrites {
             let kept: Vec<&Glyph> = rewrite.glyphs.iter().filter(|g| !g.remove).collect();
             removed += rewrite.glyphs.len() - kept.len();
+            if kept.len() == rewrite.glyphs.len() {
+                continue;
+            }
             let Some(first) = kept.first() else {
                 emptied.push(rewrite.index);
                 continue;
@@ -95,7 +122,11 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     }
 
     /// Reads and checks every object to rewrite, before anything changes.
-    fn plan_char_removal(&self, chars: &[i32]) -> Result<Vec<Rewrite>, PdfiumError> {
+    fn plan_char_removal(
+        &self,
+        chars: &[i32],
+        glyph_fns: GlyphFns,
+    ) -> Result<Vec<Rewrite>, PdfiumError> {
         let top_level: HashMap<pdfium_sys::FPDF_PAGEOBJECT, usize> = (0..self.object_count())
             .filter_map(|index| Some((self.object(index)?.handle(), index)))
             .collect();
@@ -107,91 +138,161 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         {
             return Err(PdfiumError::OperationFailed);
         }
-        let doomed: HashSet<usize> = chars.iter().map(|&index| index as usize).collect();
+        let doomed: HashSet<usize> = chars
+            .iter()
+            .map(|&index| index as usize)
+            .filter(|&index| infos[index].char_type != CHAR_GENERATED)
+            .collect();
 
         let mut rewrites: HashMap<pdfium_sys::FPDF_PAGEOBJECT, Rewrite> = HashMap::new();
         for &index in &doomed {
             let handle = infos[index].text_object;
-            if infos[index].char_type == CHAR_GENERATED
-                || handle.is_null()
-                || rewrites.contains_key(&handle)
-            {
+            if handle.is_null() || rewrites.contains_key(&handle) {
                 continue;
             }
             let object = *top_level.get(&handle).ok_or(PdfiumError::OperationFailed)?;
-            let matrix = self
-                .object(object)
-                .and_then(|o| o.matrix())
-                .filter(|m| m.a * m.d - m.b * m.c != 0.0)
-                .ok_or(PdfiumError::OperationFailed)?;
-            rewrites.insert(
-                handle,
-                Rewrite {
-                    handle,
-                    index: object,
-                    matrix,
-                    glyphs: Vec::new(),
-                },
-            );
+            rewrites.insert(handle, self.read_rewrite(object, glyph_fns)?);
         }
 
+        // Match each character of a rewritten object to the glyph with its
+        // code nearest its origin. Glyphs no character matches are ones the
+        // text page dropped (repeated spaces, overstrikes).
+        let mut matched: HashMap<pdfium_sys::FPDF_PAGEOBJECT, Vec<bool>> = rewrites
+            .iter()
+            .map(|(&handle, r)| (handle, vec![false; r.glyphs.len()]))
+            .collect();
+        let mut font_size: HashMap<pdfium_sys::FPDF_PAGEOBJECT, f64> = HashMap::new();
         for (index, info) in infos.iter().enumerate() {
             let Some(rewrite) = rewrites.get_mut(&info.text_object) else {
                 continue;
             };
-            let remove = doomed.contains(&index);
             match info.char_type {
-                CHAR_GENERATED => {}
-                // A ligature's later character: part of the previous glyph.
-                CHAR_PIECE => {
-                    let glyph = rewrite
-                        .glyphs
-                        .last_mut()
-                        .ok_or(PdfiumError::OperationFailed)?;
-                    glyph.remove |= remove;
-                }
-                CHAR_NORMAL | CHAR_NOT_UNICODE | CHAR_HYPHEN => {
-                    let origin = text
-                        .char_at(index as i32)
-                        .and_then(|ch| ch.origin())
-                        .ok_or(PdfiumError::OperationFailed)?;
-                    let (x, y) = to_text_space(&rewrite.matrix, origin);
-                    // Same code and origin as the last glyph: a ligature.
-                    if let Some(glyph) = rewrite
-                        .glyphs
-                        .last_mut()
-                        .filter(|g| g.code == info.char_code && g.x == x && g.y == y)
-                    {
-                        glyph.remove |= remove;
-                        continue;
-                    }
-                    rewrite.glyphs.push(Glyph {
-                        code: info.char_code,
-                        x,
-                        y,
-                        remove,
-                    });
-                }
+                CHAR_GENERATED => continue,
+                CHAR_NORMAL | CHAR_NOT_UNICODE | CHAR_HYPHEN | CHAR_PIECE => {}
                 // `/ActualText` or unknown: not the object's glyphs.
                 _ => return Err(PdfiumError::OperationFailed),
+            }
+            let origin = text
+                .char_at(index as i32)
+                .and_then(|ch| ch.origin())
+                .ok_or(PdfiumError::OperationFailed)?;
+            let (x, y) = to_text_space(&rewrite.matrix, origin);
+            let glyph = rewrite
+                .glyphs
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.code == info.char_code)
+                .map(|(i, g)| (i, (g.x - x).abs() + (g.y - y).abs()))
+                .filter(|&(_, distance)| distance <= MATCH_SLACK)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+                .ok_or(PdfiumError::OperationFailed)?;
+            matched.get_mut(&info.text_object).expect("rewritten")[glyph] = true;
+            rewrite.glyphs[glyph].remove |= doomed.contains(&index);
+            let size = font_size.entry(info.text_object).or_default();
+            *size = size.max(f64::from(info.font_size));
+        }
+
+        for (handle, rewrite) in rewrites.iter_mut() {
+            // An unmatched glyph goes with the removed glyph it overstrikes.
+            let window = OVERSTRIKE * font_size.get(handle).copied().unwrap_or(0.0);
+            let matched = &matched[handle];
+            let gone: Vec<(u32, f64)> = rewrite
+                .glyphs
+                .iter()
+                .filter(|g| g.remove)
+                .map(|g| (g.code, g.x))
+                .collect();
+            for (glyph, _) in matched.iter().enumerate().filter(|(_, m)| !**m) {
+                let g = &mut rewrite.glyphs[glyph];
+                g.remove |= gone
+                    .iter()
+                    .any(|&(code, x)| code == g.code && (x - g.x).abs() <= window);
+            }
+        }
+
+        // Copies the text page hid: top-level text objects with no
+        // characters that repeat a rewritten object's glyphs close by.
+        let shown: HashSet<pdfium_sys::FPDF_PAGEOBJECT> =
+            infos.iter().map(|info| info.text_object).collect();
+        let mut copies = Vec::new();
+        for (&handle, &index) in &top_level {
+            if rewrites.contains_key(&handle) || shown.contains(&handle) {
+                continue;
+            }
+            let object = self.object(index).ok_or(PdfiumError::OperationFailed)?;
+            if object.kind() != crate::PageObjectKind::Text {
+                continue;
+            }
+            let Ok(candidate) = self.read_rewrite(index, glyph_fns) else {
+                continue;
+            };
+            let original = rewrites
+                .iter()
+                .find(|(h, r)| is_copy(r, &candidate, font_size.get(*h).copied().unwrap_or(0.0)));
+            if let Some((_, original)) = original {
+                let mut copy = candidate;
+                for (glyph, source) in copy.glyphs.iter_mut().zip(&original.glyphs) {
+                    glyph.remove = source.remove;
+                }
+                copies.push(copy);
             }
         }
         drop(text);
 
+        let rewrites: Vec<Rewrite> = rewrites.into_values().chain(copies).collect();
+        Ok(rewrites)
+    }
+
+    /// Object `index`'s glyphs, refusing it unless it is horizontal text
+    /// with an invertible matrix.
+    fn read_rewrite(&self, index: usize, (count, get): GlyphFns) -> Result<Rewrite, PdfiumError> {
+        let object = self.object(index).ok_or(PdfiumError::OperationFailed)?;
+        let handle = object.handle();
+        let matrix = object
+            .matrix()
+            .filter(|m| m.a * m.d - m.b * m.c != 0.0)
+            .ok_or(PdfiumError::OperationFailed)?;
+        // SAFETY: `handle` is on this page and outlives the calls.
+        let total =
+            usize::try_from(unsafe { count(handle) }).map_err(|_| PdfiumError::OperationFailed)?;
+        let mut raw = vec![pdfium_sys::FPDF_GLYPH_LP::default(); total];
+        if total > 0 {
+            // SAFETY: `raw` holds `total` records.
+            let written = unsafe { get(handle, 0, total as i32, raw.as_mut_ptr()) };
+            if usize::try_from(written).ok() != Some(total) {
+                return Err(PdfiumError::OperationFailed);
+            }
+        }
         // `FPDFText_SetPositions` only moves glyphs along the baseline.
-        const BASELINE_SLACK: f64 = 0.01;
-        let rewrites: Vec<Rewrite> = rewrites.into_values().collect();
-        let horizontal = rewrites.iter().all(|rewrite| {
-            let y0 = rewrite.glyphs.first().map_or(0.0, |g| g.y);
-            rewrite
-                .glyphs
-                .iter()
-                .all(|g| (g.y - y0).abs() <= BASELINE_SLACK)
-        });
-        if !horizontal {
+        if raw.iter().any(|g| f64::from(g.y).abs() > BASELINE_SLACK) {
             return Err(PdfiumError::OperationFailed);
         }
-        Ok(rewrites)
+        let glyphs = raw
+            .iter()
+            .map(|g| {
+                // Round-trip through page space as PDFium does (in `f32`), so
+                // rewritten glyphs land on exactly the pixels they did.
+                let m = matrix;
+                let page = (
+                    f64::from(m.a * g.x + m.c * g.y + m.e),
+                    f64::from(m.b * g.x + m.d * g.y + m.f),
+                );
+                let (x, y) = to_text_space(&matrix, page);
+                Glyph {
+                    code: g.char_code,
+                    x,
+                    y,
+                    remove: false,
+                }
+            })
+            .collect();
+        Ok(Rewrite {
+            handle,
+            index,
+            matrix,
+            glyphs,
+        })
     }
 }
 
@@ -201,6 +302,32 @@ const CHAR_GENERATED: i32 = 1;
 const CHAR_NOT_UNICODE: i32 = 2;
 const CHAR_HYPHEN: i32 = 3;
 const CHAR_PIECE: i32 = 4;
+
+/// How far, in text space, a character's origin may lie from its glyph's.
+const MATCH_SLACK: f64 = 0.05;
+/// Largest offset from the baseline that still counts as on it.
+const BASELINE_SLACK: f64 = 0.01;
+/// How close, in font sizes, an unmatched glyph must be to a removed glyph
+/// with the same code to be its overstrike.
+const OVERSTRIKE: f64 = 0.25;
+
+/// Whether `copy` repeats `original`: the same glyphs at the same relative
+/// positions, the same scale and rotation, and an origin less than a font
+/// size away.
+fn is_copy(original: &Rewrite, copy: &Rewrite, font_size: f64) -> bool {
+    const EPSILON: f64 = 1e-3;
+    let (m, n) = (original.matrix, copy.matrix);
+    let linear_equal = [(m.a, n.a), (m.b, n.b), (m.c, n.c), (m.d, n.d)]
+        .iter()
+        .all(|&(p, q)| f64::from(p - q).abs() <= EPSILON);
+    let offset = f64::from(n.e - m.e).hypot(f64::from(n.f - m.f));
+    linear_equal
+        && offset <= font_size
+        && original.glyphs.len() == copy.glyphs.len()
+        && original.glyphs.iter().zip(&copy.glyphs).all(|(a, b)| {
+            a.code == b.code && (a.x - b.x).abs() <= EPSILON && (a.y - b.y).abs() <= EPSILON
+        })
+}
 
 /// One record per character; `None` without `FPDFText_GetCharInfoBatch`.
 fn char_infos(text: &TextPage<'_, '_>) -> Option<Vec<pdfium_sys::FPDF_CHARINFO_LP>> {
@@ -227,9 +354,52 @@ fn to_text_space(m: &Matrix, (x, y): (f64, f64)) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use crate::ffi_fn;
     use crate::test_pdf::{mentions, pdf, stream};
     use crate::types::RectF;
     use crate::{Document, Library, Page, SaveMode};
+
+    /// The char codes object `index` draws, read from the object itself.
+    fn glyph_codes(page: &Page<'_, '_>, index: usize) -> Vec<u32> {
+        let count = ffi_fn!(FPDFTextObj_CountGlyphs).unwrap();
+        let get = ffi_fn!(FPDFTextObj_GetGlyphs).unwrap();
+        let handle = page.object(index).unwrap().handle();
+        // SAFETY: `handle` is on `page`; `glyphs` holds `n` records.
+        let n = unsafe { count(handle) };
+        let mut glyphs = vec![pdfium_sys::FPDF_GLYPH_LP::default(); n as usize];
+        assert_eq!(unsafe { get(handle, 0, n, glyphs.as_mut_ptr()) }, n);
+        glyphs.iter().map(|g| g.char_code).collect()
+    }
+
+    /// `pdf` saved and reloaded: the codes of its first page's objects.
+    fn saved_codes(library: &Library, document: &Document<'_>) -> Vec<Vec<u32>> {
+        let saved = saved(document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
+        let page = edited.page(0).unwrap();
+        (0..page.object_count())
+            .map(|i| glyph_codes(&page, i))
+            .collect()
+    }
+
+    fn codes(text: &[u8]) -> Vec<u32> {
+        text.iter().map(|&b| u32::from(b)).collect()
+    }
+
+    /// A ToUnicode CMap mapping each one-byte code to a UTF-16 hex value.
+    fn to_unicode(pairs: &[(u8, &str)]) -> Vec<u8> {
+        let chars: String = pairs
+            .iter()
+            .map(|(code, unicode)| format!("<{code:02X}> <{unicode}> "))
+            .collect();
+        format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+             /CMapName /Test def 1 begincodespacerange <00> <FF> endcodespacerange \
+             {} beginbfchar {chars}endbfchar \
+             endcmap CMapName currentdict /CMap defineresource pop end end",
+            pairs.len()
+        )
+        .into_bytes()
+    }
 
     /// A 200 × 100 page drawing `content` in Helvetica (`/F1`).
     fn text_pdf(content: &[u8], to_unicode: Option<&[u8]>) -> Vec<u8> {
@@ -372,7 +542,7 @@ mod tests {
     #[test]
     fn removed_characters_vanish_and_the_rest_stay_in_place() {
         // (name, content, word removed, text that must remain)
-        let cases: [(&str, &[u8], &str, &[&str]); 10] = [
+        let cases: [(&str, &[u8], &str, &[&str]); 11] = [
             (
                 "the last word",
                 b"BT /F1 12 Tf 10 50 Td (Hello world) Tj ET",
@@ -408,6 +578,13 @@ mod tests {
                 b"BT /F1 12 Tf 4 Ts 10 50 Td (Hello world) Tj ET",
                 "ello",
                 &["H", "world"],
+            ),
+            (
+                // Saved without `Tc`/`Tw`, kept glyphs would move.
+                "with character and word spacing",
+                b"BT /F1 12 Tf 2 Tc 5 Tw 10 50 Td (Hello world) Tj ET",
+                "lo w",
+                &["Hel", "orld"],
             ),
             (
                 "rotated",
@@ -489,6 +666,120 @@ mod tests {
         let edited = library.load_document_from_bytes(&saved, None).unwrap();
         // The gap reads as a space.
         assert_eq!(page_text(&edited.page(0).unwrap()), "x y");
+    }
+
+    #[test]
+    fn repeated_spaces_are_kept() {
+        let library = Library::init();
+        // The text page shows one space; both are glyphs.
+        let bytes = text_pdf(b"BT /F1 12 Tf 10 50 Td (Hello  world) Tj ET", None);
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        assert_eq!(page_text(&page), "Hello world");
+        assert_eq!(page.remove_chars(&[0]).unwrap(), 1);
+        page.generate_content().unwrap();
+        drop(page);
+        assert_eq!(saved_codes(&library, &document), [codes(b"ello  world")]);
+    }
+
+    #[test]
+    fn an_overstrike_goes_with_the_glyph_shown() {
+        let library = Library::init();
+        // The text page drops the second "H", 0.5pt after the first: it
+        // goes with the first.
+        let bytes = text_pdf(b"BT /F1 12 Tf 10 50 Td [(H) 680 (Hi)] TJ ET", None);
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        assert_eq!(page_text(&page), "Hi");
+        assert_eq!(page.remove_chars(&[0]).unwrap(), 2);
+        page.generate_content().unwrap();
+        drop(page);
+        assert_eq!(saved_codes(&library, &document), [codes(b"i")]);
+    }
+
+    #[test]
+    fn hidden_copies_of_a_rewritten_object_lose_the_same_glyphs() {
+        // Fake bold: the text page shows the first copy and hides the second.
+        let shift = 0.3;
+        let content = format!(
+            "BT /F1 12 Tf 10 50 Td (Hello world) Tj ET BT /F1 12 Tf {} 50 Td (Hello world) Tj ET",
+            10.0 + shift
+        );
+        let bytes = text_pdf(content.as_bytes(), None);
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        assert_eq!(page_text(&page), "Hello world");
+        let before = render(&page);
+        let (chars, removed, kept) = locate(&page, "world");
+        let with_copy = |boxes: Vec<RectF>| -> Vec<RectF> {
+            let copies: Vec<RectF> = boxes
+                .iter()
+                .map(|b| RectF {
+                    left: b.left + shift,
+                    right: b.right + shift,
+                    ..*b
+                })
+                .collect();
+            boxes.into_iter().chain(copies).collect()
+        };
+        let (removed, kept) = (with_copy(removed), with_copy(kept));
+
+        assert_eq!(page.remove_chars(&chars).unwrap(), 10);
+        assert_only_removed_glyphs_vanish(&before, &render(&page), &removed, &kept, "fake bold");
+        page.generate_content().unwrap();
+        drop(page);
+        let saved = saved(&document);
+        assert!(!mentions(&saved, "world"));
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
+        let page = edited.page(0).unwrap();
+        assert_only_removed_glyphs_vanish(&before, &render(&page), &removed, &kept, "fake bold");
+        assert_eq!(glyph_codes(&page, 0), codes(b"Hello "));
+        assert_eq!(glyph_codes(&page, 1), codes(b"Hello "));
+    }
+
+    #[test]
+    fn a_ligature_survives_removing_its_neighbour() {
+        let library = Library::init();
+        // Code `A` draws one glyph that reads as U+FB01; the text page marks
+        // both its characters as pieces.
+        let cmap = to_unicode(&[(b'A', "FB01"), (b'x', "0078"), (b'y', "0079")]);
+        let bytes = text_pdf(b"BT /F1 12 Tf 10 50 Td (xAy) Tj ET", Some(&cmap));
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        assert_eq!(page_text(&page), "xfiy");
+        assert_eq!(page.remove_chars(&[0]).unwrap(), 1);
+        page.generate_content().unwrap();
+        drop(page);
+        assert_eq!(saved_codes(&library, &document), [codes(b"Ay")]);
+    }
+
+    #[test]
+    fn right_to_left_characters_map_to_their_glyphs() {
+        let library = Library::init();
+        // Hebrew: the text page reverses each word and marks every
+        // character a piece.
+        let cmap = to_unicode(&[
+            (b'a', "05D0"),
+            (b'b', "05D1"),
+            (b'c', "05D2"),
+            (b' ', "0020"),
+        ]);
+        let bytes = text_pdf(b"BT /F1 12 Tf 10 50 Td (abc cab) Tj ET", Some(&cmap));
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        assert_eq!(
+            page_text(&page),
+            "\u{5d1}\u{5d0}\u{5d2} \u{5d2}\u{5d1}\u{5d0}"
+        );
+        let before = render(&page);
+        // The first word read is the last one drawn.
+        let (chars, removed, kept) = locate(&page, "\u{5d1}\u{5d0}\u{5d2}");
+        assert_eq!(page.remove_chars(&chars).unwrap(), 3);
+        assert_only_removed_glyphs_vanish(&before, &render(&page), &removed, &kept, "Hebrew");
+        page.generate_content().unwrap();
+        drop(page);
+        assert_eq!(saved_codes(&library, &document), [codes(b"abc ")]);
     }
 
     #[test]
