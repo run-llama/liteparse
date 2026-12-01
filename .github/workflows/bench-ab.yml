@@ -361,20 +361,20 @@ jobs:
 
       # merges with the OCR base results from the artifacts: the cache holds only noocr/
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name != 'push' && needs.plan.outputs.base_hit == 'true'
+        if: github.event_name == 'pull_request' && needs.plan.outputs.base_hit == 'true'
         with:
           path: ab/base
           key: bench-ab-noocr-${{ needs.plan.outputs.base_key }}
 
       - name: Compare
-        if: github.event_name != 'push'
+        if: github.event_name == 'pull_request'
         run: |
           python3 scripts/bench-ab/compare.py ab/base ab/head report ab/latency
           cat report/report.md >> "$GITHUB_STEP_SUMMARY"
           while IFS= read -r line; do echo "::notice title=Bench A/B::$line"; done < report/headline.txt
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name != 'push'
+        if: github.event_name == 'pull_request'
         with:
           name: bench-ab-report
           path: report
