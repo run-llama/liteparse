@@ -1417,6 +1417,30 @@ async fn test_orientation_correction_90_restores_upright_parse() {
     assert_eq!(corrected.pages[0].page_height, upright.pages[0].page_height);
 }
 
+// Without a correction the sideways fixture's text is quarter-turned text, which reads
+// top to bottom. It must come out with the upright parse's words in the upright order;
+// the lines used to come out last to first, each cut into fragments.
+#[tokio::test]
+async fn test_sideways_fixture_keeps_upright_words_and_order() {
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let upright = text_only_parser(vec![])
+        .parse("../../integration_tests_data/sample.pdf")
+        .await
+        .unwrap();
+    let sideways = text_only_parser(vec![])
+        .parse("../../integration_tests_data/sample_rotated_90cw.pdf")
+        .await
+        .unwrap();
+    assert_eq!(
+        words(&sideways.pages[0].text),
+        words(&upright.pages[0].text)
+    );
+}
+
 #[tokio::test]
 async fn test_orientation_correction_applies_to_screenshots() {
     let upright = LiteParse::new(LiteParseConfig {
