@@ -267,7 +267,7 @@ jobs:
 
   latency:
     needs: [plan, build]
-    if: github.event_name != 'push'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
