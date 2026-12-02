@@ -2435,28 +2435,44 @@ fn project_to_grid(
                 left_anchor_info.insert(*left_ak, (total, right_snapped));
             }
 
+            // The fixup's target: a left-only item in a right-column anchor group whose
+            // members are mostly right-snapped.
+            let fixup_target = |m: &BoxMeta| -> Option<(i32, usize, usize)> {
+                if m.snap != Some(SnapKind::Left) {
+                    return None;
+                }
+                // Only fix items with no right anchor (short lines)
+                if m.right_anchor.is_some() {
+                    return None;
+                }
+                let left_key = m.left_anchor?;
+                // Only apply to items past the page midpoint (right column)
+                if left_key < page_mid_key {
+                    return None;
+                }
+                let (total, right_snapped) =
+                    left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
+                // Require a meaningful group where most members are right-snapped
+                if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
+                    return None;
+                }
+                Some((left_key, total, right_snapped))
+            };
+
             for line_idx in block.start..block.end {
-                for (box_idx, m) in meta[line_idx].iter_mut().enumerate() {
-                    if m.snap != Some(SnapKind::Left) {
-                        continue;
-                    }
-                    // Only fix items with no right anchor (short lines)
-                    if m.right_anchor.is_some() {
-                        continue;
-                    }
-                    let Some(left_key) = m.left_anchor else {
+                // A force-unsnapped item is rendered only after every snapped item, so a
+                // snapped item later on its line would be written first and push it to the
+                // end of the line ("Hong Kong" -> "Kong Hong"). Walk the line right to left
+                // and only unsnap items that no snapped item follows: the short right-column
+                // lines the fixup is for.
+                let mut later_snapped = false;
+                for box_idx in (0..meta[line_idx].len()).rev() {
+                    let target = fixup_target(&meta[line_idx][box_idx]);
+                    let Some((left_key, total, right_snapped)) = target.filter(|_| !later_snapped)
+                    else {
+                        later_snapped |= meta[line_idx][box_idx].snap.is_some();
                         continue;
                     };
-                    // Only apply to items past the page midpoint (right column)
-                    if left_key < page_mid_key {
-                        continue;
-                    }
-                    let (total, right_snapped) =
-                        left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
-                    // Require a meaningful group where most members are right-snapped
-                    if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
-                        continue;
-                    }
                     if debug {
                         let preview: String = lines[line_idx]
                             .get(box_idx)
@@ -2467,6 +2483,7 @@ fn project_to_grid(
                             line_idx, left_key, total, right_snapped, preview
                         );
                     }
+                    let m = &mut meta[line_idx][box_idx];
                     m.snap = None;
                     m.left_anchor = None;
                     m.force_unsnapped = true;
@@ -6039,6 +6056,48 @@ mod tests {
             orig_height: h,
             orig_rotation: 0.0,
         }
+    }
+
+    #[test]
+    fn left_unsnap_fixup_keeps_items_before_their_snapped_right_neighbours() {
+        // Issue #614: the right column of an English paragraph starts at x≈276 on four
+        // lines, and two of them are right-snapped, so the multi-column fixup treated
+        // "Hong" and "described" as short right-column lines and deferred them. The
+        // snapped words to their right were written first and the deferred words ended up
+        // at the end of the line ("with Kong Hong").
+        let page = Page {
+            ocr_deskew: None,
+            page_number: 1,
+            page_label: None,
+            page_width: 595.276,
+            page_height: 807.874,
+            content_bounds: None,
+            graphics: Vec::new(),
+            vector_graphics: None,
+            text_items: Vec::new(),
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+        };
+        let projection_boxes = vec![
+            item_at("Hong", 276.28, 130.75, 23.38, 10.45),
+            item_at("Kong", 305.99, 130.75, 22.88, 10.45),
+            item_at("Our", 313.84, 145.75, 15.0, 10.45),
+            item_at("described", 276.75, 160.75, 39.17, 10.45),
+            item_at("in", 321.43, 160.75, 7.33, 10.45),
+            item_at("Consolidated", 275.59, 175.75, 53.29, 10.45),
+            item_at("independent", 277.88, 190.75, 51.04, 10.45),
+            item_at("for", 317.34, 205.75, 11.5, 10.45),
+        ];
+
+        let (_, text) = project_to_grid(&page, projection_boxes, false);
+
+        let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lines: Vec<String> = text.lines().map(words).collect();
+        assert!(lines.iter().any(|l| l == "Hong Kong"), "{text}");
+        assert!(lines.iter().any(|l| l == "described in"), "{text}");
     }
 
     #[test]
