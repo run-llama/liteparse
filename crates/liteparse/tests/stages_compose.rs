@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use liteparse::config::{CropBox, ImageMode, OutputFormat, PageOrientationCorrection};
+use liteparse::config::{CropBox, ImageMode, OcrBackend, OutputFormat, PageOrientationCorrection};
 use liteparse::ocr::{OcrEngine, OcrOptions, OcrResult};
 use liteparse::stages::{self, Library};
 use liteparse::types::{Page, ParsedPage, PdfInput};
@@ -77,6 +77,7 @@ impl OcrEngine for MockOcr {
                     polygon: None,
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 },
                 OcrResult {
                     text: "rotated".into(),
@@ -90,6 +91,7 @@ impl OcrEngine for MockOcr {
                     ]),
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 },
             ])
         })
@@ -276,6 +278,11 @@ async fn compose_with(parser: &LiteParse, input: PdfInput, rotate_back: bool) ->
     } else {
         Vec::new()
     };
+    // The layout model's inputs need the open page; they stay in this process.
+    let layout_model = parser.layout_model();
+    let mut layout_inputs = layout_model
+        .map(|model| stages::layout_inputs(analysis_document, &extracted.pages, model, true))
+        .unwrap_or_default();
     drop(pristine);
     drop(document);
     drop(lib);
@@ -339,10 +346,22 @@ async fn compose_with(parser: &LiteParse, input: PdfInput, rotate_back: bool) ->
 
     // ── pure: filters, projection, complexity layout half
     stages::apply_content_filters(&mut pages, &parser.content_filters());
-    let parsed = stages::project(pages);
+    stages::mark_ocr_layout_inputs(&pages, &mut layout_inputs);
+    let (parsed, projection_signals) =
+        stages::project_with_signals(pages, markdown || config.extract_blocks);
 
-    // Boundary 2: projected pages cross before the markdown stages.
+    // Boundary 2: projected pages cross before the layout model and the
+    // markdown stages. The model's results are not serialized, so it runs after.
     let mut parsed: Vec<ParsedPage> = round_trip(parsed, "Vec<ParsedPage> after project");
+    if let Some(model) = layout_model {
+        stages::run_layout_model(
+            model,
+            &mut parsed,
+            &layout_inputs,
+            &projection_signals,
+            config.num_workers,
+        );
+    }
 
     let mut complexity = complexity.into_iter().peekable();
     for page in parsed.iter_mut() {
@@ -451,6 +470,8 @@ async fn assert_parse_equals_composition(
 /// rewrite.
 fn everything_config() -> LiteParseConfig {
     LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: false,
         quiet: true,
         output_format: OutputFormat::Markdown,
@@ -495,6 +516,8 @@ async fn parse_equals_composed_stages_markdown_with_every_option() {
     assert!(with_blocks > 0, "no fixture produced blocks");
     assert!(with_screenshots > 0, "no fixture produced screenshots");
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         target_pages: Some("1,2,108,119".into()),
         ..everything_config()
     };
@@ -509,6 +532,8 @@ async fn parse_equals_composed_stages_markdown_with_every_option() {
 #[serial]
 async fn parse_equals_composed_stages_text_output() {
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: false,
         quiet: true,
         output_format: OutputFormat::Text,
@@ -527,6 +552,8 @@ async fn parse_equals_composed_stages_text_output() {
 #[serial]
 async fn parse_equals_composed_stages_with_ocr_rounds() {
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: true,
         num_workers: 1,
         quiet: true,
@@ -546,6 +573,69 @@ async fn parse_equals_composed_stages_with_ocr_rounds() {
     assert!(ocr_pages > 0, "no fixture page had mock OCR text merged in");
 }
 
+/// LayoutNet weights for the layout-model tests: `$LITEPARSE_TEST_TABLE_MODEL`,
+/// else the installed OCRia-nano package's. The tests skip without them.
+fn layout_model_path() -> Option<String> {
+    if let Ok(path) = std::env::var("LITEPARSE_TEST_TABLE_MODEL") {
+        return Some(path);
+    }
+    #[cfg(feature = "ocria-nano")]
+    return liteparse::models::installed_table_model().map(|p| p.to_string_lossy().into_owned());
+    #[cfg(not(feature = "ocria-nano"))]
+    None
+}
+
+/// LayoutNet with another OCR engine: the Tesseract backend (so nothing loads
+/// the model by default) plus an explicit `table_model`, as a caller keeping
+/// its own OCR server would configure it.
+fn layout_model_config(path: String, ocr_enabled: bool) -> LiteParseConfig {
+    LiteParseConfig {
+        ocr_backend: Some(OcrBackend::Tesseract),
+        table_model: Some(path),
+        ocr_enabled,
+        num_workers: if ocr_enabled { 1 } else { 4 },
+        quiet: true,
+        output_format: OutputFormat::Markdown,
+        extract_blocks: true,
+        include_complexity: true,
+        ..LiteParseConfig::default()
+    }
+}
+
+/// The layout model through the stage split, with and without OCR. With OCR,
+/// `parse()` renders the model's page images inside the OCR loop and the
+/// composition renders them up front, so this also pins those two as equal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn parse_equals_composed_stages_with_layout_model() {
+    let Some(path) = layout_model_path() else {
+        eprintln!("skipping: no LayoutNet weights (set LITEPARSE_TEST_TABLE_MODEL)");
+        return;
+    };
+    let (mut model_pages, mut ocr_model_pages) = (0, 0);
+    for pdf in corpus_pdfs() {
+        for with_ocr in [false, true] {
+            let config = layout_model_config(path.clone(), with_ocr);
+            let result = assert_parse_equals_composition(config, &pdf, with_ocr).await;
+            let pages = result
+                .pages
+                .iter()
+                .filter(|p| !p.model_classes.is_empty())
+                .count();
+            if with_ocr {
+                ocr_model_pages += pages;
+            } else {
+                model_pages += pages;
+            }
+        }
+    }
+    assert!(model_pages > 0, "the layout model ran on no page");
+    assert!(
+        ocr_model_pages > 0,
+        "the layout model ran on no page with OCR on"
+    );
+}
+
 /// A converted image input is a scanned page: OCR is its only text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
@@ -554,6 +644,8 @@ async fn parse_equals_composed_stages_on_converted_image() {
         return;
     }
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: true,
         quiet: true,
         output_format: OutputFormat::Markdown,
@@ -609,6 +701,7 @@ impl OcrEngine for SkewedMockOcr {
                         polygon: Some(polygon),
                         words: Vec::new(),
                         rotation: None,
+                        faint: false,
                     }
                 })
                 .collect())
@@ -627,6 +720,8 @@ async fn composed_stages_need_deskew_rotate_back() {
         return;
     }
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: true,
         quiet: true,
         output_format: OutputFormat::Markdown,
@@ -684,6 +779,8 @@ async fn composed_stages_need_deskew_rotate_back() {
 #[serial]
 async fn parse_equals_composed_stages_with_orientation_selection_and_filters() {
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: false,
         quiet: true,
         output_format: OutputFormat::Markdown,
@@ -710,6 +807,8 @@ async fn parse_equals_composed_stages_with_orientation_selection_and_filters() {
 #[serial]
 async fn parse_equals_composed_stages_with_form_fields() {
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: true,
         quiet: true,
         output_format: OutputFormat::Markdown,
@@ -727,6 +826,8 @@ async fn parse_equals_composed_stages_with_form_fields() {
 #[serial]
 async fn parse_equals_composed_stages_with_form_fields_and_rendered_screenshots() {
     let config = LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_enabled: false,
         quiet: true,
         output_format: OutputFormat::Markdown,
@@ -750,8 +851,8 @@ async fn parse_equals_composed_stages_with_form_fields_and_rendered_screenshots(
 #[serial]
 fn ocr_page_request_fields_merge_over_the_base() {
     let lib = Library::init();
-    let document =
-        stages::open(&lib, &PdfInput::Path(fixture("page_labels.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("page_labels.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let probe = LiteParse::new(everything_config());
     let extracted = stages::extract(&document, &probe.extract_request(None, usize::MAX)).unwrap();
     let numbers: Vec<u32> = extracted
@@ -767,6 +868,8 @@ fn ocr_page_request_fields_merge_over_the_base() {
             .collect()
     };
     let parser = LiteParse::new(LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         ocr_request_fields: fields(&[("correct_rotation", "true"), ("return_word_boxes", "true")]),
         ocr_page_request_fields: [(numbers[0], fields(&[("correct_rotation", "false")]))].into(),
         ..everything_config()
@@ -801,7 +904,8 @@ fn ocr_page_request_fields_merge_over_the_base() {
 async fn render_for_ocr_selection_overrides_complexity_gate() {
     let parser = LiteParse::new(everything_config());
     let lib = Library::init();
-    let document = stages::open(&lib, &PdfInput::Path(fixture("sample.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("sample.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .unwrap()
         .pages;
@@ -853,6 +957,7 @@ fn merge_ocr_rejects_outcome_for_unknown_page() {
             polygon: None,
             rotation: None,
             words: Vec::new(),
+            faint: false,
         }],
         error: None,
     };
@@ -868,7 +973,8 @@ fn merge_ocr_rejects_outcome_for_unknown_page() {
 async fn extracted_pages_round_trip_keeps_internal_fields() {
     let parser = LiteParse::new(everything_config());
     let lib = Library::init();
-    let document = stages::open(&lib, &PdfInput::Path(fixture("sample.pdf")), None, &[]).unwrap();
+    let input = PdfInput::Path(fixture("sample.pdf"));
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &parser.extract_request(None, usize::MAX))
         .unwrap()
         .pages;
@@ -900,6 +1006,8 @@ async fn extract_page_by_page_equals_one_call_on_one_document() {
         return;
     }
     let parser = LiteParse::new(LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         output_format: OutputFormat::Markdown,
         ..LiteParseConfig::default()
     });
@@ -1018,6 +1126,8 @@ fn signed_form_with_orphan_header_widgets_pdf() -> Vec<u8> {
 #[serial]
 async fn widget_text_survives_extracting_an_earlier_page_first() {
     let parser = LiteParse::new(LiteParseConfig {
+        // the heuristic pipeline the stages compose (an installed ocria-nano package would add LayoutNet)
+        ocr_backend: Some(OcrBackend::Tesseract),
         output_format: OutputFormat::Markdown,
         ..LiteParseConfig::default()
     });
