@@ -30,7 +30,7 @@ parser that runs locally on your CPU. Its open weights are on Hugging Face under
 
 - [Learn how to use it](/liteparse/guides/ocria-nano/)
 - [Read the launch blog](https://www.llamaindex.ai/blog/introducing-ocria-nano-1)
-- [Read the technical report](https://www.llamaindex.ai/ocria/ocria-nano-1-report.pdf)
+- [Read the technical report](https://arxiv.org/abs/2611.38018)
 - [Find it on Hugging Face](https://huggingface.co/llamaindex/OCRia-nano-1)
 
 ## Get started
