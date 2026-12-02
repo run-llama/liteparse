@@ -173,11 +173,246 @@ pub fn pair_rule_features(boxes: &[[f32; 4]], rules: &Rules) -> Vec<f32> {
     out
 }
 
+/// 12 explicit table/financial semantic cues + 64 signed FNV-1a char 3-gram hash dims
+/// (mirrors `tn_core.text_semantic_features`).
+pub const N_TEXT_FEATS: usize = 76;
+
+fn is_year_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_alphanumeric();
+        if prev_ok
+            && next_ok
+            && ((bytes[i] == b'1' && bytes[i + 1] == b'9')
+                || (bytes[i] == b'2' && bytes[i + 1] == b'0'))
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_quarter_tok(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() == 2 && b[0] == b'q' && (b'1'..=b'4').contains(&b[1]) {
+        return true;
+    }
+    if b.len() == 2 && b[0] == b'h' && (b[1] == b'1' || b[1] == b'2') {
+        return true;
+    }
+    if matches!(t, "ytd" | "mtd") {
+        return true;
+    }
+    if (b.len() == 4 || b.len() == 6)
+        && b[0] == b'f'
+        && b[1] == b'y'
+        && b[2..].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_paren_num(s: &str) -> bool {
+    let s = s.trim();
+    let s = s
+        .strip_prefix(['$', '€', '£', '¥'])
+        .unwrap_or(s)
+        .trim_start();
+    let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    let inner = inner.strip_suffix('%').unwrap_or(inner);
+    !inner.is_empty()
+        && inner.bytes().any(|b| b.is_ascii_digit())
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b'.')
+}
+
+/// Deterministic 76-dim semantic + signed-hash char 3-gram features (exact match to `tn_core.py`).
+pub fn text_semantic_features(raw: &str, out: &mut [f32]) {
+    const TOTAL_WORDS: &[&str] = &[
+        "total",
+        "subtotal",
+        "sub-total",
+        "net",
+        "sum",
+        "grand",
+        "balance",
+        "overall",
+        "combined",
+        "consolidated",
+    ];
+    const HDR_WORDS: &[&str] = &[
+        "date",
+        "name",
+        "description",
+        "amount",
+        "rate",
+        "type",
+        "category",
+        "item",
+        "period",
+        "year",
+        "month",
+        "quarter",
+        "value",
+        "price",
+        "cost",
+        "units",
+        "share",
+        "percent",
+        "change",
+        "ratio",
+        "class",
+        "state",
+        "code",
+        "id",
+        "status",
+        "count",
+        "average",
+        "mean",
+        "median",
+    ];
+    const NOTE_WORDS: &[&str] = &[
+        "note",
+        "notes",
+        "source",
+        "sources",
+        "see",
+        "footnote",
+        "footnotes",
+        "excludes",
+        "includes",
+        "represents",
+        "adjusted",
+    ];
+    const CAP_WORDS: &[&str] = &[
+        "table",
+        "exhibit",
+        "schedule",
+        "appendix",
+        "figure",
+        "chart",
+        "panel",
+    ];
+    const DASH_SET: &[&str] = &[
+        "-", "—", "–", "−", "--", "---", "n/a", "na", "nil", "none", "n.a.",
+    ];
+    const TRIM_CHARS: &[char] = &[
+        '.', ',', ';', ':', '(', ')', '[', ']', '{', '}', '"', '\'', '*', '$', '%', '#',
+    ];
+
+    let s = raw.trim();
+    let sl = s.to_lowercase();
+    let toks: Vec<&str> = sl
+        .split_whitespace()
+        .map(|t| t.trim_matches(TRIM_CHARS))
+        .collect();
+    let alpha_chars: Vec<char> = s.chars().filter(|c| c.is_alphabetic()).collect();
+
+    out[0] = if is_year_str(s) { 1.0 } else { 0.0 };
+    out[1] = if toks.iter().any(|t| is_quarter_tok(t)) {
+        1.0
+    } else {
+        0.0
+    };
+    out[2] = if s.chars().any(|c| matches!(c, '$' | '€' | '£' | '¥')) {
+        1.0
+    } else {
+        0.0
+    };
+    out[3] = if s.contains('%') { 1.0 } else { 0.0 };
+    out[4] = if toks.iter().any(|t| TOTAL_WORDS.contains(t)) {
+        1.0
+    } else {
+        0.0
+    };
+    out[5] = if toks.iter().any(|t| HDR_WORDS.contains(t)) {
+        1.0
+    } else {
+        0.0
+    };
+    out[6] = if toks.iter().any(|t| NOTE_WORDS.contains(t)) || s.starts_with('*') {
+        1.0
+    } else {
+        0.0
+    };
+    out[7] = if toks.first().is_some_and(|t| CAP_WORDS.contains(t)) {
+        1.0
+    } else {
+        0.0
+    };
+    out[8] = if DASH_SET.contains(&sl.as_str()) {
+        1.0
+    } else {
+        0.0
+    };
+    out[9] = if is_paren_num(s) { 1.0 } else { 0.0 };
+    out[10] = if alpha_chars.len() >= 2 && alpha_chars.iter().all(|c| c.is_uppercase()) {
+        1.0
+    } else {
+        0.0
+    };
+    let mut s_chars = s.chars();
+    out[11] = if s_chars.next().is_some_and(char::is_uppercase)
+        && s_chars.any(char::is_lowercase)
+    {
+        1.0
+    } else {
+        0.0
+    };
+
+    // 64-dim signed FNV-1a char 3-gram hash over "^" + sl[:64 chars] + "$"
+    let mut wrapped = String::with_capacity(66);
+    wrapped.push('^');
+    for ch in sl.chars().take(64) {
+        wrapped.push(ch);
+    }
+    wrapped.push('$');
+    let b = wrapped.as_bytes();
+    if b.len() >= 3 {
+        let v = &mut out[12..N_TEXT_FEATS];
+        for k in 0..b.len() - 2 {
+            let mut h: u32 = 2166136261;
+            h = (h ^ b[k] as u32).wrapping_mul(16777619);
+            h = (h ^ b[k + 1] as u32).wrapping_mul(16777619);
+            h = (h ^ b[k + 2] as u32).wrapping_mul(16777619);
+            let idx = (h & 63) as usize;
+            let sgn = if ((h >> 6) & 1) == 0 { 1.0 } else { -1.0 };
+            v[idx] += sgn;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 1e-6 {
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+        }
+    }
+}
+
 /// [N, FEAT_DIM] row-major (tn_core.unit_features with rules; `rules` None = unknown).
 pub fn unit_features(units: &[FUnit], wh: (f32, f32), rules: Option<&Rules>) -> Vec<f32> {
+    unit_features_ex(units, wh, rules, false)
+}
+
+/// [N, FEAT_DIM + (N_TEXT_FEATS if with_text else 0)] row-major (tn_core.unit_features).
+pub fn unit_features_ex(
+    units: &[FUnit],
+    wh: (f32, f32),
+    rules: Option<&Rules>,
+    with_text: bool,
+) -> Vec<f32> {
     let (w_pg, h_pg) = wh;
     let n = units.len();
-    let mut f = vec![0f32; n * FEAT_DIM];
+    let stride = FEAT_DIM + if with_text { N_TEXT_FEATS } else { 0 };
+    let mut f = vec![0f32; n * stride];
     if n == 0 {
         return f;
     }
@@ -241,7 +476,7 @@ pub fn unit_features(units: &[FUnit], wh: (f32, f32), rules: Option<&Rules>) -> 
             } else {
                 0.0
             };
-        let row = &mut f[i * FEAT_DIM..(i + 1) * FEAT_DIM];
+        let row = &mut f[i * stride..(i + 1) * stride];
         let base = [
             cx,
             cy,
@@ -295,6 +530,10 @@ pub fn unit_features(units: &[FUnit], wh: (f32, f32), rules: Option<&Rules>) -> 
             row[k + 4] = 1.0;
         }
         k += 5;
+        if with_text {
+            text_semantic_features(t, &mut row[k..k + N_TEXT_FEATS]);
+            k += N_TEXT_FEATS;
+        }
         row[k] = units[i].proj.as_ref().map_or(-1.0, |p| p.block);
         row[k + 1] = units[i].proj.as_ref().map_or(-1.0, |p| p.leaf);
     }

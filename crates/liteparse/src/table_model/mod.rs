@@ -953,7 +953,7 @@ fn run_page_framed(
     let deferred = input.raster();
     let rules = input.rules.as_ref().or(deferred.0.as_ref());
     let page_img = input.img.as_ref().or(deferred.1.as_ref());
-    let feats = features::unit_features(&fu, wh, rules);
+    let feats = features::unit_features_ex(&fu, wh, rules, net.cfg.text_feats);
     let pairf = match rules {
         Some(r) => features::pair_rule_features(&fu.iter().map(|u| u.pbox).collect::<Vec<_>>(), r),
         None => vec![0f32; n * n * 2],
