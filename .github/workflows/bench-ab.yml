@@ -353,12 +353,6 @@ jobs:
         if: github.event_name == 'push'
         run: rm -rf ab/base && mkdir -p ab/base && cp -r ab/head/. ab/base/ && rm -rf ab/base/*/ocria
 
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push' && needs.bench.result == 'success'
-        with:
-          path: ab/base
-          key: bench-ab-noocr-${{ needs.plan.outputs.base_key }}
-
       # merges with the OCR base results from the artifacts: the cache holds only noocr/
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'pull_request' && needs.plan.outputs.base_hit == 'true'
