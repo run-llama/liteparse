@@ -4,14 +4,22 @@ mod error;
 mod font;
 mod library;
 mod page;
+mod page_edit;
 mod page_object;
 mod struct_tree;
+mod text_edit;
 mod text_page;
 mod types;
 mod user_unit;
 
+#[cfg(test)]
+mod test_pdf;
+
 pub use bitmap::{Bitmap, BitmapFormat};
-pub use document::{Document, FormEnvironment, OutlineEntry, SignatureSummary, XfaPacket};
+pub use document::{
+    Document, FormEnvironment, OutlineEntry, SaveMode, SignatureSummary, WRITABLE_VERSIONS,
+    XfaPacket,
+};
 pub use error::PdfiumError;
 pub use font::{Font, FontType};
 pub use library::Library;
@@ -19,6 +27,7 @@ pub use page::{
     FormPageGuard, ImageBounds, ImageObjectInfo, ImageObjects, Page, PathObject, PathSegment,
     PdfAnnotation, PdfFormField, PdfLink, SegmentKind, ViewportTransform,
 };
+pub use page_edit::DetachedObject;
 pub use page_object::{ImageMetadata, PageObject, PageObjectKind, PathDrawMode, RawPathSegment};
 pub use struct_tree::{StructNode, StructureAttributeValue, StructureElement, StructureTree};
 pub use text_page::{TextChar, TextCharIter, TextPage};
@@ -45,3 +54,22 @@ macro_rules! ffi {
 }
 
 pub(crate) use ffi;
+
+/// An optional PDFium function, `None` if the loaded build lacks it (always
+/// `Some` on wasm). Resolve all of an operation's functions before its first
+/// call, so a missing one fails before anything changes.
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! ffi_fn {
+    ($fn_name:ident) => {
+        pdfium_sys::dynamic::pdfium().$fn_name
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
+macro_rules! ffi_fn {
+    ($fn_name:ident) => {
+        Some(pdfium_sys::$fn_name)
+    };
+}
+
+pub(crate) use ffi_fn;

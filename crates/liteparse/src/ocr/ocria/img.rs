@@ -53,6 +53,22 @@ impl Img {
     }
 
     /// `np.rot90(img, k)`: k quarter turns counter-clockwise.
+    /// The pixels in columns `x0..x1` and rows `y0..y1`.
+    pub fn crop_rect(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Img {
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut data = Vec::with_capacity(w * h * self.ch);
+        for y in y0..y1 {
+            let row = (y * self.w + x0) * self.ch;
+            data.extend_from_slice(&self.data[row..row + w * self.ch]);
+        }
+        Img {
+            w,
+            h,
+            ch: self.ch,
+            data,
+        }
+    }
+
     pub fn rot90(&self, k: u32) -> Img {
         match k % 4 {
             0 => self.clone(),
@@ -685,5 +701,18 @@ mod tests {
         assert!((r.cx - 5.0).abs() < 1e-4 && (r.cy - 2.0).abs() < 1e-4);
         let (a, b) = (r.w.max(r.h), r.w.min(r.h));
         assert!((a - 10.0).abs() < 1e-4 && (b - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn crop_rect_takes_the_rows_and_columns() {
+        let img = Img {
+            w: 4,
+            h: 3,
+            ch: 1,
+            data: (0..12).collect(),
+        };
+        let c = img.crop_rect(1, 1, 3, 3);
+        assert_eq!((c.w, c.h, c.ch), (2, 2, 1));
+        assert_eq!(c.data, vec![5, 6, 9, 10]);
     }
 }

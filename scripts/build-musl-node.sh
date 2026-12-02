@@ -1,8 +1,11 @@
 #!/bin/sh
 set -eux
 
-# tesseract-rs's build.rs hard-codes -DCMAKE_CXX_COMPILER=clang++ and -stdlib=libc++,
-# so we need real clang + libc++ in the image (gcc/g++ from build-base is not enough).
+# tesseract-rs compiles Tesseract with the C++ compiler the `cc` crate finds, which
+# on Alpine is g++ with libstdc++. Up to 0.4 it chose clang++ with libc++ on musl by
+# itself. The CXX/CXXFLAGS/CXXSTDLIB exports below keep that toolchain, so the .node
+# depends on the same runtime libraries as before and the bundling further down is
+# unchanged. That is why clang + libc++ are still installed here.
 # Alpine's libc++ links against llvm-libunwind (NOT the GNU libunwind, which conflicts).
 # The libc++ runtime depends on libc++abi.so.1 too; that .so is shipped in the
 # `libc++` package itself (no separate apk needed at build time, but we DO need
@@ -20,6 +23,11 @@ curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --defaul
 
 # napi produces a cdylib (.node) which MUST be dynamically linked against libc.
 export RUSTFLAGS="-C target-feature=-crt-static"
+
+# Build Tesseract's C++ with clang++ and libc++ (see the note at the top).
+export CXX=clang++
+export CXXFLAGS=-stdlib=libc++
+export CXXSTDLIB=c++
 npx napi build --cargo-cwd ../../crates/liteparse-napi --platform --release --js false --dts native.d.ts --target x86_64-unknown-linux-musl .
 
 # The resulting .node has DT_NEEDED entries for the clang+libc++ runtime
