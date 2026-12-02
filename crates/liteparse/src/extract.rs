@@ -2355,9 +2355,22 @@ fn extract_page_text_items_pass(
             continue;
         };
         let vp_strict = vp_xform.transform_bounds(&strict_rect);
-        let baseline = ch
-            .origin()
-            .map(|(ox, oy)| vp_xform.transform_point(ox as f32, oy as f32).1);
+        // A quarter-turned character is compared in its run's reading frame
+        // (see `RunFrame`); a run never mixes frames.
+        let frame = RunFrame::of(char_rotation_deg(
+            ch.angle(),
+            obj_meta.meta_for(&ch, cv.text_object()).font_size,
+            page_rotation,
+        ));
+        if seg.has_content && seg.frame != frame {
+            seg.flush(&mut items);
+        }
+        let vp_loose = frame.to_frame(&vp_loose);
+        let vp_strict = frame.to_frame(&vp_strict);
+        let baseline = ch.origin().map(|(ox, oy)| {
+            let (x, y) = vp_xform.transform_point(ox as f32, oy as f32);
+            frame.y_of(x, y)
+        });
 
         if seg.has_content {
             // Use viewport-space coordinates for gap/overlap checks
@@ -3250,6 +3263,103 @@ pub(crate) fn apply_content_filters(
                     && it.y >= min_y
                     && it.y + it.height <= max_y
             });
+        }
+    }
+}
+
+/// What the reader sees as a character's rotation, in degrees, from PDFium's char angle.
+///
+/// PDFium's per-char angle comes from the char matrix (Tm × CTM, including
+/// horizontal scaling) and ignores the sign of the font size. A negative `Tf`
+/// operand scales glyph space by -1 on both axes, i.e. a 180° rotation, so a
+/// page that pairs a y-flipped CTM and `-100 Tz` with a negative font size
+/// renders perfectly upright while PDFium reports 180°. Fold the font-size
+/// sign back in.
+fn char_rotation_deg(angle_rad: f32, font_size: f32, page_rotation: i32) -> f32 {
+    if angle_rad < 0.0 {
+        return 0.0;
+    }
+    let visual = if font_size < 0.0 {
+        angle_rad + std::f32::consts::PI
+    } else {
+        angle_rad
+    };
+    adjust_angle_for_rotation(visual, page_rotation).to_degrees()
+}
+
+/// The frame a run's characters are compared in while it is assembled.
+///
+/// The run assembly below is written for horizontal text: gaps are measured
+/// along x, and a glyph that sits lower marks a wrapped line. A run turned a
+/// quarter turn advances along y instead, so in viewport coordinates its word
+/// gaps were read from the glyphs' ink heights, and a run reading top to
+/// bottom was cut at every glyph (each one sits "below" the last). Such a
+/// run's boxes are turned into its own reading frame first (x along the
+/// baseline, y towards the next line) and its item is turned back in `flush`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunFrame {
+    /// Horizontal text, and any angle that is not a quarter turn: viewport coordinates.
+    #[default]
+    Viewport,
+    /// Rotation 90: reads top to bottom, lines stack right to left.
+    Down,
+    /// Rotation 270: reads bottom to top, lines stack left to right.
+    Up,
+}
+
+impl RunFrame {
+    fn of(rotation_deg: f32) -> Self {
+        if (rotation_deg - 90.0).abs() <= 2.0 {
+            RunFrame::Down
+        } else if (rotation_deg - 270.0).abs() <= 2.0 {
+            RunFrame::Up
+        } else {
+            RunFrame::Viewport
+        }
+    }
+
+    /// A viewport point's distance towards the next line, the frame's y.
+    fn y_of(self, x: f32, y: f32) -> f32 {
+        match self {
+            RunFrame::Viewport => y,
+            RunFrame::Down => -x,
+            RunFrame::Up => x,
+        }
+    }
+
+    fn to_frame(self, r: &RectF) -> RectF {
+        match self {
+            RunFrame::Viewport => *r,
+            RunFrame::Down => RectF {
+                left: r.top,
+                top: -r.right,
+                right: r.bottom,
+                bottom: -r.left,
+            },
+            RunFrame::Up => RectF {
+                left: -r.bottom,
+                top: r.left,
+                right: -r.top,
+                bottom: r.right,
+            },
+        }
+    }
+
+    fn to_viewport(self, r: &RectF) -> RectF {
+        match self {
+            RunFrame::Viewport => *r,
+            RunFrame::Down => RectF {
+                left: -r.bottom,
+                top: r.left,
+                right: -r.top,
+                bottom: r.right,
+            },
+            RunFrame::Up => RectF {
+                left: r.top,
+                top: -r.right,
+                right: r.bottom,
+                bottom: -r.left,
+            },
         }
     }
 }
@@ -4230,6 +4340,8 @@ struct SegmentBuilder {
     font_is_embedded: bool,
     font: Option<Font>,
     rotation_deg: f32,
+    // Frame the segment's boxes are held in until `flush` (see `RunFrame`).
+    frame: RunFrame,
     text_width: f32,
     mcid: Option<i32>,
     fill_color: Option<String>,
@@ -4293,6 +4405,7 @@ impl SegmentBuilder {
             font_is_embedded: false,
             font: None,
             rotation_deg: 0.0,
+            frame: RunFrame::Viewport,
             text_width: 0.0,
             mcid: None,
             fill_color: None,
@@ -4519,26 +4632,9 @@ impl SegmentBuilder {
 
         self.font_weight = meta.font_weight;
 
-        // Angle adjusted for page rotation.
-        //
-        // PDFium's per-char angle comes from the char matrix (Tm × CTM,
-        // including horizontal scaling) and ignores the sign of the font
-        // size. A negative `Tf` operand scales glyph space by -1 on both
-        // axes, i.e. a 180° rotation, so a page that pairs a y-flipped CTM
-        // and `-100 Tz` with a negative font size renders perfectly upright
-        // while PDFium reports 180°. Fold the font-size sign back in so
-        // `rotation` describes what the reader sees.
-        let angle_rad = cv.ch.angle();
-        self.rotation_deg = if angle_rad >= 0.0 {
-            let visual = if meta.font_size < 0.0 {
-                angle_rad + std::f32::consts::PI
-            } else {
-                angle_rad
-            };
-            adjust_angle_for_rotation(visual, page_rotation).to_degrees()
-        } else {
-            0.0
-        };
+        // Angle adjusted for page rotation and the font-size sign.
+        self.rotation_deg = char_rotation_deg(cv.ch.angle(), meta.font_size, page_rotation);
+        self.frame = RunFrame::of(self.rotation_deg);
 
         // Font object for ascent/descent/glyph widths/buggy detection
         if let Some(font) = &meta.font {
@@ -4781,28 +4877,51 @@ impl SegmentBuilder {
         }
         let trimmed = self.text.trim();
         if !trimmed.is_empty() {
-            let width = self.vp_right - self.vp_left;
             let (band_top, band_bottom) = self.host_band.unwrap_or((self.vp_top, self.vp_bottom));
             if let Some((t, b)) = self.host_band {
                 self.last_script = Some((t, b, self.vp_right));
             }
+            // `script_geom` is a top and a height on the item's line, which a
+            // quarter-turned item's viewport box does not have.
             let script_geom = self
                 .host_band
+                .filter(|_| self.frame == RunFrame::Viewport)
                 .map(|_| (self.vp_top, self.vp_bottom - self.vp_top));
-            let height = band_bottom - band_top;
+            // The em height, read along the frame's y whichever way the run is turned.
+            let line_height = band_bottom - band_top;
+            // Back to viewport coordinates for the item and its word boxes.
+            let frame = self.frame;
+            let bbox = frame.to_viewport(&RectF {
+                left: self.vp_left,
+                top: band_top,
+                right: self.vp_right,
+                bottom: band_bottom,
+            });
+            if frame != RunFrame::Viewport {
+                for w in &mut self.words {
+                    let b = frame.to_viewport(&RectF {
+                        left: w.x,
+                        top: w.y,
+                        right: w.x + w.width,
+                        bottom: w.y + w.height,
+                    });
+                    (w.x, w.y, w.width, w.height) =
+                        (b.left, b.top, b.right - b.left, b.bottom - b.top);
+                }
+            }
 
             items.push(TextItem {
                 text: trimmed.to_string(),
-                x: self.vp_left,
-                y: band_top,
-                width,
-                height,
+                x: bbox.left,
+                y: bbox.top,
+                width: bbox.right - bbox.left,
+                height: bbox.bottom - bbox.top,
                 rotation: self.rotation_deg,
                 font_name: self.font_name.clone(),
                 font_size: Some(if self.font_size > 0.0 {
                     self.font_size
                 } else {
-                    height
+                    line_height
                 }),
                 font_height: self.font_height,
                 font_ascent: self.font_ascent,
@@ -5186,6 +5305,53 @@ mod tests {
             items.iter().map(|it| it.text.as_str()).collect::<Vec<_>>()
         );
         assert_eq!(items[0].text, "AVATAR");
+    }
+
+    // A run turned a quarter turn advances along y. Read in viewport coordinates, every
+    // glyph of a run reading top to bottom sat "below" the one before it, so the run was
+    // cut at each glyph gap; a run reading bottom to top stayed whole.
+    #[test]
+    fn quarter_turned_lines_stay_whole_in_both_directions() {
+        // `0 -1 1 0` turns the text 90° clockwise (reads top to bottom, lines stack right
+        // to left); `0 1 -1 0` turns it the other way.
+        let content = "BT /F1 12 Tf 0 -1 1 0 300 700 Tm (Revenue rose by twelve percent.) Tj ET\n\
+                       BT /F1 12 Tf 0 -1 1 0 282 700 Tm (Costs fell by three percent.) Tj ET\n\
+                       BT /F1 12 Tf 0 1 -1 0 100 300 Tm (Revenue rose by twelve percent.) Tj ET\n\
+                       BT /F1 12 Tf 0 1 -1 0 118 300 Tm (Costs fell by three percent.) Tj ET";
+        let pages = extract_pages_from_input(
+            &PdfInput::Bytes(type1_page_pdf("Helvetica", content)),
+            None,
+            usize::MAX,
+            None,
+        )
+        .unwrap();
+        let lines = |rotation: f32| {
+            let mut lines = pages[0]
+                .text_items
+                .iter()
+                .filter(|it| (it.rotation - rotation).abs() < 1.0)
+                .map(|it| it.text.as_str())
+                .collect::<Vec<_>>();
+            lines.sort_unstable();
+            lines
+        };
+        let expected = [
+            "Costs fell by three percent.",
+            "Revenue rose by twelve percent.",
+        ];
+        assert_eq!(lines(90.0), expected, "reading top to bottom");
+        assert_eq!(lines(270.0), expected, "reading bottom to top");
+
+        // The item's box is in viewport coordinates either way: one line height wide.
+        for item in &pages[0].text_items {
+            assert!(
+                item.width < 20.0 && item.height > 100.0,
+                "{:?} is {}x{}",
+                item.text,
+                item.width,
+                item.height
+            );
+        }
     }
 
     /// TeX-style output sets `1 Tf` and puts the real size in `Tm`, so the

@@ -138,7 +138,69 @@ fn join_in_reading_order(left: &mut String, right: &str, sep: &str) {
     }
 }
 
-fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f32) {
+/// Join the pieces of a rotated label that extraction cut at a word space.
+///
+/// Extraction cuts a vertical run at a wide word space, as it cuts a horizontal one. Line
+/// assembly puts the pieces of a restacked block back side by side, but a label kept inline
+/// (an axis title) is placed as the one item it arrives as: pieces that share its column
+/// would each take the label's row. `dead` marks the pieces folded into another.
+fn join_inline_label_pieces(items: &mut [ProjectedTextItem], group: &[usize], dead: &mut [bool]) {
+    let rot = canonical_rotation(items[group[0]].item.rotation);
+    for &i in group {
+        // Only a piece cut at a space continues: neighbouring tick labels in one column
+        // ("MoCo", "BYOL") are items of their own.
+        while !dead[i] && items[i].item.followed_by_space {
+            let cur = &items[i].item;
+            // Same column (a vertical item's width is its line height), starting within one
+            // line height of where `cur` ends. Rotation 90 reads down the page, 270 up.
+            let tol = 0.25 * cur.width;
+            let next = group.iter().copied().find(|&j| {
+                let o = &items[j].item;
+                let gap = if rot == 90 {
+                    o.y - (cur.y + cur.height)
+                } else {
+                    cur.y - (o.y + o.height)
+                };
+                j != i
+                    && !dead[j]
+                    && (o.x - cur.x).abs() <= tol
+                    && (o.width - cur.width).abs() <= tol
+                    && gap > -tol
+                    && gap < cur.width
+            });
+            let Some(j) = next else { break };
+            dead[j] = true;
+            let (text, followed_by_space, mut words) = (
+                std::mem::take(&mut items[j].item.text),
+                items[j].item.followed_by_space,
+                std::mem::take(&mut items[j].item.words),
+            );
+            let (px, py, pw, ph) = (
+                items[j].item.x,
+                items[j].item.y,
+                items[j].item.width,
+                items[j].item.height,
+            );
+            let head = &mut items[i].item;
+            if !head.text.ends_with(' ') {
+                head.text.push(' ');
+            }
+            head.text.push_str(&text);
+            head.followed_by_space = followed_by_space;
+            head.words.append(&mut words);
+            let (x2, y2) = (
+                (head.x + head.width).max(px + pw),
+                (head.y + head.height).max(py + ph),
+            );
+            head.x = head.x.min(px);
+            head.y = head.y.min(py);
+            head.width = x2 - head.x;
+            head.height = y2 - head.y;
+        }
+    }
+}
+
+fn handle_rotation_reading_order(items: &mut Vec<ProjectedTextItem>, page_height: f32) {
     if !items
         .iter()
         .any(|b| canonical_rotation(b.item.rotation) != 0)
@@ -204,6 +266,9 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
             .then_with(|| a[0].cmp(&b[0]))
     });
 
+    // Pieces of an inline label folded into their neighbour, dropped at the end.
+    let mut dead = vec![false; items.len()];
+
     for group_idx in 0..bbox_groups.len() {
         let group = bbox_groups[group_idx].clone();
         if group.is_empty() {
@@ -267,6 +332,8 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
             // group's average vertical midpoint so all labels land on one row.
             // Keep original w/h to preserve x-spacing between labels.
             if group_rotation == 90 || group_rotation == 270 {
+                join_inline_label_pieces(items, &group, &mut dead);
+                let group: Vec<usize> = group.iter().copied().filter(|i| !dead[*i]).collect();
                 let avg_cy: f32 = group
                     .iter()
                     .map(|idx| items[*idx].item.y + items[*idx].item.height / 2.0)
@@ -313,9 +380,24 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
             }
 
             if group_rotation == 90 {
+                // Text turned 90° clockwise reads top to bottom and stacks its lines
+                // right to left, so the rightmost column is the first line. Mirror x
+                // inside the group's span; mapping x straight to y reversed the lines.
+                let group_min_x = group
+                    .iter()
+                    .map(|idx| items[*idx].item.x)
+                    .fold(f32::INFINITY, f32::min);
+                // Lines start at the group's top edge, as the 270° branch starts
+                // them at its bottom edge.
+                let group_min_y = group
+                    .iter()
+                    .map(|idx| items[*idx].item.y)
+                    .fold(f32::INFINITY, f32::min);
                 for idx in &group {
-                    let new_x = items[*idx].item.y.round();
-                    let new_y = items[*idx].item.x + delta_y;
+                    let new_x = (items[*idx].item.y - group_min_y).round();
+                    let new_y =
+                        group_min_x + group_max_x - items[*idx].item.x - items[*idx].item.width
+                            + delta_y;
                     let new_w = items[*idx].item.height;
                     let new_h = items[*idx].item.width;
                     items[*idx].item.x = new_x;
@@ -390,6 +472,10 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
         }
     }
 
+    if dead.contains(&true) {
+        let mut keep = dead.iter().map(|d| !d);
+        items.retain(|_| keep.next().unwrap_or(true));
+    }
     items.sort_by(|a, b| a.item.y.total_cmp(&b.item.y));
 }
 
@@ -6998,6 +7084,61 @@ mod tests {
             order,
             ["top-first", "top-second", "bottom-first", "bottom-second"]
         );
+    }
+
+    #[test]
+    fn clockwise_block_keeps_its_line_order() {
+        // Text turned 90° clockwise stacks its lines right to left: the rightmost column
+        // is the first line. Text turned the other way stacks them left to right.
+        for (rotation, xs) in [
+            (90.0, [300.0, 282.0, 264.0]),
+            (270.0, [100.0, 118.0, 136.0]),
+        ] {
+            let mut items: Vec<_> = ["first", "second", "third"]
+                .into_iter()
+                .zip(xs)
+                .map(|(text, x)| {
+                    let mut item = item_at(text, x, 100.0, 14.0, 200.0);
+                    item.item.rotation = rotation;
+                    item
+                })
+                .collect();
+
+            handle_rotation_reading_order(&mut items, 800.0);
+
+            let order: Vec<_> = items.iter().map(|p| p.item.text.as_str()).collect();
+            assert_eq!(order, ["first", "second", "third"], "rotation {rotation}");
+        }
+    }
+
+    #[test]
+    fn inline_rotated_label_cut_at_a_space_is_one_item() {
+        // An axis title beside upright tick labels, cut by extraction at its word space,
+        // reads bottom to top: "Exact" ends where "Match" begins, further up the page.
+        let mut exact = item_at("Exact", 100.0, 330.0, 7.0, 20.0);
+        exact.item.rotation = 270.0;
+        exact.item.followed_by_space = true;
+        let mut matched = item_at("Match", 100.0, 308.0, 7.0, 20.0);
+        matched.item.rotation = 270.0;
+        // Tick labels of a neighbouring axis are items of their own, however close.
+        let mut tick_a = item_at("MoCo", 300.0, 330.0, 7.0, 20.0);
+        tick_a.item.rotation = 270.0;
+        let mut tick_b = item_at("BYOL", 300.0, 308.0, 7.0, 20.0);
+        tick_b.item.rotation = 270.0;
+        let mut items = vec![
+            matched,
+            exact,
+            tick_a,
+            tick_b,
+            item_at("42", 104.0, 325.0, 10.0, 8.0),
+            item_at("0.5", 304.0, 325.0, 12.0, 8.0),
+        ];
+
+        handle_rotation_reading_order(&mut items, 800.0);
+
+        let mut texts: Vec<_> = items.iter().map(|p| p.item.text.as_str()).collect();
+        texts.sort_unstable();
+        assert_eq!(texts, ["0.5", "42", "BYOL", "Exact Match", "MoCo"]);
     }
 
     #[test]
