@@ -2349,59 +2349,58 @@ fn project_to_grid(
                 left_anchor_info.insert(*left_ak, (total, right_snapped));
             }
 
-            for line_idx in block.start..block.end {
-                let mut candidates: Vec<(usize, i32, usize, usize)> = Vec::new();
-                for (box_idx, m) in meta[line_idx].iter().enumerate() {
-                    if m.snap != Some(SnapKind::Left) {
-                        continue;
-                    }
-                    // Only fix items with no right anchor (short lines)
-                    if m.right_anchor.is_some() {
-                        continue;
-                    }
-                    let Some(left_key) = m.left_anchor else {
-                        continue;
-                    };
-                    // Only apply to items past the page midpoint (right column)
-                    if left_key < page_mid_key {
-                        continue;
-                    }
-                    let (total, right_snapped) =
-                        left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
-                    // Require a meaningful group where most members are right-snapped
-                    if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
-                        continue;
-                    }
-                    candidates.push((box_idx, left_key, total, right_snapped));
+            // The fixup's target: a left-only item in a right-column anchor group whose
+            // members are mostly right-snapped.
+            let fixup_target = |m: &BoxMeta| -> Option<(i32, usize, usize)> {
+                if m.snap != Some(SnapKind::Left) {
+                    return None;
                 }
+                // Only fix items with no right anchor (short lines)
+                if m.right_anchor.is_some() {
+                    return None;
+                }
+                let left_key = m.left_anchor?;
+                // Only apply to items past the page midpoint (right column)
+                if left_key < page_mid_key {
+                    return None;
+                }
+                let (total, right_snapped) =
+                    left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
+                // Require a meaningful group where most members are right-snapped
+                if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
+                    return None;
+                }
+                Some((left_key, total, right_snapped))
+            };
+
+            for line_idx in block.start..block.end {
                 // A force-unsnapped item is rendered only after every snapped item, so a
                 // snapped item later on its line would be written first and push it to the
-                // end of the line ("12,155  3,057" -> "3,057  12,155"). Only unsnap items
-                // that no snapped item follows on the line: the short right-column lines the
-                // fixup is for.
+                // end of the line ("Hong Kong" -> "Kong Hong"). Walk the line right to left
+                // and only unsnap items that no snapped item follows: the short right-column
+                // lines the fixup is for.
                 let mut later_snapped = false;
                 for box_idx in (0..meta[line_idx].len()).rev() {
-                    let candidate = candidates.iter().find(|c| c.0 == box_idx);
-                    if let Some(&(_, left_key, total, right_snapped)) = candidate
-                        && !later_snapped
-                    {
-                        if debug {
-                            let preview: String = lines[line_idx]
-                                .get(box_idx)
-                                .map(|t| t.item.text.chars().take(30).collect())
-                                .unwrap_or_default();
-                            eprintln!(
-                                "[debug] FIXUP left-unsnap: line={} left_anchor={} total={} right_snapped={} text='{}'",
-                                line_idx, left_key, total, right_snapped, preview
-                            );
-                        }
-                        let m = &mut meta[line_idx][box_idx];
-                        m.snap = None;
-                        m.left_anchor = None;
-                        m.force_unsnapped = true;
-                    } else if meta[line_idx][box_idx].snap.is_some() {
-                        later_snapped = true;
+                    let target = fixup_target(&meta[line_idx][box_idx]);
+                    let Some((left_key, total, right_snapped)) = target.filter(|_| !later_snapped)
+                    else {
+                        later_snapped |= meta[line_idx][box_idx].snap.is_some();
+                        continue;
+                    };
+                    if debug {
+                        let preview: String = lines[line_idx]
+                            .get(box_idx)
+                            .map(|t| t.item.text.chars().take(30).collect())
+                            .unwrap_or_default();
+                        eprintln!(
+                            "[debug] FIXUP left-unsnap: line={} left_anchor={} total={} right_snapped={} text='{}'",
+                            line_idx, left_key, total, right_snapped, preview
+                        );
                     }
+                    let m = &mut meta[line_idx][box_idx];
+                    m.snap = None;
+                    m.left_anchor = None;
+                    m.force_unsnapped = true;
                 }
             }
         }
