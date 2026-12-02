@@ -54,7 +54,8 @@ lit_args() {
 
 setup() {
   mkdir -p "$ROOT"
-  if [ "$(cat "$ROOT/venv.version" 2>/dev/null)" != "$OLMOCR_COMMIT" ]; then
+  # a venv restored from a cache can lose its interpreter (setup-uv installs Python outside it)
+  if [ "$(cat "$ROOT/venv.version" 2>/dev/null)" != "$OLMOCR_COMMIT" ] || ! "$VENV/bin/python" -c '' 2>/dev/null; then
     rm -rf "$VENV" "$ROOT/venv.version"
     uv venv -q --python 3.12 "$VENV"
     # only what olmocr.bench.benchmark imports: its core and gpu/bench extras pull in vllm, boto3,
