@@ -3794,12 +3794,14 @@ const TABLE_MAX_EMPTY_CELL_FRACTION_WITH_SPINE: f32 = 0.75;
 /// a page border, not a real table.
 const TABLE_MAX_PAGE_COVERAGE: f32 = 0.95;
 
-/// Global-pass only: minimum fraction of the column extent a horizontal rule
-/// must span to count as a row boundary. A full-height left/right border can
-/// union a stray box (logo, sidebar) into a grid component through the shared
+/// Minimum fraction of the column extent a horizontal rule must span to count
+/// as a row boundary. A full-height left/right border can union a stray box
+/// (logo, sidebar, heading accent) into a grid component through the shared
 /// vertical line; that box's short rules would otherwise become phantom top
 /// rows that vacuum surrounding prose into the table. Real row boundaries span
-/// most of the table width.
+/// most of the table width. The global pass drops every rule below this; the
+/// per-region pass only a rule outside the rules that span the table that
+/// covers no whole column and is set apart from the grid by more than a row.
 const RULED_HLINE_MIN_COVERAGE: f32 = 0.5;
 
 /// Minimum fraction of the component's row extent a vertical rule must span to
@@ -5403,25 +5405,97 @@ fn build_ruled_table_from(
     collapse_gutter_columns(&mut xs, lines, dbg);
 
     // Distinct row y-coords (cluster again — multiple H lines may share a y).
-    // In the global pass, first drop horizontal rules that span only a small
-    // fraction of the column extent (see `RULED_HLINE_MIN_COVERAGE`).
+    // First drop horizontal rules that span only a small fraction of the column
+    // extent (see `RULED_HLINE_MIN_COVERAGE`). The global pass drops every such
+    // rule; the per-region pass only those above or below the rules that do span
+    // the table, so a partial rule inside the grid (a column-group underline)
+    // still splits rows there. Outside the grid it also keeps a partial border
+    // over whole columns and stubs that stack rows right on the grid.
     let raw_ys = |idxs: &[usize]| {
         let mut v: Vec<f32> = idxs.iter().map(|&i| hs[i].y).collect();
         v.sort_by(|a, b| a.total_cmp(b));
         dedup_close(&mut v, TABLE_GRID_CLUSTER_PT);
         v
     };
-    let ys: Vec<f32> = if pass == RuledPass::Global && xs.len() >= 2 {
+    let ys: Vec<f32> = if xs.len() >= 2 {
         let col_lo = xs[0];
         let col_hi = xs[xs.len() - 1];
         let extent = (col_hi - col_lo).max(1.0);
+        let spans_table = |i: usize| {
+            let h = &hs[i];
+            let ov = (h.x_max.min(col_hi) - h.x_min.max(col_lo)).max(0.0);
+            ov / extent >= RULED_HLINE_MIN_COVERAGE
+        };
+        let full_ys = || {
+            h_indices
+                .iter()
+                .filter(|&&i| spans_table(i))
+                .map(|&i| hs[i].y)
+        };
+        let full_lo = full_ys().fold(f32::INFINITY, f32::min) - TABLE_GRID_CLUSTER_PT;
+        let full_hi = full_ys().fold(f32::NEG_INFINITY, f32::max) + TABLE_GRID_CLUSTER_PT;
+        // A partial outer border still runs from one column boundary to the
+        // next; a stray box edge (a heading accent) covers no whole column.
+        let covers_a_column = |i: usize| {
+            let h = &hs[i];
+            xs.windows(2).any(|w| {
+                h.x_min <= w[0] + TABLE_GRID_CLUSTER_PT && h.x_max >= w[1] - TABLE_GRID_CLUSTER_PT
+            })
+        };
+        // Outside the band, a short rule that covers no column still bounds a
+        // row when it continues the table's row rhythm: title or header rows
+        // stacked right on the grid. Walk outward from each edge of the band
+        // and keep such rules while each is at most one typical row height
+        // from the last kept boundary; a stray box set apart from the table
+        // by prose breaks the chain.
+        let mut outside_kept: Vec<usize> = Vec::new();
+        if pass == RuledPass::PerRegion && full_lo.is_finite() && full_hi.is_finite() {
+            let mut band: Vec<f32> = full_ys().collect();
+            band.sort_by(|a, b| a.total_cmp(b));
+            dedup_close(&mut band, TABLE_GRID_CLUSTER_PT);
+            let mut gaps: Vec<f32> = band.windows(2).map(|w| w[1] - w[0]).collect();
+            gaps.sort_by(|a, b| a.total_cmp(b));
+            if let Some(&row_h) = gaps.get(gaps.len() / 2) {
+                let reach = row_h + TABLE_GRID_CLUSTER_PT;
+                let mut above: Vec<usize> = h_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| hs[i].y < full_lo && !covers_a_column(i))
+                    .collect();
+                above.sort_by(|&a, &b| hs[b].y.total_cmp(&hs[a].y));
+                let mut edge = band[0];
+                for i in above {
+                    if edge - hs[i].y > reach {
+                        break;
+                    }
+                    edge = hs[i].y;
+                    outside_kept.push(i);
+                }
+                let mut below: Vec<usize> = h_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| hs[i].y > full_hi && !covers_a_column(i))
+                    .collect();
+                below.sort_by(|&a, &b| hs[a].y.total_cmp(&hs[b].y));
+                let mut edge = band[band.len() - 1];
+                for i in below {
+                    if hs[i].y - edge > reach {
+                        break;
+                    }
+                    edge = hs[i].y;
+                    outside_kept.push(i);
+                }
+            }
+        }
         let kept: Vec<usize> = h_indices
             .iter()
             .copied()
             .filter(|&i| {
-                let h = &hs[i];
-                let ov = (h.x_max.min(col_hi) - h.x_min.max(col_lo)).max(0.0);
-                ov / extent >= RULED_HLINE_MIN_COVERAGE
+                spans_table(i)
+                    || (pass == RuledPass::PerRegion
+                        && ((hs[i].y >= full_lo && hs[i].y <= full_hi)
+                            || covers_a_column(i)
+                            || outside_kept.contains(&i)))
             })
             .collect();
         let filtered = raw_ys(&kept);
@@ -7821,6 +7895,138 @@ mod tests {
             }
             other => panic!("expected Block::Table, got {other:?}"),
         }
+    }
+
+    /// #674: a 2pt-wide filled accent beside a heading shares the table's left
+    /// rule x. Clustering joins the two verticals, so the accent's top and
+    /// bottom edges became two extra rows above the grid and pulled the heading
+    /// and the prose under it into the table.
+    #[test]
+    fn heading_accent_on_the_left_rule_does_not_join_the_table() {
+        let xs = [35.0_f32, 131.0, 227.0, 323.0, 419.0, 515.0];
+        let mut graphics = vec![GraphicPrimitive::Rect {
+            bbox: Rect {
+                x: 35.0,
+                y: 44.0,
+                width: 2.0,
+                height: 11.0,
+            },
+            stroke: None,
+            fill: Some("ff666666".into()),
+        }];
+        for y in [98.0_f32, 125.0, 152.0, 179.0] {
+            graphics.push(stroke(xs[0], y, xs[5], y, 0.5));
+        }
+        graphics.extend(xs.iter().map(|&x| stroke(x, 98.0, x, 179.0, 0.5)));
+
+        let mut lines = vec![
+            line_with_spans(&[("Overview", 43.0)], 45.0, 12.0),
+            line_with_spans(
+                &[(
+                    "The gardeners planted red tulips beside the path while the morning was cool.",
+                    35.0,
+                )],
+                63.0,
+                10.0,
+            ),
+            line_with_spans(&[("Blue flowers opened after noon.", 35.0)], 75.0, 10.0),
+        ];
+        let cells: Vec<Vec<String>> = (0..3)
+            .map(|r| (1..=5).map(|c| (r * 5 + c).to_string()).collect())
+            .collect();
+        for (r, row) in cells.iter().enumerate() {
+            let spans: Vec<(&str, f32)> = row
+                .iter()
+                .zip(xs.iter())
+                .map(|(t, &x)| (t.as_str(), x + 2.0))
+                .collect();
+            lines.push(line_with_spans(&spans, 102.0 + 27.0 * r as f32, 9.0));
+        }
+
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            550.0,
+            300.0,
+        ));
+        assert_eq!(rows, cells);
+    }
+
+    /// Title rows stacked right on a grid, bounded only by short stubs on the
+    /// left rule (dense_table_070 in ParseBench-2), stay in the table: each stub
+    /// is within a row height of the next boundary, unlike #674's accent.
+    #[test]
+    fn title_rows_stacked_on_the_grid_stay_in_the_table() {
+        let xs = [35.0_f32, 131.0, 227.0, 323.0];
+        let mut graphics = vec![GraphicPrimitive::Rect {
+            bbox: Rect {
+                x: 35.0,
+                y: 70.0,
+                width: 1.5,
+                height: 15.0,
+            },
+            stroke: None,
+            fill: Some("ff666666".into()),
+        }];
+        for y in [100.0_f32, 115.0, 130.0, 145.0] {
+            graphics.push(stroke(xs[0], y, xs[3], y, 0.5));
+        }
+        graphics.push(stroke(xs[0], 70.0, xs[0], 145.0, 0.5));
+        graphics.extend(xs[1..].iter().map(|&x| stroke(x, 100.0, x, 145.0, 0.5)));
+
+        let mut lines = vec![
+            line_with_spans(&[("Schedule", 38.0)], 73.0, 9.0),
+            line_with_spans(&[("Section", 38.0)], 88.0, 9.0),
+        ];
+        for r in 0..3 {
+            let spans: Vec<(String, f32)> = (0..3)
+                .map(|c| (format!("{}", r * 3 + c + 1), xs[c] + 2.0))
+                .collect();
+            let spans: Vec<(&str, f32)> = spans.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+            lines.push(line_with_spans(&spans, 103.0 + 15.0 * r as f32, 9.0));
+        }
+
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            550.0,
+            300.0,
+        ));
+        assert_eq!(rows[0][0], "Schedule", "rows: {rows:?}");
+        assert_eq!(rows[1][0], "Section", "rows: {rows:?}");
+        assert_eq!(rows.len(), 5, "rows: {rows:?}");
+    }
+
+    /// A partial top border that covers whole columns (a column-group cap)
+    /// stays a row boundary even though it spans under half the table.
+    #[test]
+    fn partial_outer_border_over_whole_columns_bounds_a_row() {
+        let xs = [35.0_f32, 131.0, 227.0, 323.0, 419.0];
+        let mut graphics = vec![stroke(xs[0], 60.0, xs[1], 60.0, 0.5)];
+        for y in [90.0_f32, 115.0, 140.0, 165.0] {
+            graphics.push(stroke(xs[0], y, xs[4], y, 0.5));
+        }
+        graphics.push(stroke(xs[0], 60.0, xs[0], 165.0, 0.5));
+        graphics.push(stroke(xs[1], 60.0, xs[1], 165.0, 0.5));
+        graphics.extend(xs[2..].iter().map(|&x| stroke(x, 90.0, x, 165.0, 0.5)));
+
+        let mut lines = vec![line_with_spans(&[("Group", 38.0)], 70.0, 9.0)];
+        for r in 0..3 {
+            let spans: Vec<(String, f32)> = (0..4)
+                .map(|c| (format!("{}", r * 4 + c + 1), xs[c] + 2.0))
+                .collect();
+            let spans: Vec<(&str, f32)> = spans.iter().map(|(t, x)| (t.as_str(), *x)).collect();
+            lines.push(line_with_spans(&spans, 95.0 + 25.0 * r as f32, 9.0));
+        }
+
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            550.0,
+            300.0,
+        ));
+        assert_eq!(rows[0][0], "Group", "rows: {rows:?}");
+        assert_eq!(rows.len(), 4, "rows: {rows:?}");
     }
 
     #[test]
