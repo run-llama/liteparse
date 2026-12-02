@@ -1,0 +1,435 @@
+name: Bench A/B
+
+# A/B of ParseBench-2, OmniParseBench and olmOCR-bench for changes to the parser: `lit` built from
+# the PR (merged into main) against `lit` built from main, every benchmark split into shards that
+# run as parallel jobs. The report is the run's summary page (headline numbers also as annotations),
+# with diffs of every changed output in its bench-ab-report artifact.
+#
+#   - no OCR: every run. Main's results are cached by every push to main (keyed by the trees that
+#     make `lit`, scripts/bench-ab/key.sh), so a PR usually builds and runs only its own side.
+#   - OCRia-nano-1: when the PR touches OCR code or carries the `bench-ocr` label. Both sides run in
+#     the same job, so a difference between runner CPUs can't show up as flips.
+#   - Latency: on every PR, a separate job times both binaries on one runner, interleaved, one parse
+#     at a time, on a fixed sample of the benchmark documents (scripts/bench-ab/latency.py).
+#   - Existing PRs: close and reopen the PR. (No workflow_dispatch: a dispatch would run PR code with
+#     the default branch's cache scope, where a poisoned cache reaches main's other workflows.)
+
+on:
+  pull_request:
+    branches: [main]
+    # the bench's own files too: a PR that changes only them is an A/A run of the whole pipeline
+    paths: ["crates/liteparse/src/**", ".github/workflows/bench-ab.yml", "scripts/bench-ab/**"]
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+    # the bench's own files too: caches a PR run saves are scoped to that PR, so main is what makes
+    # the datasets, equation renders and baseline shared (and a bench change re-keys them)
+    paths: ["crates/liteparse/src/**", ".github/workflows/bench-ab.yml", "scripts/bench-ab/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # outside the checkout, and absolute: actions/cache rejects a path with '..' (with only a warning)
+  AB_CACHE: /home/runner/ab-cache
+
+jobs:
+  plan:
+    # a label other than bench-ocr changes nothing to measure
+    if: github.event.action != 'labeled' || github.event.label.name == 'bench-ocr'
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      base_key: ${{ steps.plan.outputs.base_key }}
+      modes: ${{ steps.plan.outputs.modes }}
+      # main's no-OCR results are cached
+      base_hit: ${{ steps.base.outputs.cache-hit || 'false' }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          LABEL_OCR: ${{ contains(github.event.pull_request.labels.*.name, 'bench-ocr') }}
+        run: |
+          set -euo pipefail
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = push ]; then
+            # main: measure HEAD alone and cache it as the baseline of later PRs
+            echo "base_key=$(scripts/bench-ab/key.sh HEAD)" >> "$GITHUB_OUTPUT"
+            modes="noocr"
+          else
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "base_key=$(scripts/bench-ab/key.sh HEAD^1)" >> "$GITHUB_OUTPUT"
+            modes="noocr"
+            if [ "$LABEL_OCR" = true ] || grep -qE '^crates/liteparse/src/(ocr/|ocr_merge\.rs|render\.rs|image_pdf\.rs|models\.rs|table_model/)' <<< "$changed"; then
+              modes="noocr ocria"
+            fi
+          fi
+          matrix=$(for bench in parsebench opb olmocr; do
+            for mode in $modes; do
+              scripts/bench-ab/$bench.sh shards $mode | python3 -c '
+          import json, re, sys
+          bench, mode = sys.argv[1:3]
+          for s in json.load(sys.stdin):
+              print(json.dumps({"bench": bench, "mode": mode, "shard": s,
+                                "id": re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{bench}-{mode}-{s}")}))' $bench $mode
+            done
+          done | python3 -c 'import json, sys; print(json.dumps([json.loads(l) for l in sys.stdin]))')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "modes=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' $modes)" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | python3 -m json.tool
+
+      # main's no-OCR results for this base, cached by a push to main
+      - name: Look up base results
+        id: base
+        if: github.event_name != 'push'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ab/base
+          key: bench-ab-noocr-${{ steps.plan.outputs.base_key }}
+          lookup-only: true
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        side: [head, base]
+    steps:
+      - name: Skip
+        id: skip
+        # main's lit: every PR needs it for latency; a push to main measures only itself
+        run: echo "skip=${{ matrix.side == 'base' && github.event_name == 'push' }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.skip.outputs.skip != 'true'
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out main
+        if: steps.skip.outputs.skip != 'true' && matrix.side == 'base'
+        run: git checkout --detach HEAD^1
+
+      - name: Install system dependencies
+        if: steps.skip.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtesseract-dev libleptonica-dev
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.skip.outputs.skip != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/pdfium-rs
+            target
+          key: ${{ runner.os }}-cargo-bench-ab-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-bench-ab-
+
+      - name: Read tesseract-rs version
+        if: steps.skip.outputs.skip != 'true'
+        id: tesseract-rs
+        run: |
+          v=$(grep -A1 '^name = "tesseract-rs"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache tesseract-rs build
+        if: steps.skip.outputs.skip != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.tesseract-rs
+          key: tesseract-rs-ubuntu-latest-host-${{ steps.tesseract-rs.outputs.version }}
+
+      - name: Build lit
+        if: steps.skip.outputs.skip != 'true'
+        run: |
+          cargo build --release -p liteparse --bin lit
+          # lit loads PDFium at run time and looks next to its own executable
+          # (the build's copy in target/release/deps isn't always made; the download cache always has it)
+          lib=$(find target/release ~/.cache/pdfium-rs -name libpdfium.so -print -quit)
+          test -n "$lib"
+          mkdir -p dist && cp target/release/lit "$lib" dist/
+          dist/lit --version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.skip.outputs.skip != 'true'
+        with:
+          name: lit-${{ matrix.side }}
+          path: dist
+          retention-days: 3
+
+  # One download per dataset, cached for the bench and latency jobs: a download per shard got the
+  # anonymous Hugging Face API rate-limited (429)
+  data:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        bench: [parsebench, opb, olmocr]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - name: Cache key
+        id: key
+        env:
+          HASH: ${{ hashFiles(format('scripts/bench-ab/{0}.sh', matrix.bench)) }}
+        run: echo "key=bench-ab-data-${{ matrix.bench }}-$HASH" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: hit
+        with:
+          path: ${{ env.AB_CACHE }}/${{ matrix.bench }}
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.hit.outputs.cache-hit != 'true'
+
+      - name: Set up ${{ matrix.bench }}
+        if: steps.hit.outputs.cache-hit != 'true'
+        run: scripts/bench-ab/${{ matrix.bench }}.sh setup
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.hit.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.AB_CACHE }}/${{ matrix.bench }}
+          key: ${{ steps.key.outputs.key }}
+
+  bench:
+    needs: [plan, build, data]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      # by name: a pattern matching one artifact (a push to main builds only head) unpacks into bin/ itself
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lit-head
+          path: bin/lit-head
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: lit-base
+          path: bin/lit-base
+
+      # harness + dataset from the data job, keyed on the runner script (it holds the pins)
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.AB_CACHE }}/${{ matrix.bench }}
+          key: bench-ab-data-${{ matrix.bench }}-${{ hashFiles(format('scripts/bench-ab/{0}.sh', matrix.bench)) }}
+          restore-keys: bench-ab-data-${{ matrix.bench }}-
+
+      - name: Set up ${{ matrix.bench }}
+        run: scripts/bench-ab/${{ matrix.bench }}.sh setup
+
+      # olmOCR's reference-equation renders (KaTeX in Chromium; minutes cold): a sqlite cache that
+      # only grows, so every run saves it and the next restores the latest
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.bench == 'olmocr'
+        with:
+          path: ~/.cache/olmocr/bench/equations
+          key: olmocr-eq-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: olmocr-eq-${{ matrix.shard }}-
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.mode == 'ocria'
+        with:
+          path: ~/.cache/liteparse/models
+          key: ocria-nano-${{ hashFiles('crates/liteparse/src/ocr/ocria/package.rs') }}
+
+      - name: Pull OCRia-nano-1
+        if: matrix.mode == 'ocria'
+        run: |
+          chmod +x bin/lit-*/lit
+          bin/lit-head/lit models pull ocria-nano --quiet
+
+      # a lit that can't parse scores every page empty, which the runners count as failures, not errors
+      - name: Smoke test lit
+        run: |
+          chmod +x bin/lit-*/lit
+          for lit in bin/lit-*/lit; do
+            "$lit" parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q | grep -q . || { echo "$lit can't parse"; exit 1; }
+          done
+
+      - name: Run head
+        env:
+          BENCH: ${{ matrix.bench }}
+          MODE: ${{ matrix.mode }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          chmod +x bin/lit-*/lit
+          scripts/bench-ab/$BENCH.sh run "$PWD/bin/lit-head/lit" "$PWD/ab/head/$BENCH/$MODE/$SHARD" "$MODE" "$SHARD"
+
+      - name: Run base
+        if: github.event_name != 'push' && (matrix.mode == 'ocria' || needs.plan.outputs.base_hit != 'true')
+        env:
+          BENCH: ${{ matrix.bench }}
+          MODE: ${{ matrix.mode }}
+          SHARD: ${{ matrix.shard }}
+        run: scripts/bench-ab/$BENCH.sh run "$PWD/bin/lit-base/lit" "$PWD/ab/base/$BENCH/$MODE/$SHARD" "$MODE" "$SHARD"
+
+      # OPB's per-page prediction JSON (~18 MB a side) is for debugging a runner, not for the report
+      - name: Trim
+        if: ${{ !cancelled() }}
+        run: find ab -type d \( -name predictions -o -name .work \) -prune -exec rm -rf {} +
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ab-${{ matrix.id }}
+          path: ab
+          retention-days: 7
+
+  latency:
+    needs: [plan, build, data]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ fromJSON(needs.plan.outputs.modes) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      # by name: a pattern matching one artifact (a push to main builds only head) unpacks into bin/ itself
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lit-head
+          path: bin/lit-head
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: lit-base
+          path: bin/lit-base
+
+      # the data job's dataset caches: latency needs the documents only, no harness
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.AB_CACHE }}/parsebench
+          key: bench-ab-data-parsebench-${{ hashFiles('scripts/bench-ab/parsebench.sh') }}
+          restore-keys: bench-ab-data-parsebench-
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.AB_CACHE }}/opb
+          key: bench-ab-data-opb-${{ hashFiles('scripts/bench-ab/opb.sh') }}
+          restore-keys: bench-ab-data-opb-
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.AB_CACHE }}/olmocr
+          key: bench-ab-data-olmocr-${{ hashFiles('scripts/bench-ab/olmocr.sh') }}
+          restore-keys: bench-ab-data-olmocr-
+          fail-on-cache-miss: true
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.mode == 'ocria'
+        with:
+          path: ~/.cache/liteparse/models
+          key: ocria-nano-${{ hashFiles('crates/liteparse/src/ocr/ocria/package.rs') }}
+
+      - name: Pull OCRia-nano-1
+        if: matrix.mode == 'ocria'
+        run: |
+          chmod +x bin/lit-*/lit
+          bin/lit-head/lit models pull ocria-nano --quiet
+
+      - name: Time base and head
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          chmod +x bin/lit-*/lit
+          for lit in bin/lit-*/lit; do
+            "$lit" parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q | grep -q . || { echo "$lit can't parse"; exit 1; }
+          done
+          python3 scripts/bench-ab/latency.py "$PWD/bin/lit-base/lit" "$PWD/bin/lit-head/lit" "ab/latency/$MODE" "$MODE"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ab-latency-${{ matrix.mode }}
+          path: ab
+          retention-days: 7
+
+  report:
+    needs: [plan, bench, latency]
+    if: ${{ !cancelled() && needs.plan.outputs.matrix != '[]' && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ab-*
+          path: ab
+          merge-multiple: true
+
+      # main: keep these results as the no-OCR baseline of later PRs
+      - name: Stage baseline
+        if: github.event_name == 'push'
+        run: rm -rf ab/base && mkdir -p ab/base && cp -r ab/head/. ab/base/ && rm -rf ab/base/*/ocria
+
+      # main's code only (a push): the no-OCR baseline of later PRs
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && needs.bench.result == 'success'
+        with:
+          path: ab/base
+          key: bench-ab-noocr-${{ needs.plan.outputs.base_key }}
+
+      # merges with the OCR base results from the artifacts: the cache holds only noocr/
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'pull_request' && needs.plan.outputs.base_hit == 'true'
+        with:
+          path: ab/base
+          key: bench-ab-noocr-${{ needs.plan.outputs.base_key }}
+
+      - name: Compare
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 scripts/bench-ab/compare.py ab/base ab/head report ab/latency
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r line; do echo "::notice title=Bench A/B::$line"; done < report/headline.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: bench-ab-report
+          path: report
+          retention-days: 14

@@ -3,8 +3,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PDFIUM_RELEASE_TAG: &str = "chromium/8172";
+const PDFIUM_RELEASE_TAG: &str = "chromium/8193";
 const PDFIUM_RELEASE_URL: &str = "https://github.com/run-llama/pdfium-binaries/releases/download";
+
+/// The release `PDFIUM_SHA256` describes; it must equal `PDFIUM_RELEASE_TAG`.
+/// `node scripts/update-pdfium-sha256.mjs` rewrites it and every hash below
+/// for the current `PDFIUM_RELEASE_TAG`. Renovate runs it when it bumps the
+/// tag; after changing the tag by hand, run it yourself.
+const PDFIUM_SHA256_TAG: &str = "chromium/8193";
+
+/// sha256 of each `<asset>.tgz` in the `PDFIUM_SHA256_TAG` release. A download
+/// that does not match is rejected. packages/python/scripts/download-pdfium.sh
+/// reads this table too, so keep one `("<asset>", "<sha256>"),` per line.
+#[rustfmt::skip]
+const PDFIUM_SHA256: &[(&str, &str)] = &[
+    ("pdfium-mac-arm64", "aa30b19e440283100ca716ed3f9cd920a2069e52de0dfbcfc614ab3f21df6ff8"),
+    ("pdfium-mac-x64", "ad35a5b886f72134bbdb817f17ff7c76df50faf191d8f75688ece68f22506975"),
+    ("pdfium-linux-x64", "710f32f225a40161fe08d0abadb900661a85a7995ce618d7e56825ec6521df75"),
+    ("pdfium-linux-musl-x64", "09b7daa839e403b4c4fbc430b97428982b5ac5a6caa7eaf46bf04b97309a30da"),
+    ("pdfium-linux-arm64", "fd2706a65384f997619e02f11c2689bc5624ca66803e019b400d540b7e7d4f75"),
+    ("pdfium-linux-arm", "8783c82198d997f6b8205afffec3cb053460cbec30a64861f7e3deededdbf378"),
+    ("pdfium-win-x64", "65806cf686e162a01703d7f4da9ae0ff9a2070f076b3e2620de15ecad838f950"),
+    ("pdfium-win-arm64", "8da78ef32520c3aab385ad4421f87fd9f09b4667d20e3316e907fa9441187ee1"),
+    ("pdfium-win-x86", "237353a419cd154274c85d73ae01cf6a5ea7ece5d22e2900e97aabb65b4dc916"),
+    ("pdfium-wasi-wasm", "5d9d26b5aec930f8ed22a5275f3b426f8a04faab1a108f890ba5994b24e99e49"),
+];
+
+/// Download attempts before the build fails, and the wait before the first
+/// retry (doubled after each failed attempt: 2 s, 4 s, 8 s).
+const DOWNLOAD_ATTEMPTS: u32 = 4;
+const DOWNLOAD_FIRST_BACKOFF_SECS: u64 = 2;
+
+/// Upper bound on the archive size read into memory (the largest asset,
+/// wasi-wasm, is about 10 MB).
+const DOWNLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 fn main() {
     let (lib_dir, include_dir) = resolve_pdfium_dirs();
@@ -163,17 +195,14 @@ fn pdfium_asset_stem() -> &'static str {
 }
 
 fn download_pdfium(dest: &Path) {
-    let asset = format!("{}.tgz", pdfium_asset_stem());
+    let stem = pdfium_asset_stem();
+    let asset = format!("{stem}.tgz");
     let tag_encoded = PDFIUM_RELEASE_TAG.replace('/', "%2F");
     let url = format!("{PDFIUM_RELEASE_URL}/{tag_encoded}/{asset}");
+    let expected_sha256 = expected_sha256(stem);
 
-    eprintln!("pdfium-sys: GET {url}");
-
-    let response = ureq::get(&url).call().unwrap_or_else(|e| {
-        panic!("failed to download pdfium from {url}: {e}");
-    });
-
-    let reader = response.into_body().into_reader();
+    let bytes = download_with_retries(&url, expected_sha256);
+    let reader = std::io::Cursor::new(bytes);
     let gz = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(gz);
 
@@ -197,6 +226,74 @@ fn download_pdfium(dest: &Path) {
     fs::rename(&tmp, dest).expect("failed to move pdfium to cache dir");
 
     eprintln!("pdfium-sys: cached pdfium at {}", dest.display());
+}
+
+fn expected_sha256(stem: &str) -> &'static str {
+    if PDFIUM_SHA256_TAG != PDFIUM_RELEASE_TAG {
+        panic!(
+            "pdfium-sys: PDFIUM_SHA256 lists hashes for {PDFIUM_SHA256_TAG} but \
+             PDFIUM_RELEASE_TAG is {PDFIUM_RELEASE_TAG}; run \
+             `node scripts/update-pdfium-sha256.mjs` to refresh them"
+        );
+    }
+    PDFIUM_SHA256
+        .iter()
+        .find(|(name, _)| *name == stem)
+        .map(|(_, sha256)| *sha256)
+        .unwrap_or_else(|| {
+            panic!("pdfium-sys: no sha256 for {stem} in PDFIUM_SHA256 (crates/pdfium-sys/build.rs)")
+        })
+}
+
+/// GET `url` and check the body against `expected_sha256`. Network errors,
+/// error statuses, short reads and hash mismatches are retried with
+/// exponential backoff, up to `DOWNLOAD_ATTEMPTS` attempts in all; then the
+/// build fails with every attempt's error.
+fn download_with_retries(url: &str, expected_sha256: &str) -> Vec<u8> {
+    let mut errors = Vec::new();
+    let mut backoff = std::time::Duration::from_secs(DOWNLOAD_FIRST_BACKOFF_SECS);
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        eprintln!("pdfium-sys: GET {url} (attempt {attempt}/{DOWNLOAD_ATTEMPTS})");
+        match download_once(url, expected_sha256) {
+            Ok(bytes) => return bytes,
+            Err(e) => {
+                eprintln!("pdfium-sys: attempt {attempt} failed: {e}");
+                errors.push(format!("attempt {attempt}: {e}"));
+            }
+        }
+        if attempt < DOWNLOAD_ATTEMPTS {
+            std::thread::sleep(backoff);
+            backoff *= 2;
+        }
+    }
+    panic!(
+        "failed to download pdfium from {url} after {DOWNLOAD_ATTEMPTS} attempts:\n  {}\n\
+         Set PDFIUM_LIB_PATH and PDFIUM_INCLUDE_PATH to build against a local pdfium instead.",
+        errors.join("\n  ")
+    );
+}
+
+fn download_once(url: &str, expected_sha256: &str) -> Result<Vec<u8>, String> {
+    use sha2::{Digest, Sha256};
+
+    let response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let bytes = response
+        .into_body()
+        .with_config()
+        .limit(DOWNLOAD_MAX_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("reading the response body: {e}"))?;
+    let actual: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != expected_sha256 {
+        return Err(format!(
+            "sha256 mismatch: expected {expected_sha256}, got {actual} ({} bytes)",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// On macOS, pdfium-binaries ships dylibs with install name `./libpdfium.dylib`.
