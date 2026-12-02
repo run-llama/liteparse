@@ -90,7 +90,74 @@ impl MathSpan {
             r"\widehat",
             r"\widetilde",
         ];
-        self.tex.contains(['_', '^']) || MARKS.iter().any(|m| self.tex.contains(m))
+        if self.tex.contains(['_', '^']) || MARKS.iter().any(|m| self.tex.contains(m)) {
+            return true;
+        }
+        // Equations / relations without scripts (e.g. `s(D) \in \{0,\cdots,N-2\}`,
+        // `\alpha \in \Phi`, `\log P(z) = ...`, `\cdot : G \times X \to X`).
+        // Keep lone symbols (`\pm`, `\alpha`) and numeric cells (`0.11 ± 0.02`)
+        // as plain text.
+        const REL_OPS: [&str; 33] = [
+            r"\in ",
+            r"\notin ",
+            r"\leq ",
+            r"\geq ",
+            r"\neq ",
+            r"\approx ",
+            r"\simeq ",
+            r"\equiv ",
+            r"\subset ",
+            r"\subseteq ",
+            r"\supset ",
+            r"\supseteq ",
+            r"\to ",
+            r"\leftarrow ",
+            r"\leftrightarrow ",
+            r"\Rightarrow ",
+            r"\Leftarrow ",
+            r"\Leftrightarrow ",
+            r"\mapsto ",
+            r"\forall ",
+            r"\exists ",
+            r"\sum",
+            r"\prod",
+            r"\int",
+            r"\oint",
+            r"\nabla ",
+            r"\partial ",
+            r"\langle ",
+            r"\rangle ",
+            r"\cdots ",
+            r"\otimes ",
+            r"\oplus ",
+            r"\triangleq ",
+        ];
+        let trimmed = self.tex.trim();
+        let has_rel = REL_OPS.iter().any(|op| self.tex.contains(op));
+        if has_rel {
+            // Require at least one other token besides the operator itself.
+            let stripped = REL_OPS
+                .iter()
+                .fold(trimmed.to_string(), |acc, op| acc.replace(op.trim(), ""));
+            if stripped.chars().any(|c| c.is_alphanumeric()) {
+                return true;
+            }
+        }
+        // Equality with at least one alphabetic/command symbol on the left
+        // (avoids table cells like "n = 5" only if trivial? Actually `=` with
+        // an operator or multi-char math expression like `\log P(z) = ...` or
+        // `f(x) = ...` is always math on TeX pages).
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let lhs_t = lhs.trim();
+            let rhs_t = rhs.trim();
+            let has_fn_or_cmd = trimmed.contains('\\')
+                || (lhs_t.contains('(') && lhs_t.contains(')'))
+                || (rhs_t.contains('(') && rhs_t.contains(')'));
+            if !lhs_t.is_empty() && !rhs_t.is_empty() && has_fn_or_cmd {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -589,6 +656,43 @@ fn lines(all: &mut [G], live: &[usize]) -> Vec<Vec<usize>> {
         }
     }
     bases.retain(|b| !b.gs.is_empty());
+    // Re-attach tiny orphan script baselines (e.g. a 7–8pt `^n` or `^T` whose
+    // size happened to clear `0.85 * body` on a page with smaller abstract/
+    // footnote text) onto the nearest parent baseline that spans its x-range.
+    let mut merged_into: Vec<Option<usize>> = vec![None; bases.len()];
+    for i in 0..bases.len() {
+        if bases[i].gs.len() > 4 {
+            continue;
+        }
+        let max_sz = bases[i]
+            .gs
+            .iter()
+            .map(|&g| all[g].size)
+            .fold(f32::MIN, f32::max);
+        let xc = bases[i].gs.iter().map(|&g| all[g].cx()).sum::<f32>() / bases[i].gs.len() as f32;
+        let by = bases[i].y;
+        let mut best: Option<usize> = None;
+        for (k, b) in bases.iter().enumerate() {
+            if k == i || b.gs.len() <= bases[i].gs.len() || max_sz >= 0.90 * b.size {
+                continue;
+            }
+            let Some((e0, e1)) = b.ext else { continue };
+            let d = by - b.y;
+            if -0.7 * b.size < d && d < 0.85 * b.size && e0 <= xc && xc <= e1 {
+                if best.is_none_or(|r| (by - b.y).abs() < (by - bases[r].y).abs()) {
+                    best = Some(k);
+                }
+            }
+        }
+        merged_into[i] = best;
+    }
+    for i in 0..bases.len() {
+        if let Some(target) = merged_into[i] {
+            let moved = std::mem::take(&mut bases[i].gs);
+            bases[target].gs.extend(moved);
+        }
+    }
+    bases.retain(|b| !b.gs.is_empty());
     for &g in live {
         if all[g].size >= 0.85 * body || all[g].role == Some(Role::Ex) {
             continue;
@@ -599,7 +703,7 @@ fn lines(all: &mut [G], live: &[usize]) -> Vec<Vec<usize>> {
         for (k, b) in bases.iter().enumerate() {
             let Some((e0, e1)) = b.ext else { continue };
             let d = gb - b.y;
-            if !(-0.6 * b.size < d && d < 0.8 * b.size && e0 <= xc && xc <= e1) {
+            if !(-0.7 * b.size < d && d < 0.85 * b.size && e0 <= xc && xc <= e1) {
                 continue;
             }
             if best.is_none_or(|r| (gb - b.y).abs() < (gb - bases[r].y).abs()) {
@@ -902,12 +1006,37 @@ fn spans_in_line(all: &[G], ln: &[usize]) -> Vec<Vec<usize>> {
             let em = g(i).size;
             let tight_l = i > 0 && math[i - 1] && g(i).x0 - g(i - 1).x1 < 0.2 * em;
             let tight_r = j < n && g(j).x0 - g(j - 1).x1 < 0.12 * em && (math[j] || g(j).t == "(");
-            // Note: a bold letter against math is a vector (\mathbf{x}); a
-            // word set tight against a bracket or math is a function name
-            // (Hom(A, B)).
-            let bold_letter =
-                j - i == 1 && (g(i).fam == "CMBX" || g(i).fam == "CMB") && (tight_l || tight_r);
-            if (is_operator(&word) && near) || bold_letter || (j - i >= 2 && tight_r && near) {
+            // Note: a bold letter against math (or inside `(...)` right after
+            // math, like `f(\mathbf{x})`) is a vector (`\mathbf{x}`); a word
+            // set tight against a bracket or math is a function name (`Hom(A, B)`),
+            // and a short uppercase roman LHS right before `=` (`TOL = 10^{-6}`)
+            // belongs to the equation.
+            let is_bold_fam = g(i).fam == "CMBX"
+                || g(i).fam == "CMB"
+                || g(i).fam.contains("BX")
+                || g(i).fam.ends_with("BOLD")
+                || g(i).fam.ends_with("-B");
+            let bold_in_parens = j - i == 1
+                && is_bold_fam
+                && i >= 2
+                && j < n
+                && g(i - 1).t == "("
+                && g(j).t == ")"
+                && (math[i - 2] || g(i - 2).role.is_some())
+                && g(i - 1).x0 - g(i - 2).x1 < 0.35 * em;
+            let bold_letter = (j - i == 1 && is_bold_fam && (tight_l || tight_r)) || bold_in_parens;
+            let upper_lhs_eq = j - i >= 2
+                && j - i <= 5
+                && word.bytes().all(|b| b.is_ascii_uppercase())
+                && j < n
+                && g(j).t == "="
+                && g(j).x0 - g(j - 1).x1 < 0.65 * em
+                && (j + 1 < n && math[j + 1] || j + 2 < n && math[j + 2]);
+            if (is_operator(&word) && near)
+                || bold_letter
+                || upper_lhs_eq
+                || (j - i >= 2 && tight_r && near)
+            {
                 for m in math.iter_mut().take(j).skip(i) {
                     *m = true;
                 }
@@ -934,12 +1063,31 @@ fn spans_in_line(all: &[G], ln: &[usize]) -> Vec<Vec<usize>> {
                 continue;
             }
             let sz = g(k).size;
-            let left = k > 0 && math[k - 1] && g(k).x0 - g(k - 1).x1 < 0.6 * sz;
-            let right = k + 1 < n && math[k + 1] && g(k + 1).x0 - g(k).x1 < 0.6 * sz;
+            let is_bin_rel = matches!(g(k).t.as_str(), "=" | "+" | "-" | "−" | "<" | ">" | ":");
+            let max_gap = if is_bin_rel { 1.15 * sz } else { 0.6 * sz };
+            let left = k > 0 && math[k - 1] && g(k).x0 - g(k - 1).x1 < max_gap;
+            let right = k + 1 < n && math[k + 1] && g(k + 1).x0 - g(k).x1 < max_gap;
+            if is_bin_rel {
+                // Only use the wider gap when bridging two math spans.
+                let tight_l = k > 0 && math[k - 1] && g(k).x0 - g(k - 1).x1 < 0.6 * sz;
+                let tight_r = k + 1 < n && math[k + 1] && g(k + 1).x0 - g(k).x1 < 0.6 * sz;
+                if (left && right) || tight_l || tight_r {
+                    math[k] = true;
+                    changed = true;
+                }
+                continue;
+            }
             if left || right {
-                // Note: a sentence's full stop or comma after math stays text.
-                if ".,;:".contains(g(k).t.as_str()) && !right {
-                    continue;
+                // Note: sentence punctuation at either edge of a math span
+                // stays text (trailing full stop/comma AND leading period/comma
+                // from the previous sentence/clause, except decimal `.5`).
+                if ".,;:".contains(g(k).t.as_str()) {
+                    let is_decimal = g(k).t == "."
+                        && k + 1 < n
+                        && g(k + 1).t.chars().all(|c| c.is_ascii_digit());
+                    if !right || (!left && !is_decimal) {
+                        continue;
+                    }
                 }
                 math[k] = true;
                 changed = true;
@@ -1170,6 +1318,7 @@ pub(crate) fn page_math(chars: &[RawChar], rules: &[Rule], page_h: f32) -> Optio
     }
     let mut live: Vec<usize> = (0..all.len()).collect();
     live = structures::fold(&mut all, live, rules, page_h);
+    live = structures::fold_big_ops(&mut all, live, page_h);
     let mut res = Vec::new();
     for ln in lines(&mut all, &live) {
         for sp in spans_in_line(&all, &ln) {
@@ -1337,5 +1486,65 @@ mod tests {
         assert!(!span(r"\alpha ").has_structure());
         assert!(span("x_{i}").has_structure());
         assert!(span(r"\mathcal{O}(2^{M}\cdot K)").has_structure());
+        assert!(span(r"\alpha \in \Phi ").has_structure());
+        assert!(span(r"\log P(z) = \log |P(z)|").has_structure());
+        assert!(!span("0.11 ± 0.02").has_structure());
+    }
+
+    #[test]
+    fn leading_sentence_punctuation_stays_outside_math() {
+        // "word. x_1": leading period before math must not be sucked in.
+        let all = vec![
+            glyph("d", None, "CMR", 10.0, 100.0, 0.0, 6.0),
+            glyph(".", None, "CMR", 10.0, 100.0, 6.0, 9.0),
+            glyph("x", Some(Role::Mi), "CMMI", 10.0, 100.0, 12.0, 18.0),
+            glyph("1", None, "CMR", 7.0, 98.0, 18.0, 22.0),
+        ];
+        assert_eq!(spans_in_line(&all, &[0, 1, 2, 3]), vec![vec![2, 3]]);
+    }
+
+    #[test]
+    fn bridges_equals_and_upper_lhs_and_bold_arg() {
+        // "TOL = x_1" and "f(x)" where x is bold CMBX
+        let all = vec![
+            glyph("T", None, "CMR", 10.0, 100.0, 0.0, 7.0),
+            glyph("O", None, "CMR", 10.0, 100.0, 7.0, 14.0),
+            glyph("L", None, "CMR", 10.0, 100.0, 14.0, 20.0),
+            glyph("=", None, "CMR", 10.0, 100.0, 24.0, 31.0),
+            glyph("x", Some(Role::Mi), "CMMI", 10.0, 100.0, 35.0, 41.0),
+            glyph("1", None, "CMR", 7.0, 98.0, 41.0, 45.0),
+        ];
+        assert_eq!(
+            spans_in_line(&all, &[0, 1, 2, 3, 4, 5]),
+            vec![vec![0, 1, 2, 3, 4, 5]]
+        );
+
+        let all2 = vec![
+            glyph("f", Some(Role::Mi), "CMMI", 10.0, 100.0, 0.0, 6.0),
+            glyph("(", None, "CMR", 10.0, 100.0, 6.5, 10.0),
+            glyph("x", None, "CMBX", 10.0, 100.0, 10.0, 16.0),
+            glyph(")", None, "CMR", 10.0, 100.0, 16.0, 19.5),
+        ];
+        assert_eq!(
+            spans_in_line(&all2, &[0, 1, 2, 3]),
+            vec![vec![0, 1, 2, 3]]
+        );
+    }
+
+    #[test]
+    fn fold_big_ops_attaches_limits() {
+        let mut all = vec![
+            glyph("\0\\sum", Some(Role::Ex), "CMEX", 10.0, 100.0, 20.0, 34.0),
+            glyph("i", Some(Role::Mi), "CMMI", 7.0, 88.0, 20.0, 23.0),
+            glyph("=", None, "CMR", 7.0, 88.0, 23.0, 28.0),
+            glyph("1", None, "CMR", 7.0, 88.0, 28.0, 32.0),
+            glyph("d", Some(Role::Mi), "CMMI", 7.0, 113.0, 25.0, 29.0),
+        ];
+        // Set realistic ink boxes around the sum glyph (page_h = 800)
+        all[0].top = 800.0 - 110.0;
+        all[0].bottom = 800.0 - 94.0;
+        let live = structures::fold_big_ops(&mut all, vec![0, 1, 2, 3, 4], 800.0);
+        assert_eq!(live.len(), 1);
+        assert_eq!(all[live[0]].t, "\0\\sum_{i=1}^{d}");
     }
 }

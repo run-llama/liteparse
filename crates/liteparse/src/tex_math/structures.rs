@@ -317,3 +317,135 @@ pub(super) fn fold(all: &mut Vec<G>, mut live: Vec<usize>, rules: &[Rule], h: f3
     }
     live
 }
+
+fn is_big_op_glyph(g: &G) -> bool {
+    let t = g.t.strip_prefix(PRE).unwrap_or(g.t.as_str()).trim();
+    matches!(
+        t,
+        r"\sum"
+            | r"\prod"
+            | r"\coprod"
+            | r"\bigcup"
+            | r"\bigcap"
+            | r"\bigsqcup"
+            | r"\bigoplus"
+            | r"\bigotimes"
+            | r"\bigvee"
+            | r"\bigwedge"
+            | r"\int"
+            | r"\oint"
+            | "∑"
+            | "∏"
+            | "∫"
+            | "∮"
+    )
+}
+
+/// Fold display-style above/below limits onto big operators (`\sum`, `\prod`,
+/// `\int`, `\bigcup`, etc.) before line grouping so limits aren't stranded on
+/// orphan lines above/below the equation.
+pub(super) fn fold_big_ops(all: &mut Vec<G>, mut live: Vec<usize>, h: f32) -> Vec<usize> {
+    if live.is_empty() {
+        return live;
+    }
+    let body = median(live.iter().map(|&g| all[g].size).collect());
+    // Collect candidate big-op indices (Role::Ex or oversized operator glyphs).
+    let ops: Vec<usize> = live
+        .iter()
+        .copied()
+        .filter(|&g| is_big_op_glyph(&all[g]) && (all[g].role == Some(Role::Ex) || all[g].size >= 0.9 * body))
+        .collect();
+    for op in ops {
+        if !live.contains(&op) {
+            continue;
+        }
+        let og = all[op].clone();
+        let op_sz = og.size.max(body);
+        // Horizontal band centered on the operator (limits like `i=1` can be
+        // wider than `\sum`, so allow generous overhang).
+        let hx0 = og.x0 - 0.85 * op_sz;
+        let hx1 = og.x1 + 0.85 * op_sz;
+        // Operator ink in y-up page space:
+        let op_top_up = h - og.top;
+        let op_bot_up = h - og.bottom;
+
+        // Collect smaller (script-size) glyphs stacked directly below the op.
+        let mut sub_cand: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&g| g != op && all[g].size < 0.88 * op_sz)
+            .filter(|&g| {
+                let gg = &all[g];
+                let top_up = h - gg.top;
+                hx0 <= gg.cx()
+                    && gg.cx() <= hx1
+                    && top_up <= op_bot_up + 0.35 * op_sz
+                    && op_bot_up - top_up < 1.1 * op_sz
+            })
+            .collect();
+        // Keep only the baseline band closest to the operator bottom.
+        if !sub_cand.is_empty() {
+            let max_base = sub_cand
+                .iter()
+                .map(|&g| all[g].base)
+                .fold(f32::MIN, f32::max);
+            sub_cand.retain(|&g| (max_base - all[g].base).abs() <= 0.45 * op_sz);
+        }
+
+        // Collect smaller (script-size) glyphs stacked directly above the op.
+        let mut sup_cand: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&g| g != op && !sub_cand.contains(&g) && all[g].size < 0.88 * op_sz)
+            .filter(|&g| {
+                let gg = &all[g];
+                let bot_up = h - gg.bottom;
+                hx0 <= gg.cx()
+                    && gg.cx() <= hx1
+                    && bot_up >= op_top_up - 0.35 * op_sz
+                    && bot_up - op_top_up < 1.1 * op_sz
+            })
+            .collect();
+        if !sup_cand.is_empty() {
+            let min_base = sup_cand
+                .iter()
+                .map(|&g| all[g].base)
+                .fold(f32::MAX, f32::min);
+            sup_cand.retain(|&g| (all[g].base - min_base).abs() <= 0.45 * op_sz);
+        }
+
+        if sub_cand.is_empty() && sup_cand.is_empty() {
+            continue;
+        }
+        let op_tex = og.t.strip_prefix(PRE).unwrap_or(og.t.as_str()).trim();
+        let mut tex = match op_tex {
+            "∑" => r"\sum".to_string(),
+            "∏" => r"\prod".to_string(),
+            "∫" => r"\int".to_string(),
+            "∮" => r"\oint".to_string(),
+            s => s.to_string(),
+        };
+        if !sub_cand.is_empty() {
+            let sub_tex = tex_of(all, &sub_cand);
+            if !sub_tex.is_empty() {
+                tex.push_str(&format!("_{{{sub_tex}}}"));
+            }
+        }
+        if !sup_cand.is_empty() {
+            let sup_tex = tex_of(all, &sup_cand);
+            if !sup_tex.is_empty() {
+                tex.push_str(&format!("^{{{sup_tex}}}"));
+            }
+        }
+        let mut parts = vec![op];
+        parts.extend(sub_cand.iter().copied());
+        parts.extend(sup_cand.iter().copied());
+        let (px0, px1) = width(all, &parts);
+        let mut sy = stand_in(all, tex, &parts, px0, px1, og.base, og.size);
+        // Preserve Role::Ex if the original op was cmex so lines() snaps its
+        // hanging origin onto the equation's baseline!
+        sy.role = og.role;
+        live = replace(all, live, &parts, sy);
+    }
+    live
+}
