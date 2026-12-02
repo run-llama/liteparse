@@ -277,7 +277,11 @@ fn recognizer(dir: &Path, group: &str) -> Result<Recognizer, OcriaError> {
         .and_then(|v| v.get("input_h").and_then(|x| x.as_u64()))
         .map(|h| h as usize)
         .unwrap_or(rec::H);
-    Recognizer::with_height(pool(model)?, chars, visual_rtl, input_h)
+    let xscale = meta_json
+        .as_ref()
+        .and_then(|v| v.get("xscale").and_then(|x| x.as_f64()))
+        .unwrap_or(1.0);
+    Recognizer::with_config(pool(model)?, chars, visual_rtl, input_h, xscale)
 }
 
 impl OcriaEngine {

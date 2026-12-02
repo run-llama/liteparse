@@ -19,10 +19,10 @@ const RUN_PIXELS: usize = 4 * H * MAX_W;
 #[cfg(not(any(target_arch = "wasm32", feature = "ocria-tract")))]
 const RUN_PIXELS: usize = usize::MAX;
 
-/// Grey line image at height `h`, width scaled with the aspect ratio (`Recognizer._prep`).
-fn prep(crop: &Img, h: usize, min_w: usize, max_w: usize) -> Img {
+/// Grey line image at height `h`, width scaled with the aspect ratio * `xscale` (`Recognizer._prep`).
+fn prep(crop: &Img, h: usize, xscale: f64, min_w: usize, max_w: usize) -> Img {
     let g = crop.to_gray();
-    let nw = ((g.w as f64 * h as f64 / g.h.max(1) as f64).round_ties_even() as usize)
+    let nw = ((g.w as f64 * h as f64 * xscale / g.h.max(1) as f64).round_ties_even() as usize)
         .clamp(min_w, max_w);
     if g.h > h {
         resize_area(&g, nw, h)
@@ -42,7 +42,9 @@ pub struct Recognizer {
     visual_rtl: bool,
     /// Input height (32 for nano-1/step3, 48 for H=48 models).
     input_h: usize,
-    /// Maximum scaled input width (1280 at H=32, 1920 at H=48).
+    /// Horizontal width multiplier (1.0 default; e.g. 2/3 for H=48 squeezed-width models).
+    xscale: f64,
+    /// Maximum scaled input width (1280 at H=32 or squeezed H=48, 1920 at full-width H=48).
     max_w: usize,
     /// Input pixels per output timestep (4 or 8).
     stride: usize,
@@ -54,30 +56,29 @@ impl Recognizer {
         chars: Vec<String>,
         visual_rtl: bool,
     ) -> Result<Self, OcriaError> {
-        Self::with_height(pool, chars, visual_rtl, H)
+        Self::with_config(pool, chars, visual_rtl, H, 1.0)
     }
 
-    pub fn with_height(
+    pub fn with_config(
         pool: SessionPool,
         chars: Vec<String>,
         visual_rtl: bool,
         input_h: usize,
+        xscale: f64,
     ) -> Result<Self, OcriaError> {
         // timestep stride from one probe run: input width / output steps
         let (shape, _) = pool
             .infer([1, 1, input_h, 64], vec![1f32; input_h * 64], &["ids"])?
             .i64("ids")?;
         let steps = shape[1];
-        let max_w = if input_h > H {
-            (MAX_W * input_h).div_ceil(H)
-        } else {
-            MAX_W
-        };
+        let eff_scale = (input_h as f64 * xscale / H as f64).max(1.0);
+        let max_w = ((MAX_W as f64 * eff_scale).ceil() as usize).max(MAX_W);
         Ok(Recognizer {
             pool,
             chars,
             visual_rtl,
             input_h,
+            xscale,
             max_w,
             stride: 64 / steps.max(1),
         })
@@ -89,7 +90,7 @@ impl Recognizer {
     pub fn read(&self, crops: &[&Img]) -> Result<Vec<Read>, OcriaError> {
         let lines: Vec<Img> = crops
             .iter()
-            .map(|c| prep(c, self.input_h, STRIDE * 2, self.max_w))
+            .map(|c| prep(c, self.input_h, self.xscale, STRIDE * 2, self.max_w))
             .collect();
         let mut order: Vec<usize> = (0..lines.len()).collect();
         order.sort_by_key(|&i| lines[i].w);
@@ -210,7 +211,7 @@ impl Router {
     }
 
     fn prep(crop: &Img) -> Vec<f32> {
-        let g = prep(crop, H, 8, usize::MAX);
+        let g = prep(crop, H, 1.0, 8, usize::MAX);
         // tile short lines across the router width, then cut to it
         let mut x = vec![0f32; H * ROUTER_W];
         for y in 0..H {
