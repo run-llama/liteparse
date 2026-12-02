@@ -129,6 +129,11 @@ struct ParseCommand {
     #[arg(long)]
     continue_on_page_error: bool,
 
+    /// Read large pages of dense small text (newspapers, gazettes) in overlapping tiles with
+    /// ocria-nano. Recovers small print the whole-page pass misses; about 2.5x slower on those pages.
+    #[arg(long)]
+    with_tiling: bool,
+
     /// DPI for rendering [default: 250 with the ocria-nano OCR backend, else 150]
     #[arg(long)]
     dpi: Option<f32>,
@@ -302,6 +307,11 @@ struct BatchParseCommand {
     /// Continue after page-level extraction errors and report them in JSON.
     #[arg(long)]
     continue_on_page_error: bool,
+
+    /// Read large pages of dense small text (newspapers, gazettes) in overlapping tiles with
+    /// ocria-nano. Recovers small print the whole-page pass misses; about 2.5x slower on those pages.
+    #[arg(long)]
+    with_tiling: bool,
 
     /// DPI for rendering [default: 250 with the ocria-nano OCR backend, else 150]
     #[arg(long)]
@@ -498,6 +508,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_pages: cmd.max_pages,
                 target_pages: cmd.target_pages,
                 continue_on_page_error: cmd.continue_on_page_error,
+                ocr_tiling: cmd.with_tiling,
                 dpi: cmd.dpi,
                 output_format: format,
                 preserve_very_small_text: cmd.preserve_small_text,
@@ -607,6 +618,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_pages: cmd.max_pages,
                 target_pages: None,
                 continue_on_page_error: cmd.continue_on_page_error,
+                ocr_tiling: cmd.with_tiling,
                 dpi: cmd.dpi,
                 output_format: format.clone(),
                 preserve_very_small_text: false,
