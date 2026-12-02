@@ -89,6 +89,16 @@ pub struct PdfiumBindings {
         unsafe extern "C" fn(FPDF_DOCUMENT, *mut std::os::raw::c_int) -> FPDF_BOOL,
     pub FPDF_GetSecurityHandlerRevision: unsafe extern "C" fn(FPDF_DOCUMENT) -> std::os::raw::c_int,
     pub FPDF_GetDocPermissions: unsafe extern "C" fn(FPDF_DOCUMENT) -> std::os::raw::c_ulong,
+    // Loaded optionally like the signature calls below; callers treat a missing symbol as
+    // "no viewer preference".
+    pub FPDF_VIEWERREF_GetName: Option<
+        unsafe extern "C" fn(
+            FPDF_DOCUMENT,
+            FPDF_BYTESTRING,
+            *mut std::os::raw::c_char,
+            std::os::raw::c_ulong,
+        ) -> std::os::raw::c_ulong,
+    >,
     // `fpdf_signature` is absent from some trimmed pdfium builds, so these
     // three load optionally and callers fall back to "no signature info".
     pub FPDF_GetSignatureCount: Option<unsafe extern "C" fn(FPDF_DOCUMENT) -> std::os::raw::c_int>,
@@ -665,6 +675,7 @@ impl PdfiumBindings {
             FPDF_GetFileVersion: load_fn!(lib, "FPDF_GetFileVersion"),
             FPDF_GetSecurityHandlerRevision: load_fn!(lib, "FPDF_GetSecurityHandlerRevision"),
             FPDF_GetDocPermissions: load_fn!(lib, "FPDF_GetDocPermissions"),
+            FPDF_VIEWERREF_GetName: load_fn_opt!(lib, "FPDF_VIEWERREF_GetName"),
             FPDF_GetSignatureCount: load_fn_opt!(lib, "FPDF_GetSignatureCount"),
             FPDF_GetSignatureObject: load_fn_opt!(lib, "FPDF_GetSignatureObject"),
             FPDFSignatureObj_GetByteRange: load_fn_opt!(lib, "FPDFSignatureObj_GetByteRange"),

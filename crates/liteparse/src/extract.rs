@@ -2134,6 +2134,7 @@ fn extract_page_text_items_pass(
     const MAX_INLINE_GAP: f32 = 15.0;
 
     let debug = std::env::var("LITEPARSE_DEBUG").is_ok();
+    let viewer_r2l = page.viewer_direction_is_r2l();
     let dbg_gaps = std::env::var("LITEPARSE_DEBUG_GAPS").is_ok();
     // Empirical per-font space calibration: for fonts that expose no
     // space-glyph metric, recover the genuine inter-word gap from the spaces
@@ -2403,13 +2404,15 @@ fn extract_page_text_items_pass(
             // Combining marks (a separately drawn acute over an earlier "e")
             // jump back by design; leave them to the run they were drawn in.
             let backward_jump = char_w > 0.0 && gap < -(char_w * 3.0) && !is_combining_mark(c);
-            // A glyph that ends before the run so far begins is not kerning or overhang:
-            // PDFium handed back the pieces of a left-to-right line in right-to-left order. It
-            // does that for every line of a document whose viewer preferences set
-            // `/Direction /R2L` once the line needs bidi reordering (a decomposed "™" is
-            // enough), which turns "W.I.S.E.-CSI" into ".-E.S.I.WCSI". Start a new run so
-            // each piece keeps its own position and projection puts them back in order.
-            let reversed_run = !seg.dir_is_rtl(c)
+            // In a document whose viewer preferences set `/Direction /R2L`, PDFium hands back
+            // the pieces of a left-to-right line in right-to-left order once the line needs
+            // bidi reordering (a decomposed "™" is enough), which turns "W.I.S.E.-CSI" into
+            // ".-E.S.I.WCSI". There, a glyph that ends before the run so far begins is such a
+            // piece: start a new run so each piece keeps its own position and projection puts
+            // them back in order. Other documents jump back like this for ordinary reasons (a
+            // line number drawn after its line), and their spacing must stay as drawn.
+            let reversed_run = viewer_r2l
+                && !seg.dir_is_rtl(c)
                 && !is_rtl_char(c)
                 && !seg.text.chars().next_back().is_some_and(is_rtl_char)
                 && !is_combining_mark(c)
