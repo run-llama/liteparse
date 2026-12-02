@@ -18,6 +18,24 @@ pub struct Cell {
     /// split across columns). May repeat; `LayoutCell` deduplicates.
     #[serde(default)]
     pub text_item_indices: Vec<usize>,
+    /// True when the cell to the left spans over this cell. A covered cell is
+    /// empty and keeps its column position, so column counts stay correct.
+    /// A renderer gives the span to the first cell that is not covered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub covered: bool,
+    /// True for a cell of a header row below the first header row: the column
+    /// labels under a title row (see `tables::take_title_rows`).
+    /// `table_span_rows` counts the leading rows of this kind as header rows.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub header: bool,
+    /// True for a cell of a table whose clean-up (`table_fix::fix_block`) and
+    /// decorations wait for `table_fix::merge_spanned_tables`, because the
+    /// table had covered cells. The repeated-header split can cut such a
+    /// table into parts without covered cells, so each part keeps the flag.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub deferred_fix: bool,
 }
 
 impl Cell {
@@ -26,7 +44,7 @@ impl Cell {
         Cell {
             text: text.into(),
             bbox: Some(bbox),
-            text_item_indices: Vec::new(),
+            ..Cell::default()
         }
     }
 
@@ -37,6 +55,7 @@ impl Cell {
             text: text.into(),
             bbox: Some(bbox),
             text_item_indices,
+            ..Cell::default()
         }
     }
 
@@ -460,7 +479,8 @@ pub fn split_repeated_header_tables(blocks: Vec<PositionedBlock>) -> Vec<Positio
                     .iter()
                     .map(|r| r.iter().map(|c| c.as_str()).collect())
                     .collect();
-                let cuts = repeated_header_cuts(&texts, &vec![false; all.len()]);
+                let group_rows: Vec<bool> = all.iter().map(|r| is_group_label_row(r)).collect();
+                let cuts = repeated_header_cuts(&texts, &vec![false; all.len()], &group_rows);
                 if cuts.is_empty() {
                     let mut it = all.into_iter();
                     let header = if had_header { it.next() } else { None };
@@ -478,6 +498,20 @@ pub fn split_repeated_header_tables(blocks: Vec<PositionedBlock>) -> Vec<Positio
                     let seg: Vec<Vec<Cell>> = all[start..end].to_vec();
                     let bbox = union_cells(seg.iter().flatten().filter_map(|c| c.bbox.as_ref()))
                         .or(pb.bbox.clone());
+                    // A part that starts with a group-label row and its column
+                    // header gets one folded header row.
+                    if seg.len() >= 3 && group_rows[start] && !group_rows[start + 1] {
+                        let header = fold_group_header(&seg[0], &seg[1]);
+                        out.push(PositionedBlock::new(
+                            Block::Table {
+                                header: Some(header),
+                                rows: seg[2..].to_vec(),
+                            },
+                            bbox,
+                        ));
+                        start = end;
+                        continue;
+                    }
                     let mut it = seg.into_iter();
                     let header = if k > 0 || had_header { it.next() } else { None };
                     out.push(PositionedBlock::new(
@@ -505,7 +539,7 @@ pub fn split_repeated_header_tables(blocks: Vec<PositionedBlock>) -> Vec<Positio
                     .iter()
                     .map(|r| r.iter().map(|c| c.text.as_str()).collect())
                     .collect();
-                let cuts = repeated_header_cuts(&texts, &spanned);
+                let cuts = repeated_header_cuts(&texts, &spanned, &vec![false; rows.len()]);
                 if cuts.is_empty() {
                     out.push(PositionedBlock::new(
                         Block::MergedTable { rows, header_rows },
@@ -597,7 +631,58 @@ fn nonempty<'a>(cells: impl Iterator<Item = &'a str>) -> usize {
 
 /// Row indices where a new table starts (see [`split_repeated_header_tables`]); a row with
 /// `blocked[i]` (inside a row span) is never a cut.
-fn repeated_header_cuts(rows: &[Vec<&str>], blocked: &[bool]) -> Vec<usize> {
+/// True for a row of group labels: it has covered cells, and each filled cell
+/// after the first column spans columns ("Table 1-2 | Current Base Rates
+/// (4 columns) | | Proposed Base Rates (4 columns)").
+fn is_group_label_row(row: &[Cell]) -> bool {
+    // One cell over all columns is a title or a section row, not a group label.
+    let one_cell = row.len() > 1 && row[1..].iter().all(|c| c.covered);
+    !one_cell
+        && row.iter().any(|c| c.covered)
+        && (1..row.len())
+            .all(|c| row[c].text.trim().is_empty() || row.get(c + 1).is_some_and(|n| n.covered))
+}
+
+/// Fold a group-label row and the column header below it into one header
+/// row. Each column gets its group label and then its own label, the same as
+/// `flatten_header_band` ("Current Base Rates F.R").
+fn fold_group_header(groups: &[Cell], labels: &[Cell]) -> Vec<Cell> {
+    let mut group_text = String::new();
+    (0..labels.len().max(groups.len()))
+        .map(|c| {
+            let g = groups.get(c);
+            if let Some(g) = g.filter(|g| !g.covered) {
+                group_text = g.text.trim().to_string();
+            }
+            let label = labels.get(c).map(|l| l.text.trim()).unwrap_or("");
+            let mut parts: Vec<&str> = Vec::new();
+            if !group_text.is_empty() {
+                parts.push(&group_text);
+            }
+            if !label.is_empty() && parts.last() != Some(&label) {
+                parts.push(label);
+            }
+            let mut bbox = None;
+            for cell in [g, labels.get(c)].into_iter().flatten() {
+                if let Some(b) = &cell.bbox {
+                    Rect::extend(&mut bbox, b);
+                }
+            }
+            let mut text_item_indices = Vec::new();
+            for cell in [g, labels.get(c)].into_iter().flatten() {
+                text_item_indices.extend_from_slice(&cell.text_item_indices);
+            }
+            Cell {
+                text: parts.join(" "),
+                bbox,
+                text_item_indices,
+                ..Cell::default()
+            }
+        })
+        .collect()
+}
+
+fn repeated_header_cuts(rows: &[Vec<&str>], blocked: &[bool], group_rows: &[bool]) -> Vec<usize> {
     // a header row: three or more filled cells, mostly words (a repeated data row such as a
     // regression table's reference category, "Non-snacker | 1.00 | 1.00", is no header)
     let numeric = |c: &str| {
@@ -631,8 +716,10 @@ fn repeated_header_cuts(rows: &[Vec<&str>], blocked: &[bool]) -> Vec<usize> {
         {
             continue;
         }
-        // the title row above moves with the repeated header
-        let cut = if i - 1 > seg_start && nonempty(rows[i - 1].iter().copied()) == 1 {
+        // the title row or group-label row above moves with the repeated header
+        let cut = if i - 1 > seg_start
+            && (nonempty(rows[i - 1].iter().copied()) == 1 || group_rows[i - 1])
+        {
             i - 1
         } else {
             i
@@ -776,6 +863,49 @@ fn escape_html_cell(s: &str) -> String {
     out
 }
 
+/// Convert a `Block::Table` that has covered cells into `SpanCell` rows (the
+/// `Block::MergedTable` form), with the header as the first row. Each cell gets
+/// a colspan of 1 plus the number of covered cells that follow it. Returns
+/// `None` when no cell is covered, so a plain table keeps its plain form. A
+/// covered cell with no cell before it in the row stays a plain empty cell.
+pub(super) fn table_span_rows(
+    header: Option<&[Cell]>,
+    rows: &[Vec<Cell>],
+) -> Option<(Vec<Vec<SpanCell>>, usize)> {
+    let all = || header.into_iter().chain(rows.iter().map(Vec::as_slice));
+    if !all().any(|row| row.iter().skip(1).any(|c| c.covered)) {
+        return None;
+    }
+    let span_rows = all()
+        .map(|row| {
+            let mut out: Vec<SpanCell> = Vec::with_capacity(row.len());
+            for cell in row {
+                if let (true, Some(head)) = (cell.covered, out.last_mut()) {
+                    head.colspan += 1;
+                    if let Some(b) = &cell.bbox {
+                        Rect::extend(&mut head.bbox, b);
+                    }
+                    continue;
+                }
+                out.push(SpanCell {
+                    bbox: cell.bbox.clone(),
+                    text_item_indices: cell.text_item_indices.clone(),
+                    ..SpanCell::new(cell.text.clone())
+                });
+            }
+            out
+        })
+        .collect();
+    let extra = if header.is_some() {
+        rows.iter()
+            .take_while(|row| row.first().is_some_and(|c| c.header))
+            .count()
+    } else {
+        0
+    };
+    Some((span_rows, usize::from(header.is_some()) + extra))
+}
+
 /// True when a merged table degenerates to a plain rectangular grid, in which
 /// case the pipe rendering is both valid and nicer to read.
 fn is_plain_grid(rows: &[Vec<SpanCell>], header_rows: usize) -> bool {
@@ -873,6 +1003,10 @@ pub fn render_blocks(blocks: &[PositionedBlock]) -> String {
                 // detector found no header, promote the first body row instead
                 // of synthesizing a blank `|   |   |` header — a visible empty
                 // row reads as sloppy output and carries no information.
+                if let Some((span_rows, header_rows)) = table_span_rows(header.as_deref(), rows) {
+                    render_html_table(&span_rows, header_rows, &mut out);
+                    continue;
+                }
                 let (head, body): (Option<&[Cell]>, &[Vec<Cell>]) = match header {
                     Some(h) => (Some(h.as_slice()), rows.as_slice()),
                     None => match rows.split_first() {

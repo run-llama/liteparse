@@ -405,6 +405,7 @@ fn try_two_col_direct(clusters: &[Cluster], merged_len: usize, tol: f32) -> Opti
                         text,
                         bbox: left_rect,
                         text_item_indices: left_items,
+                        ..Cell::default()
                     },
                     Cell::default(),
                     bold,
@@ -493,6 +494,7 @@ fn try_two_col_direct(clusters: &[Cluster], merged_len: usize, tol: f32) -> Opti
         block: Block::Table { header, rows: body },
         interstitials: Vec::new(),
         item_indices: Vec::new(),
+        filled_without_merges: None,
     }])
 }
 
@@ -995,6 +997,7 @@ mod tests {
                 ],
             },
             interstitials: Vec::new(),
+            filled_without_merges: None,
         }];
 
         super::super::tables::absorb_cross_region_headers(&lines, &mut runs);
