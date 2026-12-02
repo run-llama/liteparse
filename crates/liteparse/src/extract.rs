@@ -4225,6 +4225,20 @@ fn fix_reversed_runs(items: &mut [TextItem], reversed: &[usize]) {
         ('［', '］'),
         ('｛', '｝'),
     ];
+    if reversed.is_empty() {
+        return;
+    }
+    // Upright items by top edge. A run's line-mates must overlap it vertically, so each run
+    // scans only the window from one tallest-item height above its top to its bottom,
+    // instead of the whole page (a dense reversed page splits into thousands of runs).
+    let mut upright: Vec<usize> = (0..items.len())
+        .filter(|&j| items[j].rotation == 0.0)
+        .collect();
+    upright.sort_unstable_by(|&a, &b| items[a].y.total_cmp(&items[b].y));
+    let max_h = upright
+        .iter()
+        .map(|&j| items[j].height)
+        .fold(0.0f32, f32::max);
     for &i in reversed {
         let it = &items[i];
         let (left, right) = (it.x, it.x + it.width);
@@ -4236,7 +4250,12 @@ fn fix_reversed_runs(items: &mut [TextItem], reversed: &[usize]) {
         let tol = 0.12 * it.height.max(1.0);
         let mut next_gap = None::<f32>;
         let mut abuts_left = false;
-        for (j, o) in items.iter().enumerate() {
+        let start = upright.partition_point(|&j| items[j].y <= it.y - max_h);
+        for &j in &upright[start..] {
+            let o = &items[j];
+            if o.y >= it.y + it.height {
+                break;
+            }
             if j == i || !same_line(o) {
                 continue;
             }
