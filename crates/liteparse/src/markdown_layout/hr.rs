@@ -54,15 +54,17 @@ pub(super) fn detect_horizontal_rules(page: &ParsedPage) -> Vec<Rect> {
         let xmin = x1.min(x2);
         let xmax = x1.max(x2);
 
-        // Drop if this stroke sits on a text-line baseline — it's an underline,
-        // not a divider.
-        let is_underline = page.projected_lines.iter().any(|line| {
+        // Drop if this stroke sits through or just below a text line — it's a
+        // strikethrough or underline, not a divider.
+        let is_text_decoration = page.projected_lines.iter().any(|line| {
+            let top = line.bbox.y;
             let bottom = line.bbox.y + line.bbox.height;
-            (y - bottom).abs() < HR_UNDERLINE_PROXIMITY_PT
-                && xmin >= line.bbox.x - 2.0
-                && xmax <= line.bbox.x + line.bbox.width + 2.0
+            y >= top - 1.0
+                && y <= bottom + HR_UNDERLINE_PROXIMITY_PT
+                && xmin >= line.bbox.x - 4.0
+                && xmax <= line.bbox.x + line.bbox.width + 4.0
         });
-        if is_underline {
+        if is_text_decoration {
             continue;
         }
         rules.push(Rect {
