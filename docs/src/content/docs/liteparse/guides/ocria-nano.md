@@ -14,7 +14,7 @@ second, at 426 ms per page on a single CPU core. The model is available for pers
 OpenRAIL license.
 
 - [Launch blog](https://www.llamaindex.ai/blog/introducing-ocria-nano-1)
-- [Technical report (PDF)](https://www.llamaindex.ai/ocria/ocria-nano-1-report.pdf)
+- [Technical report (PDF)](https://arxiv.org/abs/2611.38018)
 - [Model card on Hugging Face](https://huggingface.co/llamaindex/OCRia-nano-1)
 
 ## What's in OCRia-nano-1
@@ -75,7 +75,7 @@ result = LiteParse(ocr_backend="ocria-nano").parse("scan.pdf")
 ```typescript
 import { LiteParse, models } from "@llamaindex/liteparse";
 
-models.pull("ocria-nano"); // once
+await models.pull("ocria-nano"); // once
 const result = await new LiteParse({ ocrBackend: "ocria-nano" }).parse("scan.pdf");
 ```
 
@@ -98,7 +98,7 @@ const result = await parser.parse(pdfBytes);
 
 ## Benchmarks
 
-From the [OCRia-nano-1 technical report](https://www.llamaindex.ai/ocria/ocria-nano-1-report.pdf):
+From the [OCRia-nano-1 technical report](https://arxiv.org/abs/2611.38018):
 
 | System (CPU) | ParseBench-2 | OmniParseBench | ParseBench-1 | olmOCR-bench | BHL CER ↓ | pages/s |
 |---|---:|---:|---:|---:|---:|---:|
