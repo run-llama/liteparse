@@ -671,7 +671,8 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             // leaf as well: lumped together its lines fill only part of the side's width. A
             // leaf holding one table column fills its own width too, so a prose leaf must also
             // run to sentence-length lines. One long descriptive table column is not enough
-            // to veto the merge, though: require prose-looking leaves to dominate the set.
+            // to veto the merge, though: the multi-column-prose case this gate protects has
+            // at least two prose-looking leaves.
             let prose_leaves = set_leaves
                 .iter()
                 .filter(|&&k| {
@@ -685,10 +686,10 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
                     chars >= CR_PROSE_LEAF_MIN_CHARS && side_looks_like_prose(&ls, leaf.x0, leaf.x1)
                 })
                 .count();
-            let prose_leaves_dominate = set_leaves.len() > 2 && prose_leaves * 2 > set_leaves.len();
+            let multiple_prose_leaves = set_leaves.len() > 2 && prose_leaves >= 2;
             if side_looks_like_prose(&left_lines, lx0, lx1)
                 || side_looks_like_prose(&right_lines, rx0, rx1)
-                || prose_leaves_dominate
+                || multiple_prose_leaves
             {
                 if debug {
                     eprintln!("[cross-region] reject cut@{cut_x:.1}: a side is prose-like");
@@ -905,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn mostly_prose_leaves_prevent_closure() {
+    fn two_prose_leaves_prevent_closure() {
         let columns = [
             (50.0, ["17", "63", "20", "53"]),
             (
@@ -926,16 +927,8 @@ mod tests {
                     "until the paragraph ends",
                 ],
             ),
-            (
-                420.0,
-                [
-                    "a third column of prose",
-                    "keeps the aligned rows going",
-                    "through the same narrow lane",
-                    "until the copy is done",
-                ],
-            ),
-            (580.0, ["12", "18", "24", "30"]),
+            (430.0, ["43", "28", "93", "81"]),
+            (520.0, ["12", "18", "24", "30"]),
         ];
         let mut lines = Vec::new();
         for (column, (x, body)) in columns.iter().enumerate() {
