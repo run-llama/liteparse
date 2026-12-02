@@ -5307,10 +5307,6 @@ mod tests {
         assert_eq!(items[0].text, "AVATAR");
     }
 
-    /// TeX-style output sets `1 Tf` and puts the real size in `Tm`, so the
-    /// `Tf` operand is 1 and glyph advances come back at 1pt scale. The
-    /// backward-jump cutoff must still be measured in page units, or ordinary
-    /// kerning (and ligatures like "fi") would split words apart.
     // A run turned a quarter turn advances along y. Read in viewport coordinates, every
     // glyph of a run reading top to bottom sat "below" the one before it, so the run was
     // cut at each glyph gap; a run reading bottom to top stayed whole.
@@ -5358,6 +5354,10 @@ mod tests {
         }
     }
 
+    /// TeX-style output sets `1 Tf` and puts the real size in `Tm`, so the
+    /// `Tf` operand is 1 and glyph advances come back at 1pt scale. The
+    /// backward-jump cutoff must still be measured in page units, or ordinary
+    /// kerning (and ligatures like "fi") would split words apart.
     #[test]
     fn tm_scaled_kerning_stays_one_item() {
         let content = "BT /F1 1 Tf 12 0 0 12 72 700 Tm [(A) 250 (VATAR)] TJ ET";
