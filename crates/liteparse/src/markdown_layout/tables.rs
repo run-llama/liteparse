@@ -92,6 +92,9 @@ pub(super) struct SpanPiece<'a> {
     /// were verified to reconstruct `text` exactly. Empty otherwise, so a
     /// consumer can treat non-empty as "real geometry for every word here".
     pub(super) words: Vec<&'a crate::types::WordBox>,
+    /// Index of `span` in the page's `text_items`; `None` when the piece was
+    /// built without its line.
+    pub(super) item_index: Option<usize>,
 }
 
 /// A run's own word boxes, in reading order, but only when they reconstruct the
@@ -150,6 +153,7 @@ pub(super) fn split_span_at_gutters(span: &TextItem) -> Vec<SpanPiece<'_>> {
             text: collapse_whitespace(span.text.trim()),
             span,
             words: words.clone(),
+            item_index: None,
         }]
     };
     // Two words give exactly one gap, which is trivially "the largest": no
@@ -228,6 +232,7 @@ fn piece_from_words<'a>(words: &[&'a crate::types::WordBox], span: &'a TextItem)
         ),
         span,
         words: words.to_vec(),
+        item_index: None,
     }
 }
 
@@ -237,8 +242,15 @@ pub(super) fn line_pieces(line: &ProjectedLine) -> Vec<SpanPiece<'_>> {
     let mut pieces: Vec<SpanPiece<'_>> = line
         .spans
         .iter()
-        .filter(|s| !s.text.trim().is_empty())
-        .flat_map(split_span_at_gutters)
+        .enumerate()
+        .filter(|(_, s)| !s.text.trim().is_empty())
+        .flat_map(|(i, s)| {
+            let item_index = line.span_item_indices.get(i).copied();
+            split_span_at_gutters(s).into_iter().map(move |mut piece| {
+                piece.item_index = item_index;
+                piece
+            })
+        })
         .collect();
     pieces.sort_by(|a, b| a.x.total_cmp(&b.x));
     pieces
@@ -263,6 +275,54 @@ pub(super) struct TableCell {
     pub(super) end_x: f32,
     pub(super) text: String,
     pub(super) bold: bool,
+    /// Source items of the spans aggregated into the cell, in reading order.
+    pub(super) text_item_indices: Vec<usize>,
+    /// Left and right edge of each source item, aligned with
+    /// `text_item_indices`, so a split cell can hand each part its own items.
+    /// Empty when unknown.
+    pub(super) item_x_ranges: Vec<(f32, f32)>,
+}
+
+/// Item indices and their x-ranges for one part of a split [`TableCell`].
+type ItemPart = (Vec<usize>, Vec<(f32, f32)>);
+
+impl TableCell {
+    /// The cell's items for each part of a split at the x positions `cuts`
+    /// (ascending; part `p` lies between `cuts[p - 1]` and `cuts[p]`). An item
+    /// goes to the part holding its centre, so none is lost, and to every
+    /// other part holding at least a quarter of its width, so a merged run
+    /// that straddles a cut feeds both sides. A part left with no item, and
+    /// every part when the ranges are unknown, keeps all of the cell's items.
+    fn partition_items(&self, cuts: &[f32]) -> Vec<ItemPart> {
+        let n = cuts.len() + 1;
+        let all = (self.text_item_indices.clone(), self.item_x_ranges.clone());
+        if self.item_x_ranges.len() != self.text_item_indices.len() {
+            return vec![all; n];
+        }
+        let mut parts: Vec<ItemPart> = vec![(Vec::new(), Vec::new()); n];
+        for (&i, &(a, b)) in self.text_item_indices.iter().zip(&self.item_x_ranges) {
+            let width = (b - a).max(0.0);
+            let centre = (a + b) / 2.0;
+            for (p, part) in parts.iter_mut().enumerate() {
+                let x0 = if p == 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    cuts[p - 1]
+                };
+                let x1 = if p + 1 == n { f32::INFINITY } else { cuts[p] };
+                let holds_centre = centre >= x0 && (centre < x1 || p + 1 == n);
+                let overlap = (b.min(x1) - a.max(x0)).max(0.0);
+                if holds_centre || (width > 0.0 && overlap >= 0.25 * width) {
+                    part.0.push(i);
+                    part.1.push((a, b));
+                }
+            }
+        }
+        parts
+            .into_iter()
+            .map(|part| if part.0.is_empty() { all.clone() } else { part })
+            .collect()
+    }
 }
 
 /// A contiguous tabular run: line indices `[start, end)` plus the detected
@@ -288,6 +348,9 @@ pub(super) struct TableRun {
     /// consumed. `None` when the run was built without geometry (tests, and
     /// synthetic merges with nothing to measure).
     pub(super) bbox: Option<Rect>,
+    /// Source items of a `GridFallback` run (the lines it renders). A
+    /// `Table` run's items are on its cells.
+    pub(super) item_indices: Vec<usize>,
 }
 
 /// Union of the boxes of `lines[start..end]` — the region a table run covers
@@ -315,7 +378,31 @@ fn cell_rect(cell: &TableCell, line: &ProjectedLine) -> Rect {
 
 /// Build a located `Cell` from a `TableCell` and its owning line.
 fn located_cell(cell: &TableCell, line: &ProjectedLine) -> Cell {
-    Cell::located(cell.text.clone(), cell_rect(cell, line))
+    Cell::sourced(
+        cell.text.clone(),
+        cell_rect(cell, line),
+        cell.text_item_indices.clone(),
+    )
+}
+
+/// A line's source items in the order its `text` reads them. `spans` (and
+/// so `span_item_indices`) run x-ascending, which a right-to-left line reads
+/// backwards.
+pub(super) fn line_items_in_reading_order(line: &ProjectedLine) -> Vec<usize> {
+    let mut items = line.span_item_indices.clone();
+    if line.rtl {
+        items.reverse();
+    }
+    items
+}
+
+/// A whole line as one located cell.
+fn line_cell(line: &ProjectedLine) -> Cell {
+    Cell::sourced(
+        line.text.trim().to_string(),
+        line.bbox.clone(),
+        line_items_in_reading_order(line),
+    )
 }
 
 /// Split a `ProjectedLine`'s spans into cells. A gap larger than
@@ -324,12 +411,14 @@ fn located_cell(cell: &TableCell, line: &ProjectedLine) -> Cell {
 pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
     // Skip whitespace-only spans before computing gaps — leading/trailing
     // empty items would otherwise add spurious cell boundaries.
-    let mut spans: Vec<&TextItem> = line
+    let mut spans: Vec<(&TextItem, Option<usize>)> = line
         .spans
         .iter()
-        .filter(|s| !s.text.trim().is_empty())
+        .enumerate()
+        .filter(|(_, s)| !s.text.trim().is_empty())
+        .map(|(i, s)| (s, line.span_item_indices.get(i).copied()))
         .collect();
-    spans.sort_by(|a, b| a.x.total_cmp(&b.x));
+    spans.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
     if spans.is_empty() {
         return Vec::new();
     }
@@ -342,12 +431,14 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
 
     let mut cells: Vec<TableCell> = Vec::new();
     let mut current_text = String::new();
-    let mut current_start = spans[0].x;
+    let mut current_start = spans[0].0.x;
     let mut current_bold_chars: usize = 0;
     let mut current_total_chars: usize = 0;
-    let mut prev_right = spans[0].x;
+    let mut current_items: Vec<usize> = Vec::new();
+    let mut current_ranges: Vec<(f32, f32)> = Vec::new();
+    let mut prev_right = spans[0].0.x;
 
-    for (i, span) in spans.iter().enumerate() {
+    for (i, &(span, item_index)) in spans.iter().enumerate() {
         let gap = span.x - prev_right;
         let break_cell = i > 0 && gap > gap_threshold;
         if break_cell {
@@ -357,6 +448,8 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
                 end_x: prev_right,
                 text: collapse_whitespace(current_text.trim()),
                 bold,
+                text_item_indices: std::mem::take(&mut current_items),
+                item_x_ranges: std::mem::take(&mut current_ranges),
             });
             current_text.clear();
             current_start = span.x;
@@ -367,6 +460,10 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
             current_text.push(' ');
         }
         current_text.push_str(&span.text);
+        if let Some(item_index) = item_index {
+            current_items.push(item_index);
+            current_ranges.push((span.x, span.x + span.width.max(0.0)));
+        }
         let n = span.text.chars().count();
         current_total_chars += n;
         if is_bold_item(span) {
@@ -381,6 +478,8 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
             end_x: prev_right,
             text: collapse_whitespace(current_text.trim()),
             bold,
+            text_item_indices: current_items,
+            item_x_ranges: current_ranges,
         });
     }
     cells
@@ -434,7 +533,9 @@ fn recover_merged_cell(mut cells: Vec<TableCell>, tracks: &[f32]) -> Option<Vec<
         if pieces.iter().any(|p| p.is_empty()) {
             return None;
         }
-        // Synthesize new TableCells aligned with each track.
+        // Synthesize new TableCells aligned with each track. Items are split
+        // at the tracks themselves, not at the inset cell edges.
+        let mut parts = cell.partition_items(&best_contained[1..]);
         let mut new_cells: Vec<TableCell> = Vec::with_capacity(pieces.len());
         for (p, piece) in pieces.iter().enumerate() {
             let start_x = if p == 0 {
@@ -447,11 +548,14 @@ fn recover_merged_cell(mut cells: Vec<TableCell>, tracks: &[f32]) -> Option<Vec<
             } else {
                 cell.end_x
             };
+            let (text_item_indices, item_x_ranges) = std::mem::take(&mut parts[p]);
             new_cells.push(TableCell {
                 start_x,
                 end_x,
                 text: piece.clone(),
                 bold: cell.bold,
+                text_item_indices,
+                item_x_ranges,
             });
         }
         cells.remove(i);
@@ -734,6 +838,8 @@ fn cells_from_pieces(
             end_x: t,
             text: String::new(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         })
         .collect();
     let push_text = |dst: &mut String, src: &str| {
@@ -773,6 +879,7 @@ fn cells_from_pieces(
                 let idx = covered[0];
                 push_text(&mut cells[idx].text, &span.text);
                 cells[idx].end_x = cells[idx].end_x.max(x1);
+                cells[idx].text_item_indices.extend(span.item_index);
                 if is_bold_item(span.span) {
                     cells[idx].bold = true;
                 }
@@ -781,15 +888,17 @@ fn cells_from_pieces(
                 let anchors: Vec<f32> = covered[1..].iter().map(|&i| tracks[i]).collect();
                 // Real word x's first; the character-index estimate only when
                 // this piece has no verified word geometry to cut on.
-                let pieces = split_words_at_x_anchors(&span.words, &anchors).or_else(|| {
-                    split_text_at_x_anchors(&span.text, span.x, span.end_x - span.x, &anchors)
-                })?;
+                let pieces =
+                    split_words_at_x_anchors(&span.words, &anchors, tol).or_else(|| {
+                        split_text_at_x_anchors(&span.text, span.x, span.end_x - span.x, &anchors)
+                    })?;
                 let bold = is_bold_item(span.span);
                 for (idx, piece) in covered.iter().zip(pieces.iter()) {
                     if piece.is_empty() {
                         return None;
                     }
                     push_text(&mut cells[*idx].text, piece);
+                    cells[*idx].text_item_indices.extend(span.item_index);
                     if bold {
                         cells[*idx].bold = true;
                     }
@@ -914,11 +1023,12 @@ fn is_value_like(text: &str) -> bool {
 /// Returns `None` when there are too few words to host every anchor, when two
 /// anchors want the same boundary, or when an anchor's nearest boundary is
 /// further away than the track tolerance - a miss that large means no word
-/// actually starts at this column, so the caller should fall back rather than
-/// cut where the geometry says nothing happens.
+/// actually starts at this column. The caller can then reject the candidate
+/// or use a different representation, depending on its detection context.
 fn split_words_at_x_anchors(
     words: &[&crate::types::WordBox],
     anchors: &[f32],
+    tolerance: f32,
 ) -> Option<Vec<String>> {
     if anchors.is_empty() || words.len() < anchors.len() + 1 {
         return None;
@@ -929,7 +1039,7 @@ fn split_words_at_x_anchors(
             .filter(|k| !cuts.contains(k))
             .map(|k| (k, (words[k].x - target).abs()))
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        if dist > TABLE_TRACK_TOLERANCE_PT {
+        if dist > tolerance {
             return None;
         }
         cuts.push(k);
@@ -1088,6 +1198,9 @@ fn finalize_table_run(
         if let Some(ib) = &inter.bbox {
             Rect::extend(&mut first_cell.bbox, ib);
         }
+        first_cell
+            .text_item_indices
+            .splice(0..0, inter.text_item_indices.iter().copied());
         interstitials.remove(0);
     }
     if header.is_none() && body_rows.len() < TABLE_MIN_ROWS {
@@ -1116,6 +1229,7 @@ fn finalize_table_run(
             rows: body_rows,
         },
         interstitials,
+        item_indices: Vec::new(),
     })
 }
 
@@ -1263,11 +1377,7 @@ fn try_detect_table_inferred(
     let mut j = body_start + 1;
     while j < lines.len() {
         if lines[j].bbox.x > tracks_right_edge {
-            stepped_over.push((
-                j,
-                true,
-                Cell::located(lines[j].text.trim(), lines[j].bbox.clone()),
-            ));
+            stepped_over.push((j, true, line_cell(&lines[j])));
             j += 1;
             continue;
         }
@@ -1427,11 +1537,7 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
         // Use the line's leftmost span x; if it's past the table's right edge
         // we won't break the run, just step over.
         if lines[j].bbox.x > tracks_right_edge {
-            stepped_over.push((
-                j,
-                true,
-                Cell::located(lines[j].text.trim(), lines[j].bbox.clone()),
-            ));
+            stepped_over.push((j, true, line_cell(&lines[j])));
             j += 1;
             continue;
         }
@@ -1495,6 +1601,8 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
                             end_x: tracks[i],
                             text: String::new(),
                             bold: false,
+                            text_item_indices: Vec::new(),
+                            item_x_ranges: Vec::new(),
                         })
                         .collect();
                     for (c, &idx) in cells.iter().zip(&mapping) {
@@ -1538,6 +1646,9 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
                         prev_cells[idx].text.push(' ');
                     }
                     prev_cells[idx].text.push_str(&c.text);
+                    prev_cells[idx]
+                        .text_item_indices
+                        .extend_from_slice(&c.text_item_indices);
                 }
                 j += 1;
                 continue;
@@ -1612,6 +1723,12 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
                 } else {
                     cells[0].text = prefix;
                 }
+                cells[0].text_item_indices.splice(
+                    0..0,
+                    pending_prefix
+                        .iter()
+                        .flat_map(|c| c.text_item_indices.iter().copied()),
+                );
             }
             pending_prefix.clear();
         }
@@ -1637,6 +1754,10 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             .iter()
             .map(|line| line.text.trim_end().to_string())
             .collect();
+        let item_indices = lines[start_idx..end]
+            .iter()
+            .flat_map(|line| line.span_item_indices.iter().copied())
+            .collect();
         return Some(TableRun {
             start: start_idx,
             end,
@@ -1644,6 +1765,7 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             bbox: lines_bbox(lines, start_idx, end),
             block: Block::GridFallback { lines: raw },
             interstitials: Vec::new(),
+            item_indices,
         });
     }
 
@@ -1805,10 +1927,7 @@ fn absorb_header_lines(
     // normally. Each committed skip is handed back as owned text + box so the
     // consumer can emit it as a paragraph (the line index lands inside the
     // run span, where the classifier never looks).
-    let interstitials: Vec<Cell> = skipped
-        .iter()
-        .map(|&idx| Cell::located(lines[idx].text.trim().to_string(), lines[idx].bbox.clone()))
-        .collect();
+    let interstitials: Vec<Cell> = skipped.iter().map(|&idx| line_cell(&lines[idx])).collect();
     // Collected bottom-up; reverse so text reads top-to-bottom per column.
     absorbed.reverse();
     let mut header = vec![Cell::default(); column_count];
@@ -1829,6 +1948,9 @@ fn absorb_header_lines(
                 }
                 header[idx].text.push_str(&c.text);
                 Rect::extend(&mut header[idx].bbox, &cell_rect(c, &lines[*line_idx]));
+                header[idx]
+                    .text_item_indices
+                    .extend_from_slice(&c.text_item_indices);
             }
         }
     }
@@ -2376,6 +2498,8 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
                     // cell, so it grows that cell's box rather than starting a
                     // new one.
                     Rect::extend(&mut tail.bbox, &cell_rect(cell, &lines[j]));
+                    tail.text_item_indices
+                        .extend_from_slice(&cell.text_item_indices);
                     j += 1;
                     continue;
                 }
@@ -2384,13 +2508,22 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
                 let straddles = c0_aligned && cell.end_x > col1_x + DESC_LIST_TRACK_TOL_PT;
                 if straddles
                     && let Some((left, right)) =
-                        split_merged_at_anchor(&cell.text, cell.start_x, cell.end_x, col1_x)
+                        split_description_cell_at_anchor(&lines[j], cell, col1_x)
                     && is_label_like(&left)
                 {
                     // Split position is a linear estimate inside one merged
                     // span, not an observed boundary — the halves carry text
-                    // only rather than a fabricated rect.
-                    rows.push((j, left.into(), right.into()));
+                    // only rather than a fabricated rect, and the items on
+                    // their side of col 1 (both, for a run that straddles it).
+                    let mut items = cell.partition_items(&[col1_x]).into_iter().map(|p| p.0);
+                    let mut half = |text: String| Cell {
+                        text,
+                        bbox: None,
+                        text_item_indices: items.next().unwrap_or_default(),
+                    };
+                    let left = half(left);
+                    let right = half(right);
+                    rows.push((j, left, right));
                     j += 1;
                     continue;
                 }
@@ -2456,12 +2589,55 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
             rows: body,
         },
         interstitials: Vec::new(),
+        item_indices: Vec::new(),
     })
 }
 
-/// Split a merged-column text item on the whitespace position whose linear
-/// x-estimate is closest to `anchor_x`. Returns trimmed (left, right) halves,
-/// or `None` if no usable whitespace split exists.
+/// Split a merged description row at an established column anchor. Complete,
+/// verified word boxes are authoritative: if no word starts near the anchor,
+/// do not guess a boundary in otherwise continuous text. When word geometry
+/// is missing or unusable, preserve the existing character-based fallback.
+/// `cell` must be the sole result of `split_cells(line)`, so verifying each
+/// nonempty span also verifies the full cell text.
+fn split_description_cell_at_anchor(
+    line: &ProjectedLine,
+    cell: &TableCell,
+    anchor_x: f32,
+) -> Option<(String, String)> {
+    // Word order and increasing x do not describe the same boundaries in RTL
+    // lines; preserve the existing path until that layout is handled explicitly.
+    if line.rtl {
+        return split_merged_at_anchor(&cell.text, cell.start_x, cell.end_x, anchor_x);
+    }
+    let mut spans: Vec<&TextItem> = line
+        .spans
+        .iter()
+        .filter(|span| !span.text.trim().is_empty())
+        .collect();
+    spans.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut words = Vec::new();
+    for span in spans {
+        // Projection can rotate/reposition spans without transforming their
+        // word boxes. Do not compare those boxes with projected track anchors.
+        let rotation = span.rotation.rem_euclid(360.0);
+        if !(rotation <= 5.0 || rotation >= 355.0) {
+            return split_merged_at_anchor(&cell.text, cell.start_x, cell.end_x, anchor_x);
+        }
+        let Some(verified) = verified_words(span) else {
+            return split_merged_at_anchor(&cell.text, cell.start_x, cell.end_x, anchor_x);
+        };
+        words.extend(verified);
+    }
+    if words.is_empty() || words.windows(2).any(|pair| pair[0].x > pair[1].x) {
+        return split_merged_at_anchor(&cell.text, cell.start_x, cell.end_x, anchor_x);
+    }
+    // A miss with verified geometry is evidence against a column boundary.
+    // Propagate it rather than guessing a split that could turn prose into a row.
+    let pieces = split_words_at_x_anchors(&words, &[anchor_x], DESC_LIST_TRACK_TOL_PT)?;
+    Some((pieces[0].clone(), pieces[1].clone()))
+}
+
+/// Legacy character-position estimate for callers without usable word boxes.
 fn split_merged_at_anchor(
     text: &str,
     start_x: f32,
@@ -2844,10 +3020,12 @@ fn union_header_from_above(
             }
             break;
         }
-        let spans: Vec<&TextItem> = lines[cand]
+        let spans: Vec<(&TextItem, Option<usize>)> = lines[cand]
             .spans
             .iter()
-            .filter(|s| !s.text.trim().is_empty())
+            .enumerate()
+            .filter(|(_, s)| !s.text.trim().is_empty())
+            .map(|(i, s)| (s, lines[cand].span_item_indices.get(i).copied()))
             .collect();
         if spans.len() < 2 {
             if allow_single_interstitial
@@ -2866,7 +3044,7 @@ fn union_header_from_above(
         }
         let mut layer = vec![Cell::default(); tracks.len()];
         let mut ok = true;
-        for s in &spans {
+        for &(s, item_index) in &spans {
             let x0 = s.x;
             let x1 = s.x + s.width.max(0.0);
             let header_cell = TableCell {
@@ -2874,6 +3052,8 @@ fn union_header_from_above(
                 end_x: x1,
                 text: String::new(),
                 bold: false,
+                text_item_indices: Vec::new(),
+                item_x_ranges: Vec::new(),
             };
             let covered: Vec<usize> = tracks
                 .iter()
@@ -2919,6 +3099,7 @@ fn union_header_from_above(
                 }
                 dst.text.push_str(s.text.trim());
                 Rect::extend(&mut dst.bbox, &span_rect);
+                dst.text_item_indices.extend(item_index);
             }
         }
         if !ok || layer.iter().filter(|t| !t.text.is_empty()).count() < 2 {
@@ -2941,11 +3122,13 @@ fn union_header_from_above(
         .map(|col| {
             let mut parts: Vec<&str> = Vec::new();
             let mut bbox: Option<Rect> = None;
+            let mut text_item_indices = Vec::new();
             for layer in &layers {
                 let s = layer[col].as_str();
                 if let Some(r) = &layer[col].bbox {
                     Rect::extend(&mut bbox, r);
                 }
+                text_item_indices.extend_from_slice(&layer[col].text_item_indices);
                 if s.is_empty() || parts.last() == Some(&s) {
                     continue;
                 }
@@ -2954,6 +3137,7 @@ fn union_header_from_above(
             Cell {
                 text: parts.join(" "),
                 bbox,
+                text_item_indices,
             }
         })
         .collect();
@@ -2974,7 +3158,7 @@ fn union_header_from_above(
     }
     let interstitials = skipped
         .into_iter()
-        .map(|idx| Cell::located(lines[idx].text.trim().to_string(), lines[idx].bbox.clone()))
+        .map(|idx| line_cell(&lines[idx]))
         .collect();
     Some((j, header, interstitials))
 }
@@ -3079,7 +3263,11 @@ fn build_union_table(
                 // Unbinnable line kept whole in column 0; it occupies the
                 // entire line, so that is the cell's box.
                 let mut row = vec![Cell::default(); tracks.len()];
-                row[0] = Cell::located(collapse_whitespace(text), line.bbox.clone());
+                row[0] = Cell::sourced(
+                    collapse_whitespace(text),
+                    line.bbox.clone(),
+                    line_items_in_reading_order(line),
+                );
                 rows.push(row);
             }
         }
@@ -3110,6 +3298,7 @@ fn build_union_table(
         // stops at prose, so any stepped-over line lands outside the new span
         // and is classified normally — preserved as a paragraph, not dropped.
         interstitials,
+        item_indices: Vec::new(),
         bbox: lines_bbox(lines, start, window_end),
         block: Block::Table { header, rows },
     })
@@ -3373,10 +3562,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
         if !slice.iter().all(is_absorbable_interstitial) {
             return None;
         }
-        slice
-            .iter()
-            .map(|l| Cell::located(l.text.trim().to_string(), l.bbox.clone()))
-            .collect()
+        slice.iter().map(line_cell).collect()
     };
     let (a_header, a_rows) = match &a.block {
         Block::Table { header, rows } => (header.clone(), rows.clone()),
@@ -3444,6 +3630,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                 .chain(&b.interstitials)
                 .cloned()
                 .collect(),
+            item_indices: Vec::new(),
         });
     }
 
@@ -3469,6 +3656,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
             .map(|col| {
                 let mut parts: Vec<String> = Vec::new();
                 let mut bbox: Option<Rect> = None;
+                let mut text_item_indices = Vec::new();
                 for layer in &header_layers {
                     let Some(cell) = layer.get(col) else {
                         continue;
@@ -3479,6 +3667,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                     if let Some(r) = &cell.bbox {
                         Rect::extend(&mut bbox, r);
                     }
+                    text_item_indices.extend_from_slice(&cell.text_item_indices);
                     let s = cell.as_str();
                     if s.is_empty() || parts.last().map(|p| p.as_str()) == Some(s) {
                         continue;
@@ -3488,6 +3677,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                 Cell {
                     text: parts.join(" "),
                     bbox,
+                    text_item_indices,
                 }
             })
             .collect();
@@ -3516,6 +3706,7 @@ fn try_merge_pair(a: &TableRun, b: &TableRun, lines: &[ProjectedLine]) -> Option
                 .chain(&b.interstitials)
                 .cloned()
                 .collect(),
+            item_indices: Vec::new(),
         });
     }
 
@@ -3636,25 +3827,79 @@ pub(super) struct RuleSegments {
     raw_vs: Vec<VSeg>,
     /// Vertical segments, clustered by x.
     vs: Vec<VSeg>,
+    /// Top and bottom edges of white fill-only boxes, clustered by y. They draw nothing, so
+    /// they never form a grid; inside a grid the visible rules found, they can split rows
+    /// (see `drop_soft_lines_in_prose`).
+    soft_hs: Vec<HSeg>,
 }
 
 pub(super) fn extract_rule_segments(graphics: &[GraphicPrimitive]) -> RuleSegments {
-    let (hs, raw_vs) = extract_h_v_segments(graphics);
+    let (hs, raw_vs, soft_hs) = extract_h_v_segments(graphics);
     let hs = cluster_h_segments(hs);
     let vs = cluster_v_segments(raw_vs.clone());
-    RuleSegments { hs, raw_vs, vs }
+    let soft_hs = cluster_h_segments(soft_hs);
+    RuleSegments {
+        hs,
+        raw_vs,
+        vs,
+        soft_hs,
+    }
 }
 
 /// Extract horizontal and vertical line segments from a page's graphics. Each
 /// `Stroke` becomes one HSeg or VSeg depending on orientation; each stroked
 /// `Rect` contributes its four edges (cell-border rects, table frames).
-fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>) {
+/// An ARGB hex colour (`ffd9d9d9`) that leaves no mark on a white page: fully transparent, or
+/// near-white.
+fn is_invisible_ink(argb: &str) -> bool {
+    let Ok(v) = u32::from_str_radix(argb.trim_start_matches('#'), 16) else {
+        return false;
+    };
+    let (a, r, g, b) = (v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff);
+    (argb.len() == 8 && a == 0) || (r >= 0xf5 && g >= 0xf5 && b >= 0xf5)
+}
+
+fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>, Vec<HSeg>) {
     let mut hs = Vec::new();
     let mut vs = Vec::new();
+    let mut soft_hs = Vec::new();
+    // A white (or fully transparent) rule shows only over a coloured fill (a white separator in
+    // a dark header band). On the white page it is invisible: Word draws a white border per
+    // text line inside a tall cell, which cut one row of a SWOT table into 35.
+    let tinted: Vec<&Rect> = graphics
+        .iter()
+        .filter_map(|g| match g {
+            GraphicPrimitive::Rect {
+                bbox,
+                fill: Some(f),
+                ..
+            } if !is_invisible_ink(f) => Some(bbox),
+            _ => None,
+        })
+        .collect();
+    let invisible = |color: &Option<String>, mx: f32, my: f32| {
+        color.as_deref().is_some_and(is_invisible_ink)
+            && !tinted.iter().any(|r| {
+                mx >= r.x - 1.0
+                    && mx <= r.x + r.width + 1.0
+                    && my >= r.y - 1.0
+                    && my <= r.y + r.height + 1.0
+            })
+    };
     for g in graphics {
         match g {
-            GraphicPrimitive::Stroke { x1, y1, x2, y2, .. } => {
+            GraphicPrimitive::Stroke {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                ..
+            } => {
                 let (x1, y1, x2, y2) = (*x1, *y1, *x2, *y2);
+                if invisible(color, (x1 + x2) * 0.5, (y1 + y2) * 0.5) {
+                    continue;
+                }
                 let dy = (y1 - y2).abs();
                 let dx = (x1 - x2).abs();
                 if dy <= TABLE_AXIS_TOLERANCE_PT && dx > 1.0 {
@@ -3671,8 +3916,25 @@ fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>)
                     });
                 }
             }
-            GraphicPrimitive::Rect { bbox, stroke, .. } => {
-                if stroke.is_none() {
+            GraphicPrimitive::Rect { bbox, stroke, fill } => {
+                // A box shows its edges through a visible border or a visible fill (shaded
+                // cells, Word's borders drawn as thin filled bars); a white fill-only box (a
+                // per-line cell background in a Word table) shows nothing.
+                let (mx, my) = (bbox.x + bbox.width * 0.5, bbox.y + bbox.height * 0.5);
+                let stroked = stroke.is_some() && !invisible(stroke, mx, my);
+                let filled = fill.as_deref().is_some_and(|f| !is_invisible_ink(f));
+                if !stroked && !filled {
+                    // A white box still marks out a row: a timetable or a zebra-striped table
+                    // draws its unshaded rows this way, with rules only every few rows.
+                    if fill.is_some() && bbox.width > 1.0 && bbox.height > 1.0 {
+                        for y in [bbox.y, bbox.y + bbox.height] {
+                            soft_hs.push(HSeg {
+                                x_min: bbox.x,
+                                x_max: bbox.x + bbox.width,
+                                y,
+                            });
+                        }
+                    }
                     continue;
                 }
                 let top = bbox.y;
@@ -3706,7 +3968,7 @@ fn extract_h_v_segments(graphics: &[GraphicPrimitive]) -> (Vec<HSeg>, Vec<VSeg>)
             }
         }
     }
-    (hs, vs)
+    (hs, vs, soft_hs)
 }
 
 /// Cluster H segments sharing a y-coordinate (within `TABLE_GRID_CLUSTER_PT`)
@@ -3843,6 +4105,21 @@ fn filter_by<T>(items: Vec<T>, keep: &[bool]) -> Vec<T> {
         .collect()
 }
 
+/// Append trimmed text and its source items to `cell`, space-separated.
+/// Returns whether anything was appended.
+fn push_cell_text(cell: &mut Cell, txt: &str, items: &[usize]) -> bool {
+    let txt = txt.trim();
+    if txt.is_empty() {
+        return false;
+    }
+    if !cell.text.is_empty() {
+        cell.text.push(' ');
+    }
+    cell.text.push_str(txt);
+    cell.text_item_indices.extend_from_slice(items);
+    true
+}
+
 /// The per-cell grids `build_ruled_table` fills, collapses, and reads as one
 /// unit. Bundling them lets the row/column-collapse passes filter every layer
 /// through a single `retain_rows`/`retain_cols` call instead of five parallel
@@ -3861,8 +4138,9 @@ struct CellGrid {
     /// its FULL text into every covered cell instead of being split. Consulted
     /// only for header-band flattening — a group header like "North America"
     /// centered over its sub-columns must replicate, while the same geometry in
-    /// a data row is a merged run that should split.
-    repl: Vec<Vec<String>>,
+    /// a data row is a merged run that should split. Cells here carry text
+    /// and source items only, never a box.
+    repl: Vec<Vec<Cell>>,
     /// Per-row flag: the row contains an alpha-dominant multi-column span (a
     /// group-header label, as opposed to a mostly-digit merged data run).
     row_alpha_spanner: Vec<bool>,
@@ -3896,6 +4174,7 @@ impl CellGrid {
                             width: xs[c + 1] - xs[c],
                             height: ys[r + 1] - ys[r],
                         }),
+                        text_item_indices: Vec::new(),
                     })
                     .collect()
             })
@@ -3904,7 +4183,7 @@ impl CellGrid {
             text,
             is_bold: vec![vec![true; n_cols]; n_rows],
             has_text: vec![vec![false; n_cols]; n_rows],
-            repl: vec![vec![String::new(); n_cols]; n_rows],
+            repl: vec![vec![Cell::default(); n_cols]; n_rows],
             row_alpha_spanner: vec![false; n_rows],
             spanned: vec![vec![false; n_cols]; n_rows],
             straddle_frac: 0.0,
@@ -3919,32 +4198,18 @@ impl CellGrid {
         self.text.first().map(|r| r.len()).unwrap_or(0)
     }
 
-    /// Append trimmed text to a cell, marking it as text-bearing. No-op for
-    /// blank input.
-    fn push_text(&mut self, row: usize, col: usize, txt: &str) {
-        let txt = txt.trim();
-        if txt.is_empty() {
-            return;
+    /// Append trimmed text (and its source items) to a cell, marking it as
+    /// text-bearing. No-op for blank input.
+    fn push_text(&mut self, row: usize, col: usize, txt: &str, items: &[usize]) {
+        if push_cell_text(&mut self.text[row][col], txt, items) {
+            self.has_text[row][col] = true;
         }
-        if !self.text[row][col].text.is_empty() {
-            self.text[row][col].text.push(' ');
-        }
-        self.text[row][col].text.push_str(txt);
-        self.has_text[row][col] = true;
     }
 
-    /// Append trimmed text to the colspan-semantics (`repl`) cell. No-op for
-    /// blank input.
-    fn push_repl(&mut self, row: usize, col: usize, txt: &str) {
-        let txt = txt.trim();
-        if txt.is_empty() {
-            return;
-        }
-        let dst = &mut self.repl[row][col];
-        if !dst.is_empty() {
-            dst.push(' ');
-        }
-        dst.push_str(txt);
+    /// Append trimmed text (and its source items) to the colspan-semantics
+    /// (`repl`) cell. No-op for blank input.
+    fn push_repl(&mut self, row: usize, col: usize, txt: &str, items: &[usize]) {
+        push_cell_text(&mut self.repl[row][col], txt, items);
     }
 
     /// Keep only rows `r` where `keep[r]`; every layer filters identically.
@@ -4418,19 +4683,27 @@ fn assign_cells(
             continue;
         }
 
-        let mut text_spans: Vec<&TextItem> = line
+        let mut text_spans: Vec<(TextItem, Option<usize>)> = line
             .spans
             .iter()
-            .filter(|s| !s.text.trim().is_empty())
+            .enumerate()
+            .filter(|(_, s)| !s.text.trim().is_empty())
+            .flat_map(|(i, s)| {
+                let item = line.span_item_indices.get(i).copied();
+                split_span_at_rules(s, &xs[1..n_cols])
+                    .into_iter()
+                    .map(move |p| (p, item))
+            })
             .collect();
-        text_spans.sort_by(|a, b| a.x.total_cmp(&b.x));
+        text_spans.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
 
         if text_spans.is_empty() {
             // No raw text spans (synthetic/OCR lines): old whole-line centroid path.
             let cx = line.bbox.x + line.bbox.width * 0.5;
             if let Some(col) = find_bucket(xs, cx.clamp(xs[0], xs[n_cols])) {
-                grid.push_text(row, col, &line.text);
-                grid.push_repl(row, col, &line.text);
+                let items = line_items_in_reading_order(line);
+                grid.push_text(row, col, &line.text, &items);
+                grid.push_repl(row, col, &line.text, &items);
                 if !line.all_bold {
                     grid.is_bold[row][col] = false;
                 }
@@ -4439,7 +4712,8 @@ fn assign_cells(
             continue;
         }
 
-        for span in text_spans {
+        for (span, item_index) in text_spans {
+            let items = item_index.as_slice();
             // Per-span row: a span carries its own baseline y, which may sit
             // in a different ruled row than the line centroid.
             let span_cy = span.y + span.height * 0.5;
@@ -4457,8 +4731,8 @@ fn assign_cells(
                 }
             }
             if c_lo == c_hi {
-                grid.push_text(row, c_lo, &span.text);
-                grid.push_repl(row, c_lo, &span.text);
+                grid.push_text(row, c_lo, &span.text, items);
+                grid.push_repl(row, c_lo, &span.text, items);
                 if !line.all_bold {
                     grid.is_bold[row][c_lo] = false;
                 }
@@ -4469,7 +4743,7 @@ fn assign_cells(
             // label is alpha-dominant (group headers are words; merged data
             // runs are mostly digits).
             for col in c_lo..=c_hi {
-                grid.push_repl(row, col, &span.text);
+                grid.push_repl(row, col, &span.text, items);
             }
             if is_alpha_dominant(&span.text) {
                 grid.row_alpha_spanner[row] = true;
@@ -4482,16 +4756,16 @@ fn assign_cells(
             // its own centre falls in, which is exact. `split_span_at_anchors`
             // has to guess an x from a character index, so on a proportional
             // font it can cut a word or two off from the true boundary.
-            if let Some(by_word) = bucket_words_into_columns(span, xs) {
+            if let Some(by_word) = bucket_words_into_columns(&span, xs) {
                 for (col, text) in by_word {
-                    grid.push_text(row, col, &text);
+                    grid.push_text(row, col, &text, items);
                     if !line.all_bold {
                         grid.is_bold[row][col] = false;
                     }
                 }
-            } else if let Some(pieces) = split_span_at_anchors(span, &covered, xs) {
+            } else if let Some(pieces) = split_span_at_anchors(&span, &covered, xs) {
                 for (k, piece) in pieces.iter().enumerate() {
-                    grid.push_text(row, c_lo + k, piece);
+                    grid.push_text(row, c_lo + k, piece, items);
                     if !line.all_bold {
                         grid.is_bold[row][c_lo + k] = false;
                     }
@@ -4500,7 +4774,7 @@ fn assign_cells(
                 // No whitespace to split on — assign whole span by center.
                 let cx = (span.x + span.width * 0.5).clamp(xs[0], xs[n_cols]);
                 if let Some(col) = find_bucket(xs, cx) {
-                    grid.push_text(row, col, &span.text);
+                    grid.push_text(row, col, &span.text, items);
                     if !line.all_bold {
                         grid.is_bold[row][col] = false;
                     }
@@ -4546,7 +4820,7 @@ fn assign_cells(
 fn flatten_header_band(
     cells: &[Vec<Cell>],
     cell_has_text: &[Vec<bool>],
-    cells_repl: &[Vec<String>],
+    cells_repl: &[Vec<Cell>],
     row_alpha_spanner: &[bool],
     n_rows: usize,
     n_cols: usize,
@@ -4583,8 +4857,10 @@ fn flatten_header_band(
             let header: Vec<Cell> = (0..n_cols)
                 .map(|c| {
                     let mut parts: Vec<&str> = Vec::new();
+                    let mut text_item_indices = Vec::new();
                     for row in cells_repl.iter().take(b + 1) {
                         let s = row[c].as_str();
+                        text_item_indices.extend_from_slice(&row[c].text_item_indices);
                         if s.is_empty() || parts.last() == Some(&s) {
                             continue;
                         }
@@ -4599,6 +4875,7 @@ fn flatten_header_band(
                     Cell {
                         text: parts.join(" "),
                         bbox,
+                        text_item_indices,
                     }
                 })
                 .collect();
@@ -4678,6 +4955,9 @@ fn merge_stacked_header(
                     merged_row[c].text.push(' ');
                 }
                 merged_row[c].text.push_str(cells[r][c].as_str());
+                merged_row[c]
+                    .text_item_indices
+                    .extend_from_slice(&cells[r][c].text_item_indices);
                 merged_has[c] = true;
                 if !cell_is_bold[r][c] {
                     merged_bold[c] = false;
@@ -5024,6 +5304,7 @@ fn extend_to_perpendicular_extent(
 /// and a rejected component flips into an accepted junk table.
 fn build_ruled_table(
     hs: &[HSeg],
+    soft_hs: &[HSeg],
     vs: &[VSeg],
     h_indices: &[usize],
     v_indices: &[usize],
@@ -5034,6 +5315,7 @@ fn build_ruled_table(
 ) -> Option<(TableRun, Vec<usize>)> {
     let base = build_ruled_table_from(
         hs,
+        soft_hs,
         vs,
         h_indices,
         v_indices,
@@ -5050,6 +5332,7 @@ fn build_ruled_table(
     let dbg = *super::flags::DEBUG_RULED;
     let retry = build_ruled_table_from(
         hs,
+        soft_hs,
         vs,
         h_indices,
         &v_kept,
@@ -5088,6 +5371,7 @@ const STRADDLE_IMPROVEMENT: f32 = 0.05;
 #[allow(clippy::too_many_arguments)]
 fn build_ruled_table_from(
     hs: &[HSeg],
+    soft_hs: &[HSeg],
     vs: &[VSeg],
     h_indices: &[usize],
     v_kept: &[usize],
@@ -5164,6 +5448,7 @@ fn build_ruled_table_from(
         },
     );
     dedup_close(&mut ys, TABLE_GRID_CLUSTER_PT);
+    add_soft_row_lines(&mut ys, soft_hs, &xs, lines);
     let ys = ys;
     if dbg {
         eprintln!(
@@ -5328,6 +5613,7 @@ fn build_ruled_table_from(
             end,
             body_start: start,
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             // A ruled table's region is the grid the generator actually drew.
             bbox: Some(bbox),
             block: Block::Table {
@@ -5420,6 +5706,151 @@ fn bucket_words_into_columns(span: &TextItem, xs: &[f32]) -> Option<Vec<(usize, 
     Some(out)
 }
 
+/// Split a span at the spaces a ruled column boundary passes through. PDFium can hand a whole
+/// ruled row ("214015-E 234459-E 394897-E ...", one cell per word) over as one item when the
+/// cells sit a single space apart; the straddle census then read every row as text crossing the
+/// rules and rejected the grid. Character positions are estimated evenly over the span's width,
+/// so a cut is taken only when a space lies within a character of the boundary.
+fn split_span_at_rules(span: &TextItem, inner_xs: &[f32]) -> Vec<TextItem> {
+    let chars: Vec<char> = span.text.chars().collect();
+    let n = chars.len();
+    // Only horizontal text runs left to right across its width; a rotated span's characters
+    // run down or up its box (a column header turned 90 degrees).
+    let horizontal =
+        span.rotation.rem_euclid(180.0) < 1.0 || span.rotation.rem_euclid(180.0) > 179.0;
+    if n < 3 || span.width <= 0.0 || !horizontal {
+        return vec![span.clone()];
+    }
+    let cw = span.width / n as f32;
+    let mut cuts: Vec<usize> = Vec::new(); // char index of the space each piece ends at
+    for &bx in inner_xs {
+        if bx <= span.x + cw || bx >= span.x + span.width - cw {
+            continue;
+        }
+        let best = (1..n - 1)
+            .filter(|&i| chars[i] == ' ')
+            .map(|i| (i, (span.x + (i as f32 + 0.5) * cw - bx).abs()))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((i, d)) = best
+            && d <= cw
+            && !cuts.contains(&i)
+        {
+            cuts.push(i);
+        }
+    }
+    if cuts.is_empty() {
+        return vec![span.clone()];
+    }
+    cuts.sort_unstable();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for end in cuts.into_iter().chain(std::iter::once(n)) {
+        let text: String = chars[start..end].iter().collect::<String>();
+        if !text.trim().is_empty() {
+            let mut piece = span.clone();
+            piece.text = text.trim().to_string();
+            piece.x = span.x + start as f32 * cw;
+            piece.width = (end - start) as f32 * cw;
+            out.push(piece);
+        }
+        start = end + 1;
+    }
+    out
+}
+
+/// Add the soft row lines (white-box edges, `RuleSegments::soft_hs`) that fall strictly inside
+/// the grid and span most of one of its columns, then drop those that cut wrapped prose.
+fn add_soft_row_lines(ys: &mut Vec<f32>, soft_hs: &[HSeg], xs: &[f32], lines: &[ProjectedLine]) {
+    // Soft lines only refine a grid the visible rules already make a table (two rows, two
+    // columns), so they can't lift a ruled box over the row gates on their own.
+    if ys.len() < 3 || xs.len() < 3 || soft_hs.is_empty() {
+        return;
+    }
+    let (y_lo, y_hi) = (ys[0], ys[ys.len() - 1]);
+    let soft: Vec<f32> = soft_hs
+        .iter()
+        .filter(|h| h.y > y_lo + TABLE_GRID_CLUSTER_PT && h.y < y_hi - TABLE_GRID_CLUSTER_PT)
+        .filter(|h| {
+            xs.windows(2).any(|w| {
+                let overlap = h.x_max.min(w[1]) - h.x_min.max(w[0]);
+                overlap >= 0.8 * (w[1] - w[0])
+            })
+        })
+        .map(|h| h.y)
+        .filter(|&y| !ys.iter().any(|&r| (r - y).abs() <= TABLE_GRID_CLUSTER_PT))
+        .collect();
+    if soft.is_empty() {
+        return;
+    }
+    let mut soft = soft;
+    soft.sort_by(|a, b| a.total_cmp(b));
+    dedup_close(&mut soft, TABLE_GRID_CLUSTER_PT);
+    // (y, soft): the grid's own lines are hard
+    let mut all: Vec<(f32, bool)> = ys.iter().map(|&y| (y, false)).collect();
+    all.extend(soft.into_iter().map(|y| (y, true)));
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    *ys = drop_soft_lines_in_prose(&all, xs, lines);
+}
+
+/// Row lines in order, without the soft ones that cut prose. A white box per text line (Word's
+/// per-line cell backgrounds) puts a soft line between every two lines of a paragraph; records
+/// in a timetable get one too. A soft line goes when every cell the line below it fills is
+/// mostly letters and has text above it, and when either side of it has no text. Times, codes
+/// and figures fail the letters test, so record rows keep their lines; prose cells read as they
+/// do without the white boxes.
+fn drop_soft_lines_in_prose(all: &[(f32, bool)], xs: &[f32], lines: &[ProjectedLine]) -> Vec<f32> {
+    // Text of the line nearest to `y` inside (lo, hi), by column: the last line above or the
+    // first below.
+    let cells_near = |lo: f32, hi: f32, last: bool| -> Option<Vec<String>> {
+        let inside = lines.iter().filter(|l| {
+            let c = l.bbox.y + l.bbox.height * 0.5;
+            c > lo && c < hi
+        });
+        let line = if last {
+            inside.max_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y))
+        } else {
+            inside.min_by(|a, b| a.bbox.y.total_cmp(&b.bbox.y))
+        }?;
+        let mut cols = vec![String::new(); xs.len() - 1];
+        for span in line.spans.iter().filter(|s| !s.text.trim().is_empty()) {
+            if let Some(c) = find_bucket(xs, span.x + span.width * 0.5) {
+                if !cols[c].is_empty() {
+                    cols[c].push(' ');
+                }
+                cols[c].push_str(span.text.trim());
+            }
+        }
+        Some(cols)
+    };
+    let prose = |t: &str| {
+        let visible = t.chars().filter(|c| !c.is_whitespace()).count();
+        let letters = t.chars().filter(|c| c.is_alphabetic()).count();
+        letters >= 2 && letters * 10 >= visible * 7
+    };
+    let mut out: Vec<f32> = Vec::with_capacity(all.len());
+    for (i, &(y, soft)) in all.iter().enumerate() {
+        if soft && let (Some(&prev), Some(&(next, _))) = (out.last(), all.get(i + 1)) {
+            // a soft line with no text on one side would only add an empty row
+            let wraps = match (cells_near(prev, y, true), cells_near(y, next, false)) {
+                (None, _) | (_, None) => true,
+                (Some(above), Some(below)) => {
+                    let filled: Vec<usize> =
+                        (0..below.len()).filter(|&c| !below[c].is_empty()).collect();
+                    !filled.is_empty()
+                        && filled
+                            .iter()
+                            .all(|&c| prose(&below[c]) && !above[c].is_empty())
+                }
+            };
+            if wraps {
+                continue;
+            }
+        }
+        out.push(y);
+    }
+    out
+}
+
 fn find_bucket(boundaries: &[f32], val: f32) -> Option<usize> {
     if boundaries.len() < 2 || val < boundaries[0] || val > *boundaries.last().unwrap() {
         return None;
@@ -5447,7 +5878,7 @@ pub fn detect_table_rects(
     page_width: f32,
     page_height: f32,
 ) -> Vec<Rect> {
-    let (hs, vs) = extract_h_v_segments(graphics);
+    let (hs, vs, _) = extract_h_v_segments(graphics);
     let hs = cluster_h_segments(hs);
     let vs = cluster_v_segments(vs);
     if hs.len() < 2 || vs.len() < 2 {
@@ -5610,7 +6041,12 @@ fn detect_ruled_tables_impl(
     page_height: f32,
     pass: RuledPass,
 ) -> Vec<(TableRun, Vec<usize>)> {
-    let RuleSegments { hs, raw_vs, vs } = segs;
+    let RuleSegments {
+        hs,
+        raw_vs,
+        vs,
+        soft_hs,
+    } = segs;
     if hs.len() < 2 || vs.len() < 2 {
         return Vec::new();
     }
@@ -5620,6 +6056,7 @@ fn detect_ruled_tables_impl(
         for band in split_component_at_grid_gaps(hs, vs, raw_vs, &h_idx, &v_idx) {
             if let Some(run) = build_ruled_table(
                 hs,
+                soft_hs,
                 &band.vs,
                 &band.h_idx,
                 &band.v_idx,
@@ -5804,6 +6241,9 @@ fn merge_continuation_rows(rows: &mut Vec<Vec<Cell>>) {
                     if let Some(r) = &cell.bbox {
                         Rect::extend(&mut prev[i].bbox, r);
                     }
+                    prev[i]
+                        .text_item_indices
+                        .extend_from_slice(&cell.text_item_indices);
                 }
                 continue;
             }
@@ -5880,6 +6320,31 @@ mod tests {
     use super::super::test_helpers::{line, line_with_spans, page, rect_borders, stroke};
     use super::*;
 
+    /// A ruled row PDFium hands over as one item: cut at the spaces the rules pass through, and
+    /// leave a span with no space near a rule (a real straddle) whole.
+    #[test]
+    fn ruled_row_item_splits_at_rules() {
+        let span = TextItem {
+            text: "214015-E 234459-E 394897-E".into(),
+            x: 82.6,
+            width: 26.0 * 6.67,
+            height: 8.0,
+            ..Default::default()
+        };
+        let parts = split_span_at_rules(&span, &[139.3, 200.0]);
+        let texts: Vec<&str> = parts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["214015-E", "234459-E", "394897-E"]);
+        assert!(parts[1].x > 139.3 && parts[0].x + parts[0].width < 142.0);
+        let prose = TextItem {
+            text: "Continuous prose crossing".into(),
+            x: 82.6,
+            width: 25.0 * 6.0,
+            height: 8.0,
+            ..Default::default()
+        };
+        assert_eq!(split_span_at_rules(&prose, &[120.0]).len(), 1);
+    }
+
     #[test]
     fn deskewed_measured_words_keep_three_table_columns() {
         use crate::ocr::{OcrResult, OcrWord};
@@ -5938,6 +6403,7 @@ mod tests {
                         confidence: 0.99,
                         rotation: Some(0.0),
                         words,
+                        faint: false,
                     }
                 })
                 .collect();
@@ -5998,6 +6464,87 @@ mod tests {
                 "skew={skew}: {markdown}"
             );
         }
+    }
+
+    #[test]
+    fn description_split_uses_verified_word_positions_and_falls_back_when_unavailable() {
+        use crate::types::WordBox;
+
+        let word = |text: &str, x, width| WordBox {
+            text: text.into(),
+            x,
+            width,
+            ..Default::default()
+        };
+        let assert_fallback = |row: &ProjectedLine, cell: &TableCell, anchor| {
+            let expected = split_merged_at_anchor(&cell.text, cell.start_x, cell.end_x, anchor);
+            assert!(expected.is_some());
+            assert_eq!(
+                split_description_cell_at_anchor(row, cell, anchor),
+                expected
+            );
+        };
+        let mut row = line_with_spans(&[("Mode automatic mode", 0.0)], 10.0, 10.0);
+        let cell = split_cells(&row).remove(0);
+        // Callers that do not supply word geometry retain the old fallback.
+        assert_fallback(&row, &cell, 45.0);
+
+        row.spans[0].words = vec![
+            word("Mode", 0.0, 20.0),
+            word("automatic", 45.0, 40.0),
+            word("mode", 90.0, 10.0),
+        ];
+        assert_eq!(
+            split_description_cell_at_anchor(&row, &cell, 45.0),
+            Some(("Mode".into(), "automatic mode".into()))
+        );
+        // When all words are verified, a distant boundary must not be guessed.
+        row.spans[0].words[1].x = 70.0;
+        assert!(split_description_cell_at_anchor(&row, &cell, 45.0).is_none());
+
+        // Incomplete or mismatched geometry is not evidence against a split.
+        row.spans[0].words.pop();
+        assert_fallback(&row, &cell, 45.0);
+        row.spans[0].words.push(word("other", 90.0, 10.0));
+        assert_fallback(&row, &cell, 45.0);
+
+        // Word boxes of repositioned rotated text are not in the projected
+        // coordinate system, even if their x positions happen to overlap.
+        row.spans[0].words[2].text = "mode".into();
+        row.spans[0].rotation = 90.0;
+        assert_fallback(&row, &cell, 45.0);
+
+        row.spans[0].rotation = 0.0;
+        row.rtl = true;
+        assert_fallback(&row, &cell, 45.0);
+        row.rtl = false;
+        row.spans[0].words[1].x = 90.0;
+        row.spans[0].words[2].x = 70.0;
+        assert_fallback(&row, &cell, 45.0);
+
+        // A single cell can contain several spans in a different order, with
+        // whitespace between words or in spans that carry no text.
+        let mut mixed = line_with_spans(
+            &[
+                ("automatic\u{a0}mode  ", 25.0),
+                (" \t Mode\t", 0.0),
+                (" \t", 5.0),
+            ],
+            10.0,
+            10.0,
+        );
+        mixed.spans[0].words = vec![word("automatic", 25.0, 40.0), word("mode", 70.0, 20.0)];
+        mixed.spans[1].words = vec![word("Mode", 0.0, 20.0)];
+        let mixed_cell = split_cells(&mixed).remove(0);
+        assert_eq!(mixed_cell.text, "Mode automatic mode");
+        assert_eq!(
+            split_description_cell_at_anchor(&mixed, &mixed_cell, 25.0),
+            Some(("Mode".into(), "automatic mode".into()))
+        );
+        assert!(split_description_cell_at_anchor(&mixed, &mixed_cell, 45.0).is_none());
+        // The fallback also applies when only some spans have word boxes.
+        mixed.spans[0].words.clear();
+        assert_fallback(&mixed, &mixed_cell, 25.0);
     }
 
     fn prose_test_words<'a>(
@@ -6343,6 +6890,8 @@ mod tests {
             end_x: 186.0,
             text: "2001".to_string(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         };
         assert_eq!(spanning_track_indices(&year, &tracks), vec![0, 1]);
         let mill = TableCell {
@@ -6350,6 +6899,8 @@ mod tests {
             end_x: 167.0,
             text: "Mill.".to_string(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         };
         assert_eq!(spanning_track_indices(&mill, &tracks), vec![0]);
     }
@@ -6362,6 +6913,8 @@ mod tests {
             end_x: 186.0,
             text: "2001".to_string(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         };
         let covered = spanning_track_indices(&year, &tracks);
         assert_eq!(covered, vec![0, 1]);
@@ -6376,6 +6929,8 @@ mod tests {
             end_x: 186.0,
             text: "2001".to_string(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         };
         let covered = spanning_track_indices(&year, &tracks);
         assert!(!spanning_header_eligible(&year, &covered, &tracks, 1));
@@ -6390,6 +6945,8 @@ mod tests {
             end_x: 165.0,
             text: "Revenue".to_string(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         };
         let covered = spanning_track_indices(&cell, &tracks);
         assert_eq!(covered, vec![0, 1]);
@@ -6404,6 +6961,8 @@ mod tests {
             end_x: 205.0,
             text: "Clasificacion por grandes rubros".to_string(),
             bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
         };
         let covered = spanning_track_indices(&cell, &tracks);
         assert!(!spanning_header_eligible(&cell, &covered, &tracks, 2));
@@ -6774,12 +7333,16 @@ mod tests {
                 end_x: 160.0,
                 text: "MEMORYBANK 5.00".into(),
                 bold: false,
+                text_item_indices: vec![],
+                item_x_ranges: Vec::new(),
             },
             TableCell {
                 start_x: 250.0,
                 end_x: 280.0,
                 text: "4.77".into(),
                 bold: false,
+                text_item_indices: vec![],
+                item_x_ranges: Vec::new(),
             },
         ];
         let tracks = vec![50.0, 150.0, 250.0];
@@ -6788,6 +7351,84 @@ mod tests {
         assert_eq!(out[0].text, "MEMORYBANK");
         assert_eq!(out[1].text, "5.00");
         assert_eq!(out[2].text, "4.77");
+    }
+
+    #[test]
+    fn recover_merged_cell_hands_each_part_its_own_items() {
+        let row = |items: Vec<usize>, ranges: Vec<(f32, f32)>| {
+            vec![
+                TableCell {
+                    start_x: 50.0,
+                    end_x: 160.0,
+                    text: "MEMORYBANK 5.00".into(),
+                    bold: false,
+                    text_item_indices: items,
+                    item_x_ranges: ranges,
+                },
+                TableCell {
+                    start_x: 250.0,
+                    end_x: 280.0,
+                    text: "4.77".into(),
+                    bold: false,
+                    text_item_indices: vec![9],
+                    item_x_ranges: vec![(250.0, 280.0)],
+                },
+            ]
+        };
+        let tracks = vec![50.0, 150.0, 250.0];
+        // Two items the gap test joined: each part keeps only its own.
+        let out = recover_merged_cell(
+            row(vec![7, 8], vec![(50.0, 110.0), (152.0, 160.0)]),
+            &tracks,
+        )
+        .unwrap();
+        assert_eq!(out[0].text_item_indices, vec![7]);
+        assert_eq!(out[1].text_item_indices, vec![8]);
+        assert_eq!(out[2].text_item_indices, vec![9]);
+        // One merged run across the track feeds both parts.
+        let out = recover_merged_cell(row(vec![7], vec![(50.0, 160.0)]), &tracks).unwrap();
+        assert_eq!(out[0].text_item_indices, vec![7]);
+        assert_eq!(out[1].text_item_indices, vec![7]);
+        // Without ranges, both parts keep every item.
+        let out = recover_merged_cell(row(vec![7, 8], Vec::new()), &tracks).unwrap();
+        assert_eq!(out[0].text_item_indices, vec![7, 8]);
+        assert_eq!(out[1].text_item_indices, vec![7, 8]);
+    }
+
+    #[test]
+    fn partition_items_loses_no_item_at_a_cut() {
+        let cell = TableCell {
+            start_x: 50.0,
+            end_x: 180.0,
+            text: "a b c".into(),
+            bold: false,
+            text_item_indices: vec![1, 2, 3],
+            item_x_ranges: vec![(50.0, 148.0), (149.5, 149.5), (150.0, 180.0)],
+        };
+        let parts = cell.partition_items(&[150.0]);
+        assert_eq!(parts[0].0, vec![1, 2]);
+        assert_eq!(parts[1].0, vec![3]);
+        // A run spread thinly over many parts (20% of it in each) stays with
+        // the part holding its centre. Each part has an item of its own, so
+        // the empty-part fallback cannot hide a loss.
+        let wide = TableCell {
+            text_item_indices: vec![7, 1, 2, 3, 4, 5],
+            item_x_ranges: vec![
+                (0.0, 100.0),
+                (5.0, 10.0),
+                (25.0, 30.0),
+                (45.0, 50.0),
+                (65.0, 70.0),
+                (85.0, 90.0),
+            ],
+            ..cell.clone()
+        };
+        let parts: Vec<Vec<usize>> = wide
+            .partition_items(&[20.0, 40.0, 60.0, 80.0])
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        assert_eq!(parts, vec![vec![1], vec![2], vec![7, 3], vec![4], vec![5]]);
     }
 
     #[test]
@@ -6800,12 +7441,16 @@ mod tests {
                 end_x: 260.0,
                 text: "MEMORYBANK 13.18 10.03".into(),
                 bold: false,
+                text_item_indices: vec![],
+                item_x_ranges: Vec::new(),
             },
             TableCell {
                 start_x: 350.0,
                 end_x: 380.0,
                 text: "7.61".into(),
                 bold: false,
+                text_item_indices: vec![],
+                item_x_ranges: Vec::new(),
             },
         ];
         let tracks = vec![50.0, 150.0, 250.0, 350.0];
@@ -6826,6 +7471,8 @@ mod tests {
             end_x: 200.0,
             text: "ABC-DEF-GHI".into(),
             bold: false,
+            text_item_indices: vec![],
+            item_x_ranges: Vec::new(),
         }];
         let tracks = vec![50.0, 150.0];
         assert!(recover_merged_cell(row, &tracks).is_none());
@@ -6995,6 +7642,152 @@ mod tests {
     #[test]
     fn escapes_pipe_inside_cell() {
         assert_eq!(escape_table_cell("a|b"), "a\\|b");
+    }
+
+    /// A white fill-only cell background: no border, no visible fill.
+    fn white_box(x: f32, y: f32, w: f32, h: f32) -> GraphicPrimitive {
+        GraphicPrimitive::Rect {
+            bbox: Rect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            fill: Some("ffffffff".into()),
+            stroke: None,
+        }
+    }
+
+    /// Ruled columns at `xs` from `top` to `bottom`, rules only at `rules`, and a white box
+    /// per cell per text row (rows `pitch` apart from `top`).
+    fn white_box_grid(
+        xs: &[f32],
+        top: f32,
+        bottom: f32,
+        rules: &[f32],
+        pitch: f32,
+    ) -> Vec<GraphicPrimitive> {
+        let mut g: Vec<GraphicPrimitive> = rules
+            .iter()
+            .map(|&y| stroke(xs[0], y, xs[xs.len() - 1], y, 0.5))
+            .collect();
+        g.extend(xs.iter().map(|&x| stroke(x, top, x, bottom, 0.5)));
+        let mut y = top;
+        while y + pitch <= bottom + 0.1 {
+            g.extend(
+                xs.windows(2)
+                    .map(|w| white_box(w[0], y, w[1] - w[0], pitch)),
+            );
+            y += pitch;
+        }
+        g
+    }
+
+    fn table_rows(runs: &[TableRun]) -> Vec<Vec<String>> {
+        assert_eq!(runs.len(), 1, "expected 1 ruled table, got {runs:?}");
+        match &runs[0].block {
+            Block::Table { header, rows } => header
+                .iter()
+                .chain(rows.iter())
+                .map(|r| r.iter().map(|c| c.text.clone()).collect())
+                .collect(),
+            other => panic!("expected Block::Table, got {other:?}"),
+        }
+    }
+
+    /// A timetable rules every few rows and draws each row as white cell boxes: the boxes'
+    /// edges are its row lines, so each run of times stays its own row.
+    #[test]
+    fn white_cell_boxes_split_record_rows_between_rules() {
+        let xs = [50.0, 150.0, 250.0, 350.0];
+        let mut graphics = white_box_grid(&xs, 100.0, 220.0, &[70.0, 100.0, 220.0], 30.0);
+        graphics.extend(xs.iter().map(|&x| stroke(x, 70.0, x, 100.0, 0.5)));
+        let header = ["South Ferry", "Chambers St", "Times Sq"];
+        let times = [
+            ["8:37", "8:42", "8:55"],
+            ["8:41", "8:46", "8:59"],
+            ["8:45", "8:50", "9:03"],
+            ["8:48", "8:53", "9:06"],
+        ];
+        let mut lines = vec![line_with_spans(
+            &[(header[0], 60.0), (header[1], 160.0), (header[2], 260.0)],
+            80.0,
+            10.0,
+        )];
+        lines.extend(times.iter().enumerate().map(|(i, row)| {
+            line_with_spans(
+                &[(row[0], 90.0), (row[1], 190.0), (row[2], 290.0)],
+                110.0 + 30.0 * i as f32,
+                10.0,
+            )
+        }));
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            612.0,
+            792.0,
+        ));
+        let mut expected = vec![header.map(String::from).to_vec()];
+        expected.extend(times.map(|r| r.map(String::from).to_vec()));
+        assert_eq!(rows, expected);
+    }
+
+    /// Word draws a white box behind every text line of a tall cell. Their edges fall between
+    /// the lines of one paragraph, so the cell stays one row.
+    #[test]
+    fn white_line_boxes_inside_a_wrapped_cell_stay_one_row() {
+        let xs = [50.0, 250.0, 450.0];
+        let mut graphics = white_box_grid(&xs, 130.0, 250.0, &[100.0, 130.0, 250.0], 30.0);
+        graphics.extend(xs.iter().map(|&x| stroke(x, 100.0, x, 130.0, 0.5)));
+        let left = [
+            "Strong brand recognition and",
+            "a loyal customer base across",
+            "every region where we sell",
+            "our flagship product line",
+        ];
+        let right = [
+            "Long supplier lead times and",
+            "a narrow product range that",
+            "leaves us exposed when one",
+            "category slows down",
+        ];
+        let mut lines = vec![line_with_spans(
+            &[("Strengths", 60.0), ("Weaknesses", 260.0)],
+            110.0,
+            10.0,
+        )];
+        lines.extend((0..4).map(|i| {
+            line_with_spans(
+                &[(left[i], 60.0), (right[i], 260.0)],
+                140.0 + 30.0 * i as f32,
+                10.0,
+            )
+        }));
+        let rows = table_rows(&detect_ruled_tables(
+            &lines,
+            &extract_rule_segments(&graphics),
+            612.0,
+            792.0,
+        ));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1], vec![left.join(" "), right.join(" ")]);
+    }
+
+    /// A column header turned 90 degrees can straddle a column rule in the projected frame:
+    /// its characters run down its box, not across it, so it is not cut there.
+    #[test]
+    fn rotated_span_is_not_split_at_rules() {
+        let span = TextItem {
+            text: "66 St Lincoln".into(),
+            x: 119.0,
+            width: 25.0,
+            height: 40.0,
+            rotation: 270.0,
+            ..Default::default()
+        };
+        let parts = split_span_at_rules(&span, &[132.6]);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, "66 St Lincoln");
     }
 
     #[test]
@@ -7200,6 +7993,7 @@ mod tests {
     fn merge_prefers_ruled_when_overlapping() {
         let ruled = vec![TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 5,
             end: 10,
             body_start: 5,
@@ -7211,6 +8005,7 @@ mod tests {
         }];
         let borderless = vec![TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 6,
             end: 11,
             body_start: 6,
@@ -7264,6 +8059,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7275,6 +8071,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 2,
             end: 5,
             body_start: 2,
@@ -7316,6 +8113,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7330,6 +8128,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 2,
             end: 5,
             body_start: 2,
@@ -7372,6 +8171,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7383,6 +8183,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 2,
             end: 4,
             body_start: 2,
@@ -7409,6 +8210,7 @@ mod tests {
             .collect();
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 10,
             body_start: 0,
@@ -7422,6 +8224,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 10,
             end: 13,
             body_start: 10,
@@ -7469,6 +8272,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7483,6 +8287,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 2,
             end: 4,
             body_start: 2,
@@ -7508,6 +8313,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7522,6 +8328,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 2,
             end: 3,
             body_start: 2,
@@ -7556,6 +8363,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7567,6 +8375,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 3,
             end: 5,
             body_start: 3,
@@ -7598,6 +8407,7 @@ mod tests {
         ];
         let a = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 0,
             end: 2,
             body_start: 0,
@@ -7612,6 +8422,7 @@ mod tests {
         };
         let b = TableRun {
             interstitials: Vec::new(),
+            item_indices: Vec::new(),
             start: 3,
             end: 6,
             body_start: 3,
@@ -7654,6 +8465,33 @@ mod tests {
         for l in ["Name:", "Term", "Rate", "Fee.", "AB.", "ab."] {
             assert!(!is_bullet_only(l), "{l:?} should not be a bullet marker");
         }
+    }
+
+    #[test]
+    fn description_list_split_hands_each_half_its_own_items() {
+        let mut lines = vec![
+            line_with_spans(&[("Name", 50.0), ("Alice Smith", 200.0)], 100.0, 10.0),
+            line_with_spans(&[("Role", 50.0), ("Engineer", 200.0)], 114.0, 10.0),
+            // One cell from two items: "Department" ends at x=100, the run
+            // after it crosses col 1 (x=200), so the row splits at col 1.
+            line_with_spans(
+                &[("Department", 50.0), ("Platform engineering group", 104.0)],
+                128.0,
+                10.0,
+            ),
+        ];
+        lines[0].span_item_indices = vec![0, 1];
+        lines[1].span_item_indices = vec![2, 3];
+        lines[2].span_item_indices = vec![4, 5];
+        let run = try_detect_description_list(&lines, 0).expect("description list");
+        let Block::Table { rows, .. } = &run.block else {
+            panic!("expected Block::Table");
+        };
+        let last = rows.last().unwrap();
+        assert_eq!(last[1].text, "group", "{rows:?}");
+        // "Department" stays left; the straddling run feeds both halves.
+        assert_eq!(last[0].text_item_indices, vec![4, 5]);
+        assert_eq!(last[1].text_item_indices, vec![5]);
     }
 
     #[test]
@@ -7935,6 +8773,7 @@ mod tests {
             end: 2,
             body_start: 0,
             bbox: None,
+            item_indices: Vec::new(),
             block: Block::Table { header: None, rows },
         };
         let whole = run(vec![
@@ -7962,11 +8801,268 @@ mod tests {
             end: 3,
             body_start: 0,
             bbox: None,
+            item_indices: Vec::new(),
             block: Block::Table {
                 header: Some(vec!["Model".into(), "Order No.".into()]),
                 rows: vec![vec!["50D".into(), "659249".into()]],
             },
         };
         assert_eq!(lines_left_out(&run, &lines), vec![2]);
+    }
+
+    fn grid_2x2() -> Vec<GraphicPrimitive> {
+        let mut graphics = Vec::new();
+        for y in [100.0_f32, 140.0, 180.0] {
+            graphics.push(stroke(50.0, y, 250.0, y, 0.5));
+        }
+        for x in [50.0_f32, 150.0, 250.0] {
+            graphics.push(stroke(x, 100.0, x, 180.0, 0.5));
+        }
+        graphics
+    }
+
+    #[test]
+    fn ruled_table_cells_carry_their_items() {
+        let mut lines = vec![
+            line_with_spans(&[("a", 90.0), ("b", 190.0)], 115.0, 10.0),
+            line_with_spans(&[("c", 90.0), ("d", 190.0)], 155.0, 10.0),
+        ];
+        lines[0].span_item_indices = vec![10, 11];
+        lines[1].span_item_indices = vec![12, 13];
+        let runs = detect_ruled_tables(&lines, &extract_rule_segments(&grid_2x2()), 612.0, 792.0);
+        assert_eq!(runs.len(), 1);
+        let Block::Table { rows, .. } = &runs[0].block else {
+            panic!("expected Block::Table");
+        };
+        assert_eq!(rows[0][0].text_item_indices, vec![10]);
+        assert_eq!(rows[0][1].text_item_indices, vec![11]);
+        assert_eq!(rows[1][0].text_item_indices, vec![12]);
+        assert_eq!(rows[1][1].text_item_indices, vec![13]);
+    }
+
+    #[test]
+    fn ruled_straddle_split_attributes_both_cells() {
+        // Row 1's single span crosses the column boundary at x=150, so both
+        // halves come from the same item.
+        let mut lines = vec![
+            line_with_spans(&[("a", 90.0), ("b", 190.0)], 115.0, 10.0),
+            line_with_spans(
+                &[("aaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbb", 55.0)],
+                155.0,
+                10.0,
+            ),
+        ];
+        lines[0].span_item_indices = vec![0, 1];
+        lines[1].span_item_indices = vec![2];
+        let runs = detect_ruled_tables(&lines, &extract_rule_segments(&grid_2x2()), 612.0, 792.0);
+        let Block::Table { rows, .. } = &runs[0].block else {
+            panic!("expected Block::Table");
+        };
+        assert!(!rows[1][0].text.is_empty() && !rows[1][1].text.is_empty());
+        assert_eq!(rows[1][0].text_item_indices, vec![2]);
+        assert_eq!(rows[1][1].text_item_indices, vec![2]);
+    }
+
+    #[test]
+    fn union_header_fold_carries_span_items() {
+        // A spanning group header replicates into both columns it covers.
+        let mut header =
+            line_with_spans(&[("Region", 50.0), ("GroupGroupGroup", 145.0)], 100.0, 20.0);
+        header.span_item_indices = vec![7, 8];
+        let mut body = line_with_spans(&[("x", 50.0), ("1", 150.0), ("2", 250.0)], 125.0, 10.0);
+        body.span_item_indices = vec![9, 10, 11];
+        let (start, header, _) = union_header_from_above(
+            &[header, body],
+            1,
+            0,
+            &[(50.0, 50.0), (150.0, 150.0), (250.0, 250.0)],
+            false,
+        )
+        .expect("header should absorb");
+        assert_eq!(start, 0);
+        assert_eq!(header[0].text_item_indices, vec![7]);
+        assert_eq!(header[1].text_item_indices, vec![8]);
+        assert_eq!(header[2].text_item_indices, vec![8]);
+    }
+
+    #[test]
+    fn union_header_fold_attributes_deduplicated_layers() {
+        // Two header layers repeat "Rated" from different items: the text
+        // folds to one, the items to both.
+        let mut top = line_with_spans(&[("Rated", 50.0), ("Voltage", 150.0)], 100.0, 10.0);
+        top.span_item_indices = vec![1, 2];
+        let mut bottom = line_with_spans(&[("Rated", 50.0), ("(VDC)", 150.0)], 115.0, 10.0);
+        bottom.span_item_indices = vec![3, 4];
+        let mut body = line_with_spans(&[("x", 50.0), ("1", 150.0)], 130.0, 10.0);
+        body.span_item_indices = vec![5, 6];
+        let (_, header, _) = union_header_from_above(
+            &[top, bottom, body],
+            2,
+            0,
+            &[(50.0, 50.0), (150.0, 150.0)],
+            false,
+        )
+        .expect("header should absorb");
+        assert_eq!(header[0].text, "Rated");
+        assert_eq!(header[0].text_item_indices, vec![1, 3]);
+        assert_eq!(header[1].text, "Voltage (VDC)");
+        assert_eq!(header[1].text_item_indices, vec![2, 4]);
+    }
+
+    #[test]
+    fn borderless_table_cells_carry_their_items() {
+        let mut lines = vec![
+            line_with_spans(
+                &[("Name", 50.0), ("Qty", 150.0), ("Cost", 250.0)],
+                100.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("Bolt", 50.0), ("12", 150.0), ("3.50", 250.0)],
+                115.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("Nut", 50.0), ("40", 150.0), ("1.25", 250.0)],
+                130.0,
+                10.0,
+            ),
+        ];
+        for (r, l) in lines.iter_mut().enumerate() {
+            l.span_item_indices = (r * 3..r * 3 + 3).collect();
+        }
+        let runs = detect_tables(&lines);
+        assert_eq!(runs.len(), 1, "expected 1 borderless table, got {runs:?}");
+        let Block::Table { header, rows } = &runs[0].block else {
+            panic!("expected Block::Table");
+        };
+        assert!(header.is_none());
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                assert_eq!(cell.text_item_indices, vec![r * 3 + c], "cell ({r},{c})");
+            }
+        }
+    }
+
+    /// Lines tagged with consecutive item indices, one per span.
+    fn tagged_lines(rows: &[(&[(&str, f32)], f32)]) -> Vec<ProjectedLine> {
+        let mut next = 0;
+        rows.iter()
+            .map(|(cells, y)| {
+                let mut l = line_with_spans(cells, *y, 10.0);
+                l.span_item_indices = (next..next + cells.len()).collect();
+                next += cells.len();
+                l
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_label_above_the_body_keeps_its_items() {
+        // "Productos primarios" is stepped over below the header, then folded
+        // into the first body row's label: its item goes with it.
+        let lines = tagged_lines(&[
+            (&[("Rubro", 50.0), ("2001", 150.0), ("2002", 250.0)], 100.0),
+            (&[("Productos primarios", 50.0)], 118.0),
+            (
+                &[("pesqueros", 50.0), ("663", 150.0), ("700", 250.0)],
+                136.0,
+            ),
+            (
+                &[("agricolas", 50.0), ("120", 150.0), ("130", 250.0)],
+                148.0,
+            ),
+            (&[("mineros", 50.0), ("10", 150.0), ("20", 250.0)], 160.0),
+        ]);
+        let runs = detect_tables(&lines);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(runs[0].interstitials.is_empty());
+        let Block::Table { rows, .. } = &runs[0].block else {
+            panic!("expected Block::Table");
+        };
+        assert_eq!(rows[0][0].text, "Productos primarios pesqueros");
+        assert_eq!(rows[0][0].text_item_indices, vec![3, 4]);
+    }
+
+    #[test]
+    fn buffered_leading_label_keeps_its_items() {
+        // "Exportaciones totales" is buffered as the leading half of the next
+        // row's label and prepended to it: its item goes with it.
+        let lines = tagged_lines(&[
+            (&[("Rubro", 50.0), ("2001", 150.0), ("2002", 250.0)], 100.0),
+            (
+                &[("agricolas", 50.0), ("120", 150.0), ("130", 250.0)],
+                112.0,
+            ),
+            (&[("Exportaciones totales", 50.0)], 124.0),
+            (
+                &[("pesqueras", 50.0), ("895", 150.0), ("900", 250.0)],
+                136.0,
+            ),
+            (&[("mineros", 50.0), ("10", 150.0), ("20", 250.0)], 148.0),
+        ]);
+        let runs = detect_tables(&lines);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let Block::Table { rows, .. } = &runs[0].block else {
+            panic!("expected Block::Table");
+        };
+        assert_eq!(rows[2][0].text, "Exportaciones totales pesqueras");
+        assert_eq!(rows[2][0].text_item_indices, vec![6, 7]);
+    }
+
+    #[test]
+    fn whole_line_cell_items_follow_reading_order() {
+        let mut l = line_with_spans(&[("עולם", 50.0), ("שלום", 100.0)], 100.0, 10.0);
+        l.rtl = true;
+        l.text = "שלום עולם".into();
+        l.span_item_indices = vec![4, 5];
+        assert_eq!(line_cell(&l).text_item_indices, vec![5, 4]);
+    }
+
+    #[test]
+    fn merged_span_split_attributes_each_cell() {
+        let l = line_with_spans(&[("aaaaaaaaaa bbbbbbbbbb", 50.0)], 100.0, 10.0);
+        let pieces = line_pieces(&l);
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].item_index, Some(0));
+        let cells = cells_from_pieces(&pieces, &[50.0, 150.0], true).expect("split should succeed");
+        assert_eq!(cells[0].text, "aaaaaaaaaa");
+        assert_eq!(cells[1].text, "bbbbbbbbbb");
+        assert_eq!(cells[0].text_item_indices, vec![0]);
+        assert_eq!(cells[1].text_item_indices, vec![0]);
+    }
+
+    #[test]
+    fn empty_track_cells_carry_no_items() {
+        let l = line_with_spans(&[("alpha", 50.0), ("beta", 150.0)], 100.0, 10.0);
+        let cells = cells_from_pieces(&line_pieces(&l), &[50.0, 150.0, 250.0], false)
+            .expect("bin should succeed");
+        assert_eq!(cells[0].text_item_indices, vec![0]);
+        assert_eq!(cells[1].text_item_indices, vec![1]);
+        assert!(cells[2].text.is_empty());
+        assert!(cells[2].text_item_indices.is_empty());
+    }
+
+    #[test]
+    fn split_cells_groups_items_with_their_cells() {
+        let l = line_with_spans(&[("a", 50.0), ("b", 58.0), ("c", 250.0)], 100.0, 10.0);
+        let cells = split_cells(&l);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].text_item_indices, vec![0, 1]);
+        assert_eq!(cells[1].text_item_indices, vec![2]);
+    }
+
+    #[test]
+    fn continuation_row_merge_folds_items() {
+        let mut r = rows(&[
+            &["Knowledge", "To understand the meaning of reducing"],
+            &["", "and how they connect"],
+        ]);
+        r[0][0].text_item_indices = vec![0];
+        r[0][1].text_item_indices = vec![1];
+        r[1][1].text_item_indices = vec![2];
+        merge_continuation_rows(&mut r);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0][1].text_item_indices, vec![1, 2]);
     }
 }
