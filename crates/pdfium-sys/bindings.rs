@@ -160,6 +160,11 @@ pub const FLATTEN_SUCCESS: u32 = 1;
 pub const FLATTEN_NOTHINGTODO: u32 = 2;
 pub const FLAT_NORMALDISPLAY: u32 = 0;
 pub const FLAT_PRINT: u32 = 1;
+pub const FPDF_INCREMENTAL: u32 = 1;
+pub const FPDF_NO_INCREMENTAL: u32 = 2;
+pub const FPDF_REMOVE_SECURITY_DEPRECATED: u32 = 3;
+pub const FPDF_REMOVE_SECURITY: u32 = 4;
+pub const FPDF_SUBSET_NEW_FONTS: u32 = 8;
 pub const FPDF_TEXT_RENDERMODE_FPDF_TEXTRENDERMODE_UNKNOWN: FPDF_TEXT_RENDERMODE = -1;
 pub const FPDF_TEXT_RENDERMODE_FPDF_TEXTRENDERMODE_FILL: FPDF_TEXT_RENDERMODE = 0;
 pub const FPDF_TEXT_RENDERMODE_FPDF_TEXTRENDERMODE_STROKE: FPDF_TEXT_RENDERMODE = 1;
@@ -449,6 +454,7 @@ pub struct FPDF_LIBRARY_CONFIG_ {
     pub m_RendererType: FPDF_RENDERER_TYPE,
     pub m_FontLibraryType: FPDF_FONT_BACKEND_TYPE,
     pub m_BrotliEnabled: FPDF_BOOL,
+    pub m_IsolatePerDocument: FPDF_BOOL,
 }
 impl Default for FPDF_LIBRARY_CONFIG_ {
     fn default() -> Self {
@@ -1528,6 +1534,18 @@ unsafe extern "C" {
     ) -> FPDF_BOOL;
 }
 unsafe extern "C" {
+    pub fn FPDFPageObj_GetRenderedStrokePattern(
+        document: FPDF_DOCUMENT,
+        page_object: FPDF_PAGEOBJECT,
+    ) -> FPDF_BITMAP;
+}
+unsafe extern "C" {
+    pub fn FPDFPageObj_GetRenderedFillPattern(
+        document: FPDF_DOCUMENT,
+        page_object: FPDF_PAGEOBJECT,
+    ) -> FPDF_BITMAP;
+}
+unsafe extern "C" {
     pub fn FPDFPath_CountSegments(path: FPDF_PAGEOBJECT) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
@@ -1772,6 +1790,25 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn FPDFFont_GetCharGlyphIndex(font: FPDF_FONT, char_code: u32) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct FPDF_GLYPH_LP_ {
+    pub char_code: ::std::os::raw::c_uint,
+    pub x: f32,
+    pub y: f32,
+}
+pub type FPDF_GLYPH_LP = FPDF_GLYPH_LP_;
+unsafe extern "C" {
+    pub fn FPDFTextObj_CountGlyphs(text_object: FPDF_PAGEOBJECT) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn FPDFTextObj_GetGlyphs(
+        text_object: FPDF_PAGEOBJECT,
+        start_index: ::std::os::raw::c_int,
+        count: ::std::os::raw::c_int,
+        buffer: *mut FPDF_GLYPH_LP,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn FPDFGlyphPath_CountGlyphSegments(glyphpath: FPDF_GLYPHPATH) -> ::std::os::raw::c_int;
 }
@@ -1837,6 +1874,9 @@ unsafe extern "C" {
         G: *mut f32,
         B: *mut f32,
     ) -> FPDF_BOOL;
+}
+unsafe extern "C" {
+    pub fn FPDFBookmark_GetStyle(bookmark: FPDF_BOOKMARK) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn FPDFAction_GetType(action: FPDF_ACTION) -> ::std::os::raw::c_ulong;
@@ -3014,6 +3054,13 @@ unsafe extern "C" {
     ) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
+    pub fn FPDF_StructElement_GetRawType(
+        struct_element: FPDF_STRUCTELEMENT,
+        buffer: *mut FPDF_WCHAR,
+        buflen: usize,
+    ) -> ::std::os::raw::c_ulong;
+}
+unsafe extern "C" {
     pub fn FPDF_StructElement_GetType(
         struct_element: FPDF_STRUCTELEMENT,
         buffer: *mut ::std::os::raw::c_void,
@@ -3312,5 +3359,67 @@ unsafe extern "C" {
         page_indices: *const ::std::os::raw::c_int,
         length: ::std::os::raw::c_ulong,
         index: ::std::os::raw::c_int,
+    ) -> FPDF_BOOL;
+}
+unsafe extern "C" {
+    pub fn FPDF_ImportPages(
+        dest_doc: FPDF_DOCUMENT,
+        src_doc: FPDF_DOCUMENT,
+        pagerange: FPDF_BYTESTRING,
+        index: ::std::os::raw::c_int,
+    ) -> FPDF_BOOL;
+}
+unsafe extern "C" {
+    pub fn FPDF_ImportNPagesToOne(
+        src_doc: FPDF_DOCUMENT,
+        output_width: f32,
+        output_height: f32,
+        num_pages_on_x_axis: usize,
+        num_pages_on_y_axis: usize,
+    ) -> FPDF_DOCUMENT;
+}
+unsafe extern "C" {
+    pub fn FPDF_NewXObjectFromPage(
+        dest_doc: FPDF_DOCUMENT,
+        src_doc: FPDF_DOCUMENT,
+        src_page_index: ::std::os::raw::c_int,
+    ) -> FPDF_XOBJECT;
+}
+unsafe extern "C" {
+    pub fn FPDF_CloseXObject(xobject: FPDF_XOBJECT);
+}
+unsafe extern "C" {
+    pub fn FPDF_NewFormObjectFromXObject(xobject: FPDF_XOBJECT) -> FPDF_PAGEOBJECT;
+}
+unsafe extern "C" {
+    pub fn FPDF_CopyViewerPreferences(dest_doc: FPDF_DOCUMENT, src_doc: FPDF_DOCUMENT)
+        -> FPDF_BOOL;
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct FPDF_FILEWRITE_ {
+    pub version: ::std::os::raw::c_int,
+    pub WriteBlock: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut FPDF_FILEWRITE_,
+            data: *const ::std::os::raw::c_void,
+            size: ::std::os::raw::c_ulong,
+        ) -> ::std::os::raw::c_int,
+    >,
+}
+pub type FPDF_FILEWRITE = FPDF_FILEWRITE_;
+unsafe extern "C" {
+    pub fn FPDF_SaveAsCopy(
+        document: FPDF_DOCUMENT,
+        file_write: *mut FPDF_FILEWRITE,
+        flags: FPDF_DWORD,
+    ) -> FPDF_BOOL;
+}
+unsafe extern "C" {
+    pub fn FPDF_SaveWithVersion(
+        document: FPDF_DOCUMENT,
+        file_write: *mut FPDF_FILEWRITE,
+        flags: FPDF_DWORD,
+        file_version: ::std::os::raw::c_int,
     ) -> FPDF_BOOL;
 }

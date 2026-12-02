@@ -65,7 +65,7 @@ napi-rs installation is unnecessary.
 
 Native builds also need a C/C++ compiler and linker. On Windows, install the
 Visual Studio **Desktop development with C++** workload. The default Tesseract
-feature also requires [CMake](https://docs.rs/crate/tesseract-rs/0.2.0#system-requirements).
+feature also requires [CMake](https://docs.rs/crate/tesseract-rs/0.5.1#system-requirements).
 CI installs `libtesseract-dev` and
 `libleptonica-dev` on Ubuntu, and `tesseract` and `leptonica` through Homebrew
 on macOS. The Node build also calls a Bash script; make sure Bash is available
@@ -219,6 +219,7 @@ When you submit a PR, a number of CICD checks will run. Among these, your code w
 - Update documentation if needed
 - Add tests for new functionality
 - For parsing issues, include a test document if possible
+- Approved PRs merge through a merge queue, which re-runs CI on the PR combined with the PRs queued ahead of it, so there is no need to rebase onto `main` before merging
 
 ## Reporting Issues
 
