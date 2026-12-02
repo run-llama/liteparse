@@ -9,8 +9,9 @@ set -eux
 #     specs define _FORTIFY_SOURCE=2. tesseract's C++ then references glibc
 #     fortify wrappers (__printf_chk, __fprintf_chk, ...) that don't exist in
 #     musl libc, so linking fails.
-#   - tesseract-rs hard-codes clang++ + libc++ for its CMake build, so we want
-#     the real Alpine clang/libc++ toolchain, not a musl-cross-gcc.
+#   - We build Tesseract's C++ with clang++ + libc++ (the CXX/CXXFLAGS/CXXSTDLIB
+#     exports below; tesseract-rs chose that by itself on musl up to 0.4), so we
+#     want the real Alpine clang/libc++ toolchain, not a musl-cross-gcc.
 #   - tesseract-rs's build-deps (reqwest → native-tls → openssl-sys) get
 #     compiled for the host. In the musllinux_1_2 cross container the host
 #     openssl install is half-broken; native Alpine clang against system
@@ -36,6 +37,12 @@ pip install --upgrade pip maturin
 
 # cdylib MUST be dynamically linked against libc.
 export RUSTFLAGS="-C target-feature=-crt-static"
+
+# Build Tesseract's C++ with clang++ and libc++, as before tesseract-rs 0.5.
+# Without these it would use g++ and libstdc++.
+export CXX=clang++
+export CXXFLAGS=-stdlib=libc++
+export CXXSTDLIB=c++
 
 cd packages/python
 rm -rf dist

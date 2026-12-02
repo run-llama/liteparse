@@ -123,7 +123,7 @@ flowchart LR
 With its optional models (`lit models pull ocria-nano`), LiteParse runs a full OCR and table/layout
 pipeline on CPU on pages that need it. 
 
-The following numbers are from the [OCRia-nano-1 technical report](https://www.llamaindex.ai/ocria/ocria-nano-1-report.pdf):
+The following numbers are from the [OCRia-nano-1 technical report](https://arxiv.org/abs/2611.38018):
 
 | System (CPU) | ParseBench-2 | OmniParseBench | ParseBench-1 | olmOCR-bench | BHL CER ↓ | pages/s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -672,7 +672,7 @@ LiteParse(ocr_backend="ocria-nano").parse("scan.pdf")
 
 ```typescript
 import { LiteParse, models } from "@llamaindex/liteparse";
-models.pull("ocria-nano");
+await models.pull("ocria-nano");
 await new LiteParse({ ocrBackend: "ocria-nano" }).parse("scan.pdf");
 ```
 

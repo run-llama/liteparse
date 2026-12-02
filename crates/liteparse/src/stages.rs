@@ -72,14 +72,15 @@ pub use pdfium::{Document, Library};
 
 // ── Open ───────────────────────────────────────────────────────────────
 
-/// Open `input` and apply per-page orientation corrections.
+/// Open `input` and apply per-page orientation corrections. The document
+/// borrows `input`.
 ///
 /// `/Rotate` rewrites live in the open document only, so every reopen of the
 /// same input (extraction, OCR rounds, screenshots) must go through this
 /// function with the same `corrections` to see the same page geometry.
 pub fn open<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
     corrections: &[PageOrientationCorrection],
 ) -> Result<Document<'lib>, LiteParseError> {
@@ -276,6 +277,14 @@ impl OcrWindow {
     pub fn new(engine: Arc<dyn OcrEngine>, language: &str, num_workers: usize) -> Self {
         Self {
             inner: ocr_merge::OcrTaskPool::new(engine, language, num_workers),
+        }
+    }
+
+    /// Ask the engine to read large pages of dense small text in overlapping tiles
+    /// (`LiteParseConfig::ocr_tiling`). Off by default.
+    pub fn with_tiling(self, on: bool) -> Self {
+        Self {
+            inner: self.inner.with_tiling(on),
         }
     }
 
