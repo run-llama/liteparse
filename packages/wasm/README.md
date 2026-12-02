@@ -31,6 +31,20 @@ console.log(result.text);          // full document text
 console.log(result.pages[0]);      // per-page items with bboxes
 ```
 
+### Images
+
+`parse`, `isComplex` and `openBatchSession` also take image bytes: PNG, JPEG,
+TIFF, WebP, BMP, GIF and SVG. An image is read as a one-page document, its
+page sized from the image's DPI metadata (150 dpi when it has none). The format
+is detected from the bytes, so no file name or MIME type is needed. An image has
+no text layer, so its text comes from OCR (`ocrEnabled: true` with an
+`ocrEngine`, or [OCRia-nano-1](#built-in-ocr-ocria-nano-1)).
+
+```ts
+const png = new Uint8Array(await (await fetch("/scan.png")).arrayBuffer());
+const result = await parser.parse(png);
+```
+
 ## Document complexity
 
 Before committing to a full parse, check whether a document needs OCR or heavier
@@ -121,6 +135,64 @@ A failed `recognize` call only affects its own page. For recognition failures,
 failed and at least one failed page had little native text. Other parsing or
 callback errors can also reject parsing. If parsing fails, OCR calls that have
 already started can continue.
+
+### Built-in OCR: OCRia-nano-1
+
+OCRia-nano-1, LiteParse's own OCR models, also runs inside the WASM build: the
+same detector, script router and recognizers as the native CLI, executed in
+WebAssembly (no server, no ONNX Runtime). Optionally it also runs LayoutNet,
+LiteParse's learned table and layout model. The models are downloaded on first
+use; load them once and share the handle. See the [OCRia-nano-1 guide](https://developers.llamaindex.ai/liteparse/guides/ocria-nano/) and the
+[model card](https://huggingface.co/llamaindex/OCRia-nano-1).
+
+```ts
+import init, { LiteParse, OcriaNano } from "@llamaindex/liteparse-wasm";
+await init();
+
+// Downloads this release's model files from Hugging Face and checks their sha256.
+const ocria = await OcriaNano.fromUrl();
+
+const parser = LiteParse.withOcriaNano({ ocrEnabled: true, outputFormat: "markdown" }, ocria);
+const result = await parser.parse(pdfBytes);
+```
+
+`fromUrl` options:
+
+| Option | Default | |
+| --- | --- | --- |
+| `baseUrl` | this release on Hugging Face | where the files are (`<baseUrl>/<file>`), e.g. your own CDN |
+| `scripts` | all | recognizers to download: `"latin"` (always), `"cjk"`, `"rtl"`, `"world"`; lines routed to a missing one are read by the Latin model |
+| `layout` | `true` | download LayoutNet (learned tables / layout) |
+| `verify` | `true` | check each file's size and sha256 against the release |
+
+```ts
+// smallest setup: Latin OCR only, from your own host (1.5 MB of models)
+const ocria = await OcriaNano.fromUrl({ baseUrl: "https://cdn.example.com/ocria-nano", scripts: ["latin"], layout: false });
+```
+
+To cache or bundle the files yourself, pass their bytes to `OcriaNano.load`
+instead: `OcriaNano.load({ det, detMeta, router, recLatin: { onnx, charset },
+recCjk, recRtl, recWorld, tablenet })`, each a `Uint8Array` of the file of that
+name in the model repository (`det.onnx`, `det.meta.json`, `router.onnx`,
+`rec_latin.onnx` + `rec_latin.charset.json`, ..., `tablenet.bin`).
+
+| Files | Size |
+| --- | --- |
+| Detector + router + Latin recognizer (`det`, `router`, `rec_latin`) | 1.5 MB |
+| All four recognizers (+ `rec_cjk`, `rec_rtl`, `rec_world`) | 13 MB |
+| LayoutNet (`tablenet.bin`) | 17 MB |
+
+Notes:
+
+- The OCRia-nano-1 models are licensed separately from LiteParse (see the
+  `LICENSE` in the model repository); using them is opt-in.
+- Output matches the native CLI on clean pages. On very noisy scans a few
+  characters can differ: the Latin recognizer is int8-quantized, and WASM
+  evaluates it with slightly different rounding than ONNX Runtime does natively.
+- OCR runs on one thread: about 1-4 s per scanned page on a laptop, versus
+  0.3-0.6 s natively with all cores. Pages with a text layer are not OCR'd.
+- The build uses WebAssembly SIMD, available in all current browsers, Node 16.4+,
+  Deno and Cloudflare Workers.
 
 ### Receive OCR pages before parsing ends
 
