@@ -190,6 +190,10 @@ pub struct LiteParse {
     /// mechanism for plugging an OCR engine in environments without the
     /// built-ins (e.g. WASM, where the JS side supplies a callback engine).
     ocr_engine_override: Option<std::sync::Arc<dyn OcrEngine>>,
+    /// Optional caller-provided learned table / layout model (LayoutNet). When set, it is used
+    /// instead of loading `config.table_model` from disk (e.g. WASM, where the JS side supplies
+    /// the weights as bytes).
+    table_net_override: Option<&'static crate::table_model::net::TableNet>,
     /// Optional caller-provided glyph recovery hook. When set, it is consulted
     /// as a last resort for buggy/obfuscated-font glyphs that liteparse's
     /// built-in cmap/AGL recovery could not decode. The published package ships
@@ -247,6 +251,7 @@ impl LiteParse {
         Self {
             config,
             ocr_engine_override: None,
+            table_net_override: None,
             glyph_resolver: default_glyph_resolver(),
         }
     }
@@ -255,6 +260,13 @@ impl LiteParse {
     /// `ocr_server_url` / built-in Tesseract availability.
     pub fn with_ocr_engine(mut self, engine: std::sync::Arc<dyn OcrEngine>) -> Self {
         self.ocr_engine_override = Some(engine);
+        self
+    }
+
+    /// Use this learned table / layout model (see [`crate::table_model::load_bytes`]) instead
+    /// of loading `config.table_model` from disk.
+    pub fn with_table_net(mut self, net: &'static crate::table_model::net::TableNet) -> Self {
+        self.table_net_override = Some(net);
         self
     }
 
@@ -288,7 +300,7 @@ impl LiteParse {
     fn open_document<'lib>(
         &self,
         lib: &'lib Library,
-        input: &PdfInput,
+        input: &'lib PdfInput,
         password: Option<&str>,
     ) -> Result<pdfium::Document<'lib>, LiteParseError> {
         stages::open(
@@ -364,7 +376,7 @@ impl LiteParse {
             // `parse()` uses `OcrWindow::render_next`, which limits rendering
             // by free slots and ignores this field.
             max_rasters: self.config.num_workers.max(1),
-            dpi: self.config.dpi,
+            dpi: self.config.effective_dpi(),
             page_images: self.config.ocr_page_images.clone(),
             max_long_edge: None,
             grayscale,
@@ -382,7 +394,7 @@ impl LiteParse {
     /// `config.continue_on_page_error`; `screenshot()` is always fail-fast.
     pub fn screenshot_options(&self, continue_on_page_error: bool) -> stages::ScreenshotOptions {
         stages::ScreenshotOptions {
-            dpi: self.config.dpi,
+            dpi: self.config.effective_dpi(),
             detect_rects: self.config.detect_screenshot_rects,
             render_form_fields: self.config.render_form_fields,
             continue_on_page_error,
@@ -404,6 +416,17 @@ impl LiteParse {
             crop_box: self.config.crop_box.as_ref(),
             skip_diagonal_text: self.config.skip_diagonal_text,
         }
+    }
+
+    /// The layout model (LayoutNet) a parse would run: the one given to
+    /// [`Self::with_table_net`], else `config.table_model`, else (with the
+    /// OCRia-nano backend) the installed package's. Loaded once per process.
+    pub fn layout_model(&self) -> Option<&'static crate::table_model::net::TableNet> {
+        self.table_net_override.or_else(|| {
+            self.config
+                .effective_table_model()
+                .and_then(|p| stages::load_layout_model(std::path::Path::new(&p)))
+        })
     }
 
     /// The OCR engine a parse would use: the override when set, else the
@@ -429,6 +452,15 @@ impl LiteParse {
                         ..Default::default()
                     }),
                 )));
+            }
+            if self.config.effective_ocr_backend() == crate::config::OcrBackend::OcriaNano {
+                #[cfg(feature = "ocria-nano")]
+                return crate::ocr::ocria::lazy_engine()
+                    .map(|e| Some(e as std::sync::Arc<dyn OcrEngine>));
+                #[cfg(not(feature = "ocria-nano"))]
+                return Err(
+                    "this build has no ocria-nano OCR backend (the `ocria-nano` feature)".into(),
+                );
             }
             #[cfg(feature = "tesseract")]
             {
@@ -681,6 +713,8 @@ impl LiteParse {
         // grayscale buffer (cheaper, for engines that binarize internally) or RGB.
         let ocr_engine = self.ocr_engine()?;
         let ocr_grayscale = ocr_engine.as_ref().is_some_and(|e| e.prefers_grayscale());
+        // The learned table model (weights loaded once per process).
+        let table_net = self.layout_model();
 
         #[allow(unused_mut)] // mutated only by the native image-output writer
         let (
@@ -699,6 +733,8 @@ impl LiteParse {
             xfa_packets,
             ocr_render_options,
             repaired_input,
+            mut table_inputs,
+            defer_table_inputs,
         ) = {
             let lib = Library::init();
             #[cfg(not(target_arch = "wasm32"))]
@@ -765,6 +801,13 @@ impl LiteParse {
                 .then(|| self.open_document(&lib, document_input, password))
                 .transpose()?;
             let analysis_document = pristine_document.as_ref().unwrap_or(&document);
+            // With OCR on, the table inputs' page renders (nearly all of their cost) are made
+            // inside the OCR loop instead, overlapping recognition, from the document each round
+            // reopens. A reopened document renders the same only when extraction flattened
+            // nothing. The units still come from this document: PDFium reports slightly
+            // different character boxes on a page extraction has run on.
+            let defer_table_inputs =
+                table_net.is_some() && ocr_engine.is_some() && !extracted.flattened_form_widgets;
             let stages::ExtractedPages {
                 pages,
                 page_errors,
@@ -806,6 +849,22 @@ impl LiteParse {
             } else {
                 Vec::new()
             };
+            // Learned table model: units and ruling lines need the open page (PDFium isn't
+            // thread-safe), so they are built here and joined with projection signals later.
+            let t_tin = web_time::Instant::now();
+            let mut table_inputs = Vec::new();
+            if let Some(net) = table_net {
+                table_inputs =
+                    stages::layout_inputs(analysis_document, &pages, net, !defer_table_inputs);
+            }
+            if !table_inputs.is_empty() {
+                log(&format!(
+                    "[liteparse] table inputs: {:.1}ms",
+                    t_tin.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+            // Close the documents before handing out the input they read from.
+            drop((pristine_document, document));
             #[cfg(target_arch = "wasm32")]
             let repaired_input: Option<crate::types::PdfInput> = None;
             // `lib` is dropped here, releasing the PDFium lock.
@@ -825,6 +884,8 @@ impl LiteParse {
                 xfa_packets,
                 ocr_render_options,
                 repaired_input,
+                table_inputs,
+                defer_table_inputs,
             )
         };
         let mut pages = pages;
@@ -837,7 +898,12 @@ impl LiteParse {
             let ocr_input = repaired_input.as_ref().unwrap_or(validated_input);
             let mut scan_start = 0usize;
             let mut ocr_tasks =
-                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers);
+                stages::OcrWindow::new(engine, &self.config.ocr_language, self.config.num_workers)
+                    .with_tiling(self.config.ocr_tiling);
+            // Deferred table-input renders: inputs before `table_next` have theirs.
+            let deferred_net = table_net.filter(|_| defer_table_inputs);
+            let mut table_next = 0usize;
+            let mut t_tin = std::time::Duration::ZERO;
             #[cfg(target_arch = "wasm32")]
             let mut preview_merge = on_ocr_page.map(|_| {
                 let indices: std::collections::HashMap<_, _> = pages
@@ -898,6 +964,33 @@ impl LiteParse {
                 }
 
                 if scan_start >= pages.len() || ocr_tasks.available_capacity() == 0 {
+                    // About to wait on recognition: first render the table inputs of the pages
+                    // the OCR scan has passed, while the recognitions run.
+                    let passed = scan_start
+                        .checked_sub(1)
+                        .map_or(0, |i| pages[i].page_number);
+                    let upto = table_next
+                        + table_inputs[table_next..]
+                            .iter()
+                            .take_while(|(n, _)| *n <= passed)
+                            .count();
+                    if let Some(net) = deferred_net
+                        && table_next < upto
+                    {
+                        let t = web_time::Instant::now();
+                        {
+                            let lib = Library::init();
+                            let document = self.open_document(&lib, ocr_input, password)?;
+                            stages::attach_layout_renders(
+                                &document,
+                                &mut table_inputs[table_next..upto],
+                                net,
+                            );
+                        }
+                        table_next = upto;
+                        t_tin += t.elapsed();
+                        continue;
+                    }
                     if !ocr_tasks.complete_one().await {
                         break;
                     }
@@ -916,6 +1009,12 @@ impl LiteParse {
                 for raster in rendered {
                     ocr_tasks.submit(raster).await;
                 }
+            }
+            if deferred_net.is_some() && !table_inputs.is_empty() {
+                log(&format!(
+                    "[liteparse] table renders: {:.1}ms (during OCR)",
+                    t_tin.as_secs_f64() * 1000.0
+                ));
             }
 
             // Merge once, after every page has been recognized:
@@ -945,7 +1044,12 @@ impl LiteParse {
         // crop region, and before projection so filtered items never surface.
         stages::apply_content_filters(&mut pages, &self.content_filters());
 
-        // Grid projection
+        stages::mark_ocr_layout_inputs(&pages, &mut table_inputs);
+
+        // Grid projection (keeping per-item projection signals for the table model)
+        if !table_inputs.is_empty() {
+            crate::projection::collect_signals(true);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let mut parsed_pages = self.project(pages);
         #[cfg(target_arch = "wasm32")]
@@ -963,6 +1067,25 @@ impl LiteParse {
                 })
                 .collect::<Vec<_>>()
         };
+        if !table_inputs.is_empty() {
+            crate::projection::collect_signals(false);
+            let signals = crate::projection::take_signals();
+            let t_tm = web_time::Instant::now();
+            if let Some(net) = table_net {
+                stages::run_layout_model(
+                    net,
+                    &mut parsed_pages,
+                    &table_inputs,
+                    &signals,
+                    self.config.num_workers,
+                );
+            }
+            log(&format!(
+                "[liteparse] table model: {:.1}ms over {} pages",
+                t_tm.elapsed().as_secs_f64() * 1000.0,
+                table_inputs.len()
+            ));
+        }
 
         // Attach per-page complexity signals, including the layout signals
         // that need the projected page (same as `is_complex()` reports).
@@ -1438,6 +1561,7 @@ mod tests {
             polygon: Some(quad(100.0, y, 0.0, 800.0)),
             rotation: None,
             words,
+            faint: false,
         };
         let measured = vec![
             OcrWord {
@@ -1749,6 +1873,9 @@ mod tests {
             vector_graphics: None,
             figures: vec![],
             projected_item_frames: vec![],
+            model_tables: Vec::new(),
+            model_classes: Vec::new(),
+            model_blocks: Vec::new(),
             struct_nodes: vec![],
             image_refs: vec![],
             complexity: None,
