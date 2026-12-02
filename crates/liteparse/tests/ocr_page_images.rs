@@ -84,6 +84,7 @@ impl OcrEngine for PixelOcr {
                     polygon: None,
                     words: Vec::new(),
                     rotation: None,
+                    faint: false,
                 },
                 OcrResult {
                     text: "DROP".into(),
@@ -92,6 +93,7 @@ impl OcrEngine for PixelOcr {
                     polygon: None,
                     words: Vec::new(),
                     rotation: None,
+                    faint: false,
                 },
             ])
         })
@@ -102,7 +104,7 @@ fn config(images: HashMap<u32, String>) -> LiteParseConfig {
     LiteParseConfig {
         ocr_enabled: true,
         quiet: true,
-        dpi: 72.0,
+        dpi: Some(72.0),
         emit_word_boxes: true,
         ocr_page_images: images,
         ..Default::default()
@@ -126,7 +128,7 @@ async fn legacy_rgb_and_grayscale_engines_receive_selected_images_in_page_coordi
     });
     // Zero DPI makes any discarded PDF render fail. These engines implement
     // only the existing raw-pixel method, including its grayscale preference.
-    cfg.dpi = 0.0;
+    cfg.dpi = Some(0.0);
     for grayscale in [false, true] {
         let result = LiteParse::new(cfg.clone())
             .with_ocr_engine(Arc::new(PixelOcr { grayscale }))
@@ -164,7 +166,8 @@ fn inferred_dpi_allows_raster_rounding_but_rejects_stretched_or_empty_images() {
     let dir = tempfile::tempdir().unwrap();
     let source = image(dir.path(), "rounded.png", 73, 145, [37, 37, 37]);
     let lib = Library::init();
-    let document = stages::open(&lib, &blank_pdf(), None, &[]).unwrap();
+    let input = blank_pdf();
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(&document, &stages::ExtractRequest::default())
         .unwrap()
         .pages;
@@ -195,13 +198,8 @@ fn inferred_dpi_allows_raster_rounding_but_rejects_stretched_or_empty_images() {
 #[test]
 fn encoded_images_stay_decoded_when_native_text_must_be_masked() {
     let lib = Library::init();
-    let document = stages::open(
-        &lib,
-        &PdfInput::Path("../../integration_tests_data/sample.pdf".into()),
-        None,
-        &[],
-    )
-    .unwrap();
+    let input = PdfInput::Path("../../integration_tests_data/sample.pdf".into());
+    let document = stages::open(&lib, &input, None, &[]).unwrap();
     let pages = stages::extract(
         &document,
         &stages::ExtractRequest {
@@ -345,6 +343,7 @@ async fn http_ocr_preserves_original_jpeg_png_bytes_and_content_types() {
                         ("return_word_boxes".into(), "true".into()),
                     ]
                     .into(),
+                    tiling: false,
                 },
             )
             .await
