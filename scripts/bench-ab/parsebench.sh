@@ -102,7 +102,10 @@ run() {
   # the harness exits non-zero when any case fails; the failed cases still score 0, as upstream
   (cd "$HARNESS" && LITEPARSE_BIN=$lit uv run --frozen parse-bench run "$pipe" --dataset parsebench-2 \
     --input_dir "$DATA" --output_dir "$work" --group "$subsets" -m "${AB_CONCURRENCY:-4}" \
-    --open_report False) > "$out/harness.log" 2>&1 || echo "parse-bench exited $? (see harness.log)" >&2
+    --open_report False) > "$out/harness.log" 2>&1 || {
+    echo "parse-bench exited $?; the end of harness.log:" >&2
+    tail -40 "$out/harness.log" >&2
+  }
   python3 "$HERE/combine_parsebench.py" collect "$work/parsebench-2" "$pipe" "$out" "$mode" "$shard" "$subsets"
   [ -n "${AB_KEEP_WORK:-}" ] || rm -rf "$work"
 }
