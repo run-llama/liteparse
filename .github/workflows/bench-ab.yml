@@ -33,7 +33,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  AB_CACHE: ${{ github.workspace }}/../ab-cache
+  # outside the checkout, and absolute: actions/cache rejects a path with '..' (with only a warning)
+  AB_CACHE: /home/runner/ab-cache
 
 jobs:
   plan:
