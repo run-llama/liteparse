@@ -3401,6 +3401,7 @@ fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
                 // page (and whole-document signals) to run.
                 blocks: None,
                 ocr_deskew: page.ocr_deskew,
+                auto_upright_turns: page.auto_upright_turns,
             }
         })
         .collect()
@@ -6007,6 +6008,7 @@ mod tests {
     fn project_to_grid_handles_text_sparse_zero_width_items() {
         let page = Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6067,6 +6069,7 @@ mod tests {
         // at the end of the line ("with Kong Hong").
         let page = Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 595.276,
@@ -6733,6 +6736,7 @@ mod tests {
     fn project_pages_to_grid_handles_page_with_no_text_items() {
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6760,6 +6764,7 @@ mod tests {
         let y = 50.25;
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6813,6 +6818,7 @@ mod tests {
         let y = 50.25;
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6874,6 +6880,7 @@ mod tests {
     fn project_pages_to_grid_unions_original_bbox_when_continuous_items_merge() {
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6926,6 +6933,7 @@ mod tests {
             page_width: 612.0,
             page_height: 792.0,
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_label: None,
             content_bounds: None,
             text_items: Vec::new(),
@@ -7303,6 +7311,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         };
         let page = project_pages_to_grid(vec![page]).remove(0);
         let mut seen = Vec::new();
