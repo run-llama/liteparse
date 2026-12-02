@@ -22,7 +22,9 @@ on:
     types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
-    paths: ["crates/liteparse/src/**"]
+    # the bench's own files too: caches a PR run saves are scoped to that PR, so main is what makes
+    # the datasets, equation renders and baseline shared (and a bench change re-keys them)
+    paths: ["crates/liteparse/src/**", ".github/workflows/bench-ab.yml", "scripts/bench-ab/**"]
 
 permissions:
   contents: read
