@@ -17,7 +17,8 @@ name: Bench A/B
 on:
   pull_request:
     branches: [main]
-    paths: ["crates/liteparse/src/**"]
+    # the bench's own files too: a PR that changes only them is an A/A run of the whole pipeline
+    paths: ["crates/liteparse/src/**", ".github/workflows/bench-ab.yml", "scripts/bench-ab/**"]
     types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
@@ -156,18 +157,60 @@ jobs:
         if: steps.skip.outputs.skip != 'true'
         run: |
           cargo build --release -p liteparse --bin lit
-          mkdir -p dist && cp target/release/lit dist/lit
+          # lit loads PDFium at run time and looks next to its own executable
+          mkdir -p dist && cp target/release/lit target/release/deps/libpdfium.so dist/
           dist/lit --version
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.skip.outputs.skip != 'true'
         with:
           name: lit-${{ matrix.side }}
-          path: dist/lit
+          path: dist
           retention-days: 3
 
+  # One download per dataset, cached for the bench and latency jobs: a download per shard got the
+  # anonymous Hugging Face API rate-limited (429)
+  data:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        bench: [parsebench, opb, olmocr]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+
+      - name: Cache key
+        id: key
+        env:
+          HASH: ${{ hashFiles(format('scripts/bench-ab/{0}.sh', matrix.bench)) }}
+        run: echo "key=bench-ab-data-${{ matrix.bench }}-$HASH" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: hit
+        with:
+          path: ${{ env.AB_CACHE }}/${{ matrix.bench }}
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.hit.outputs.cache-hit != 'true'
+
+      - name: Set up ${{ matrix.bench }}
+        if: steps.hit.outputs.cache-hit != 'true'
+        run: scripts/bench-ab/${{ matrix.bench }}.sh setup
+
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.hit.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.AB_CACHE }}/${{ matrix.bench }}
+          key: ${{ steps.key.outputs.key }}
+
   bench:
-    needs: [plan, build]
+    needs: [plan, build, data]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -188,8 +231,8 @@ jobs:
           pattern: lit-*
           path: bin
 
-      # harness + dataset, keyed on the runner script (it holds the pins)
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # harness + dataset from the data job, keyed on the runner script (it holds the pins)
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.AB_CACHE }}/${{ matrix.bench }}
           key: bench-ab-data-${{ matrix.bench }}-${{ hashFiles(format('scripts/bench-ab/{0}.sh', matrix.bench)) }}
@@ -219,6 +262,14 @@ jobs:
           chmod +x bin/lit-*/lit
           bin/lit-head/lit models pull ocria-nano --quiet
 
+      # a lit that can't parse scores every page empty, which the runners count as failures, not errors
+      - name: Smoke test lit
+        run: |
+          chmod +x bin/lit-*/lit
+          for lit in bin/lit-*/lit; do
+            "$lit" parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q | grep -q . || { echo "$lit can't parse"; exit 1; }
+          done
+
       - name: Run head
         env:
           BENCH: ${{ matrix.bench }}
@@ -238,16 +289,18 @@ jobs:
 
       # OPB's per-page prediction JSON (~18 MB a side) is for debugging a runner, not for the report
       - name: Trim
-        run: find ab -type d -name predictions -prune -exec rm -rf {} +
+        if: ${{ !cancelled() }}
+        run: find ab -type d \( -name predictions -o -name .work \) -prune -exec rm -rf {} +
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: ab-${{ matrix.id }}
           path: ab
           retention-days: 7
 
   latency:
-    needs: [plan, build]
+    needs: [plan, build, data]
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -305,6 +358,9 @@ jobs:
           MODE: ${{ matrix.mode }}
         run: |
           chmod +x bin/lit-*/lit
+          for lit in bin/lit-*/lit; do
+            "$lit" parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q | grep -q . || { echo "$lit can't parse"; exit 1; }
+          done
           python3 scripts/bench-ab/latency.py "$PWD/bin/lit-base/lit" "$PWD/bin/lit-head/lit" "ab/latency/$MODE" "$MODE"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
