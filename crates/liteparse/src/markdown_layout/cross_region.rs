@@ -670,24 +670,25 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             // A side made of several leaves (two columns left of a third) is judged leaf by
             // leaf as well: lumped together its lines fill only part of the side's width. A
             // leaf holding one table column fills its own width too, so a prose leaf must also
-            // run to sentence-length lines.
-            let leaf_is_prose = || {
-                set_leaves.len() > 2
-                    && set_leaves.iter().any(|&k| {
-                        let leaf = &leaves[k];
-                        let ls: Vec<&ProjectedLine> = lines[leaf.start..leaf.end].iter().collect();
-                        let chars = median(
-                            ls.iter()
-                                .map(|l| l.text.trim().chars().count() as f32)
-                                .collect(),
-                        );
-                        chars >= CR_PROSE_LEAF_MIN_CHARS
-                            && side_looks_like_prose(&ls, leaf.x0, leaf.x1)
-                    })
-            };
+            // run to sentence-length lines. One long descriptive table column is not enough
+            // to veto the merge, though: require prose-looking leaves to dominate the set.
+            let prose_leaves = set_leaves
+                .iter()
+                .filter(|&&k| {
+                    let leaf = &leaves[k];
+                    let ls: Vec<&ProjectedLine> = lines[leaf.start..leaf.end].iter().collect();
+                    let chars = median(
+                        ls.iter()
+                            .map(|l| l.text.trim().chars().count() as f32)
+                            .collect(),
+                    );
+                    chars >= CR_PROSE_LEAF_MIN_CHARS && side_looks_like_prose(&ls, leaf.x0, leaf.x1)
+                })
+                .count();
+            let prose_leaves_dominate = set_leaves.len() > 2 && prose_leaves * 2 > set_leaves.len();
             if side_looks_like_prose(&left_lines, lx0, lx1)
                 || side_looks_like_prose(&right_lines, rx0, rx1)
-                || leaf_is_prose()
+                || prose_leaves_dominate
             {
                 if debug {
                     eprintln!("[cross-region] reject cut@{cut_x:.1}: a side is prose-like");
@@ -865,6 +866,88 @@ mod tests {
             has_complete_row,
             "table rows should retain labels and both values"
         );
+    }
+
+    #[test]
+    fn one_sentence_length_table_column_does_not_prevent_closure() {
+        let columns = [
+            (50.0, ["17", "63", "20", "53"]),
+            (
+                100.0,
+                [
+                    "Revenue from rooms",
+                    "Rooms occupied pct",
+                    "Average nightly rate",
+                    "RevPAR index value",
+                ],
+            ),
+            (240.0, ["1,644,143", "1,650,000", "123.45", "87.65"]),
+            (380.0, ["71.0%", "70.5%", "—", "50.2%"]),
+        ];
+        let mut lines = Vec::new();
+        for (column, (x, body)) in columns.iter().enumerate() {
+            for (row, text) in body.iter().enumerate() {
+                lines.push(at_region(
+                    line_with_spans(&[(text, *x)], 100.0 + row as f32 * 20.0, 10.0),
+                    &[column as u16, 0],
+                ));
+            }
+        }
+
+        let m = find_cross_region_table_merge(&lines)
+            .expect("one long table column should not veto the row-aligned merge");
+        assert!(m.merged.iter().any(|line| {
+            line.text.contains("Revenue from rooms")
+                && line.text.contains("17")
+                && line.text.contains("1,644,143")
+                && line.text.contains("71.0%")
+        }));
+    }
+
+    #[test]
+    fn mostly_prose_leaves_prevent_closure() {
+        let columns = [
+            (50.0, ["17", "63", "20", "53"]),
+            (
+                100.0,
+                [
+                    "based on generations of",
+                    "the quick brown fox jumps",
+                    "over the lazy dog again",
+                    "and then the story ends",
+                ],
+            ),
+            (
+                260.0,
+                [
+                    "a second column of prose",
+                    "with more words aligned here",
+                    "continuing through the page",
+                    "until the paragraph ends",
+                ],
+            ),
+            (
+                420.0,
+                [
+                    "a third column of prose",
+                    "keeps the aligned rows going",
+                    "through the same narrow lane",
+                    "until the copy is done",
+                ],
+            ),
+            (580.0, ["12", "18", "24", "30"]),
+        ];
+        let mut lines = Vec::new();
+        for (column, (x, body)) in columns.iter().enumerate() {
+            for (row, text) in body.iter().enumerate() {
+                lines.push(at_region(
+                    line_with_spans(&[(text, *x)], 100.0 + row as f32 * 20.0, 10.0),
+                    &[column as u16, 0],
+                ));
+            }
+        }
+
+        assert!(find_cross_region_table_merge(&lines).is_none());
     }
 
     #[test]
