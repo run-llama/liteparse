@@ -77,9 +77,10 @@ enum Interruption {
     /// A divider rule, carrying the region of the stroke that produced it.
     Hr(crate::types::Rect),
     Figure(crate::types::ImageRef),
-    /// A ruled table detected by the global pass, already fully built. Emitted
-    /// at its top-y position like other interruptions; its lines were pulled
-    /// out of the region pipeline so it won't be re-detected per-region.
+    /// A ruled table that the global pass built, or a caption of that table.
+    /// The classifier puts it at its top y, the same as other interruptions.
+    /// The global pass removes its lines from the region pipeline, so the
+    /// region pass does not find the table again.
     Table(super::blocks::PositionedBlock),
 }
 
@@ -496,6 +497,27 @@ pub fn classify_page_with_filters(
             .iter()
             .map(|&i| lines[i].bbox.y)
             .fold(f32::INFINITY, f32::min);
+        // The run's interstitials (a caption above a ruled grid, see
+        // `tables::take_title_rows`) come from consumed lines, so they print
+        // here, above the table. The sort below is stable, so they stay first.
+        for note in run
+            .interstitials
+            .iter()
+            .filter(|n| !n.text.trim().is_empty())
+        {
+            global_ruled_tables.push((
+                top_y,
+                PositionedBlock::sourced(
+                    Block::Paragraph {
+                        text: escape_inline(&collapse_whitespace(&note.text)),
+                        bold: false,
+                        italic: false,
+                    },
+                    note.bbox.clone(),
+                    note.text_item_indices.clone(),
+                ),
+            ));
+        }
         global_ruled_tables.push((
             top_y,
             PositionedBlock::sourced(run.block, run.bbox, run.item_indices),
@@ -667,8 +689,14 @@ pub fn classify_page_with_filters(
     // detection and cross-column paragraph continuation.
     let mut blocks = stitch_regions(blocks, &region_boundaries);
     for b in blocks.iter_mut() {
-        super::table_fix::fix_block(&mut b.block);
-        super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        // A table with covered cells gets its clean-up and its decorations in
+        // `merge_spanned_tables`, after the repeated-header split.
+        if super::table_fix::has_covered_cells(&b.block) {
+            super::table_fix::defer_fix(&mut b.block);
+        } else {
+            super::table_fix::fix_block(&mut b.block);
+            super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        }
     }
     blocks.extend(footer_lines.iter().map(|line| {
         PositionedBlock::sourced(
@@ -852,10 +880,15 @@ fn classify_region(
     let heuristic = heuristic_tables_mode(page);
     let ruled_runs = match heuristic {
         // bordered text panels read as ruled tables too: same prose test as the borderless runs
+        // A run with merged cells (`filled_without_merges` is `Some`) passed this
+        // test on its build without merges (see `build_ruled_table_from`). Its
+        // merged cells hold more words, so the test does not read them.
         HeuristicTables::Smart => {
             detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height)
                 .into_iter()
-                .filter(|run| !table_block_is_prose(&run.block))
+                .filter(|run| {
+                    run.filled_without_merges.is_some() || !table_block_is_prose(&run.block)
+                })
                 .collect()
         }
         HeuristicTables::On => {
@@ -878,7 +911,10 @@ fn classify_region(
     // the cells, so such a run is read as text: every value kept, no grid.
     let (table_runs, vetoed): (Vec<_>, Vec<_>) = merge_table_runs(ruled_runs, borderless_runs)
         .into_iter()
-        .filter(|run| super::tables::run_text_kept(run, lines).is_none_or(|kept| kept >= 0.7))
+        .filter(|run| {
+            super::tables::run_text_kept(run, lines)
+                .is_none_or(|kept| kept >= super::tables::TABLE_MIN_TEXT_KEPT)
+        })
         .partition(|run| {
             heuristic != HeuristicTables::Smart
                 || !model_vetoes_table(page, &lines[run.start..run.end])
@@ -2721,7 +2757,7 @@ enum HeuristicTables {
 /// text runs on down each column (a cell that doesn't end a sentence over one that
 /// starts lowercase). The same test as `table_model::Grid::is_prose`; the borderless
 /// detector's false tables on multi-column reports look like this, real tables don't.
-fn table_block_is_prose(block: &Block) -> bool {
+pub(super) fn table_block_is_prose(block: &Block) -> bool {
     let grid: Vec<Vec<&str>> = match block {
         Block::Table { header, rows } => header
             .iter()

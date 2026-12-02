@@ -28,6 +28,7 @@ pub(crate) use classify::line_page_boxes;
 pub use headings::{build_heading_map, compute_body_size};
 pub use inline::{apply_link, escape_inline};
 pub use repetition::{compute_header_footer_set, detect_single_page_chrome, model_furniture_lines};
+pub use table_fix::merge_spanned_tables;
 pub use tables::detect_table_rects;
 pub(crate) use tables::{count_text_table_runs, validated_ruled_table_rects};
 

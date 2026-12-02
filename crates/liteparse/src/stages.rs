@@ -672,6 +672,7 @@ pub fn extract_blocks(
     }
     dedupe_rules(&mut blocks);
     let blocks = markdown_layout::split_repeated_header_tables(blocks);
+    let blocks = markdown_layout::merge_spanned_tables(blocks, &page.text_items);
     let blocks = markdown_layout::rejoin_paragraphs_around_figures(blocks);
     Some(markdown_layout::splice_soft_hyphens(blocks))
 }
