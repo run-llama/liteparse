@@ -878,6 +878,7 @@ fn classify_region(
     // the cells, so such a run is read as text: every value kept, no grid.
     let (table_runs, vetoed): (Vec<_>, Vec<_>) = merge_table_runs(ruled_runs, borderless_runs)
         .into_iter()
+        .filter(|run| run.start < run.end && run.end <= lines.len())
         .filter(|run| super::tables::run_text_kept(run, lines).is_none_or(|kept| kept >= 0.7))
         .partition(|run| {
             heuristic != HeuristicTables::Smart
