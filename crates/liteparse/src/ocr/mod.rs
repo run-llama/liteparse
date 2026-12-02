@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 pub mod http_simple;
 #[cfg(all(feature = "oar-ocr", not(target_arch = "wasm32")))]
 pub mod oar;
+#[cfg(any(
+    all(feature = "ocria-nano", not(target_arch = "wasm32")),
+    all(feature = "ocria-nano-wasm", target_arch = "wasm32")
+))]
+pub mod ocria;
 #[cfg(all(feature = "tesseract", not(target_arch = "wasm32")))]
 pub mod tesseract;
 
@@ -33,6 +38,10 @@ pub struct OcrResult {
     /// merging then infers it from the polygon's point order.
     #[serde(default)]
     pub rotation: Option<f32>,
+    /// A short token read from a region the detector scored under its threshold (ocria-nano's
+    /// faint pass). The table model reads it as an opaque token: see `table_model::ocr_units`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub faint: bool,
 }
 
 /// One word an OCR engine measured inside a line-level result.
@@ -69,6 +78,9 @@ pub struct OcrOptions {
     /// `LiteParseConfig::ocr_request_fields`). The HTTP engine sends them
     /// as-is; the other engines ignore them.
     pub request_fields: std::collections::BTreeMap<String, String>,
+    /// Read large pages of dense small text in overlapping tiles (see
+    /// `LiteParseConfig::ocr_tiling`). Only ocria-nano tiles; the other engines ignore it.
+    pub tiling: bool,
 }
 
 /// On native targets, `OcrEngine` and its returned futures must be `Send` so
@@ -167,6 +179,7 @@ mod tests {
                     polygon: None,
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 }])
             })
         }
@@ -180,6 +193,7 @@ mod tests {
             language: "eng".into(),
             dpi: 150.0,
             request_fields: Default::default(),
+            tiling: false,
         };
         let r = engine.recognize(&[], 1, 1, &opts).await.unwrap();
         assert_eq!(r.len(), 1);
