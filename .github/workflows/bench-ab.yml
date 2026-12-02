@@ -11,7 +11,8 @@ name: Bench A/B
 #     the same job, so a difference between runner CPUs can't show up as flips.
 #   - Latency: on every PR, a separate job times both binaries on one runner, interleaved, one parse
 #     at a time, on a fixed sample of the benchmark documents (scripts/bench-ab/latency.py).
-#   - Existing PRs: `gh workflow run bench-ab.yml -f pr=<number> [-f ocr=true]`.
+#   - Existing PRs: close and reopen the PR. (No workflow_dispatch: a dispatch would run PR code with
+#     the default branch's cache scope, where a poisoned cache reaches main's other workflows.)
 
 on:
   pull_request:
@@ -21,23 +22,12 @@ on:
   push:
     branches: [main]
     paths: ["crates/liteparse/src/**"]
-  workflow_dispatch:
-    inputs:
-      pr:
-        description: PR number to A/B against main
-        required: true
-      ocr:
-        description: Also run the OCRia-nano-1 A/B
-        type: boolean
-        default: false
-
-run-name: ${{ inputs.pr && format('Bench A/B PR {0}', inputs.pr) || github.event.pull_request.title || github.event.head_commit.message }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -59,7 +49,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || '' }}
           fetch-depth: 2
           persist-credentials: false
 
@@ -67,11 +56,9 @@ jobs:
         id: plan
         env:
           EVENT: ${{ github.event_name }}
-          PR: ${{ inputs.pr }}
-          LABEL_OCR: ${{ contains(github.event.pull_request.labels.*.name, 'bench-ocr') || inputs.ocr }}
+          LABEL_OCR: ${{ contains(github.event.pull_request.labels.*.name, 'bench-ocr') }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = workflow_dispatch ] && ! [[ "$PR" =~ ^[0-9]+$ ]]; then echo "bad PR number"; exit 1; fi
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if [ "$EVENT" = push ]; then
             # main: measure HEAD alone and cache it as the baseline of later PRs
@@ -79,12 +66,6 @@ jobs:
             modes="noocr"
           else
             changed=$(git diff --name-only HEAD^1 HEAD)
-            if [ "$EVENT" = workflow_dispatch ] && ! grep -q '^crates/liteparse/src/' <<< "$changed"; then
-              echo "::notice::PR $PR doesn't touch crates/liteparse/src; nothing to A/B"
-              echo 'matrix=[]' >> "$GITHUB_OUTPUT"
-              echo 'modes=[]' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
             echo "base_key=$(scripts/bench-ab/key.sh HEAD^1)" >> "$GITHUB_OUTPUT"
             modes="noocr"
             if [ "$LABEL_OCR" = true ] || grep -qE '^crates/liteparse/src/(ocr/|ocr_merge\.rs|render\.rs|image_pdf\.rs|models\.rs|table_model/)' <<< "$changed"; then
@@ -145,8 +126,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libtesseract-dev libleptonica-dev
 
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.skip.outputs.skip != 'true' && github.event_name != 'workflow_dispatch'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.skip.outputs.skip != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -165,7 +146,7 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Cache tesseract-rs build
-        if: steps.skip.outputs.skip != 'true' && github.event_name != 'workflow_dispatch'
+        if: steps.skip.outputs.skip != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.tesseract-rs
@@ -334,7 +315,7 @@ jobs:
 
   report:
     needs: [plan, bench, latency]
-    if: ${{ !cancelled() && needs.plan.outputs.matrix != '[]' && needs.plan.result == 'success' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+    if: ${{ !cancelled() && needs.plan.outputs.matrix != '[]' && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -352,6 +333,13 @@ jobs:
       - name: Stage baseline
         if: github.event_name == 'push'
         run: rm -rf ab/base && mkdir -p ab/base && cp -r ab/head/. ab/base/ && rm -rf ab/base/*/ocria
+
+      # main's code only (a push): the no-OCR baseline of later PRs
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'push' && needs.bench.result == 'success'
+        with:
+          path: ab/base
+          key: bench-ab-noocr-${{ needs.plan.outputs.base_key }}
 
       # merges with the OCR base results from the artifacts: the cache holds only noocr/
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
