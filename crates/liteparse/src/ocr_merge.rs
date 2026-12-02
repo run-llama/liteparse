@@ -200,6 +200,8 @@ pub(crate) struct OcrTaskPool {
     max_workers: usize,
     engine: Arc<dyn OcrEngine>,
     language: String,
+    /// `OcrOptions::tiling` for every page this pool submits.
+    tiling: bool,
     #[cfg(not(target_arch = "wasm32"))]
     tasks: tokio::task::JoinSet<OcrTaskResult>,
     #[cfg(target_arch = "wasm32")]
@@ -217,6 +219,7 @@ impl OcrTaskPool {
             max_workers: num_workers.max(1),
             engine,
             language: language.to_string(),
+            tiling: false,
             #[cfg(not(target_arch = "wasm32"))]
             tasks: tokio::task::JoinSet::new(),
             #[cfg(target_arch = "wasm32")]
@@ -226,6 +229,12 @@ impl OcrTaskPool {
             completed: Vec::new(),
             submitted: 0,
         }
+    }
+
+    /// Ask the engine to tile large pages of dense small text (`OcrOptions::tiling`).
+    pub(crate) fn with_tiling(mut self, on: bool) -> Self {
+        self.tiling = on;
+        self
     }
 
     pub(crate) fn available_capacity(&self) -> usize {
@@ -245,6 +254,7 @@ impl OcrTaskPool {
             language: self.language.clone(),
             dpi: raster.dpi,
             request_fields: raster.request_fields.clone(),
+            tiling: self.tiling,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -565,9 +575,10 @@ pub(crate) fn calculate_page_complexity(
     let text_bbox_area: f32 = page
         .text_items
         .iter()
-        .filter(|item| !is_unusable_native(item))
+        .filter(|item| !is_unusable_native(item) && !is_oblique(item))
         .map(|item| item.width * item.height)
-        .sum();
+        // `sum` of no items is -0.0, which would print as negative coverage.
+        .fold(0.0, |area, item| area + item);
     let text_coverage = if page_area > 0.0 {
         text_bbox_area / page_area
     } else {
@@ -723,9 +734,10 @@ pub fn calculate_native_page_complexity(
     let text_bbox_area: f32 = page
         .text_items
         .iter()
-        .filter(|item| !is_unusable_native(item))
+        .filter(|item| !is_unusable_native(item) && !is_oblique(item))
         .map(|item| item.width * item.height)
-        .sum();
+        // `sum` of no items is -0.0, which would print as negative coverage.
+        .fold(0.0, |area, item| area + item);
     let text_coverage = if page_area > 0.0 {
         text_bbox_area / page_area
     } else {
@@ -1621,6 +1633,50 @@ fn merge_ocr_outcomes(
         // OCR lines whose bounding boxes touched within tolerance to suppress each
         // other, dropping every second line on scanned pages.
         let native_count = page.text_items.len();
+        let native_cjk = page.text_items.iter().any(|it| it.text.chars().any(is_cjk));
+        // scripts the page's own text is written in (a few letters each, so a stray symbol
+        // doesn't count)
+        let native_scripts: HashSet<u32> = {
+            let mut n: HashMap<u32, usize> = HashMap::new();
+            for c in page
+                .text_items
+                .iter()
+                .flat_map(|it| it.text.chars())
+                .filter(|c| c.is_alphabetic())
+            {
+                *n.entry(script_of(c)).or_default() += 1;
+            }
+            n.into_iter()
+                .filter(|&(_, k)| k >= 3)
+                .map(|(s, _)| s)
+                .collect()
+        };
+        // the page's scripts: its own text's, and any script its OCR reads repeatedly (in 3+
+        // results or 20+ letters, at any confidence). Icon and texture junk reads as one-off
+        // fragments in random scripts; real text in a script, however weakly read, recurs
+        let page_scripts: HashSet<u32> = {
+            let (mut results, mut letters): (HashMap<u32, usize>, HashMap<u32, usize>) =
+                (HashMap::new(), HashMap::new());
+            for r in &ocr_results {
+                let mut seen: HashSet<u32> = HashSet::new();
+                for c in r.text.chars().filter(|c| c.is_alphabetic()) {
+                    let sc = script_of(c);
+                    *letters.entry(sc).or_default() += 1;
+                    seen.insert(sc);
+                }
+                for sc in seen {
+                    *results.entry(sc).or_default() += 1;
+                }
+            }
+            let mut set = native_scripts.clone();
+            set.extend(
+                letters
+                    .iter()
+                    .filter(|&(sc, &k)| k >= 20 || results.get(sc).copied().unwrap_or(0) >= 3)
+                    .map(|(&sc, _)| sc),
+            );
+            set
+        };
         // Kept native items an OCR line superseded on a partial page (see `partial`).
         let mut superseded = vec![false; native_count];
         let debug_ocr = std::env::var_os("LITEPARSE_DEBUG_OCR").is_some();
@@ -1710,6 +1766,24 @@ fn merge_ocr_outcomes(
             // no letters or digits is decoration. Both would otherwise be
             // glued onto the adjacent native line by the projection's
             // item-merge pass, corrupting cell text.
+            // Pictures on a born-digital page (logos, toolbar icons, bullets) read as junk:
+            // "eEE", "L BB A00", "중5도을::동" come back under 0.6 while real picture text reads
+            // above 0.8, and a lone CJK glyph on a page with no CJK text is an icon ("零" for a
+            // bullet star, read at 0.97). Likewise a short reading in a script the page's text
+            // doesn't use: icons and textures read as Devanagari, Thai or Telugu fragments.
+            if (has_native_text
+                && !partial
+                && (r.confidence < 0.6 || (!native_cjk && is_lone_cjk(&r.text))))
+                || is_foreign_fragment(&r.text, &page_scripts)
+            {
+                if debug_ocr {
+                    eprintln!(
+                        "[ocr-merge]   skip(picture-junk) {:?} conf={:.2}",
+                        r.text, r.confidence
+                    );
+                }
+                continue;
+            }
             if has_native_text && is_rule_artifact(&r.text, ocr_w, ocr_h) {
                 if debug_ocr {
                     eprintln!(
@@ -1730,6 +1804,9 @@ fn merge_ocr_outcomes(
                     inside = (0..native_count)
                         .filter(|&i| {
                             let it = &natives[i];
+                            if is_oblique(it) {
+                                return false;
+                            }
                             let (cx, cy) = (it.x + it.width / 2.0, it.y + it.height / 2.0);
                             cx >= ocr_x && cx <= ocr_x + ocr_w && cy >= ocr_y && cy <= ocr_y + ocr_h
                         })
@@ -1817,6 +1894,7 @@ fn merge_ocr_outcomes(
                 font_size: Some(font_size_hint),
                 confidence: Some((r.confidence * 1000.0).round() / 1000.0),
                 words,
+                ocr_faint: r.faint,
                 ..Default::default()
             });
             for i in inside {
@@ -1942,9 +2020,10 @@ fn page_has_sparse_native_text(page: &Page) -> bool {
     let text_bbox_area: f32 = page
         .text_items
         .iter()
-        .filter(|item| !is_unusable_native(item))
+        .filter(|item| !is_unusable_native(item) && !is_oblique(item))
         .map(|item| item.width * item.height)
-        .sum();
+        // `sum` of no items is -0.0, which would print as negative coverage.
+        .fold(0.0, |area, item| area + item);
     let text_coverage = if page_area > 0.0 {
         text_bbox_area / page_area
     } else {
@@ -1974,6 +2053,7 @@ fn native_text_length(page: &Page) -> usize {
 /// metrics), or its content looks substitution-cipher garbled.
 /// Paint the boxes of the native text items the merge keeps (`!is_unusable_native`) white in an
 /// OCR raster of `page` (`channels` 1 or 3, tightly packed), widened by `MASK_MARGIN_PT`.
+/// Oblique items are left alone: their box covers far more than their ink.
 fn mask_native_text(pixels: &mut [u8], width: u32, height: u32, page: &Page, channels: usize) {
     const MASK_MARGIN_PT: f32 = 1.0;
     if page.page_width <= 0.0 || page.page_height <= 0.0 {
@@ -1987,7 +2067,7 @@ fn mask_native_text(pixels: &mut [u8], width: u32, height: u32, page: &Page, cha
     for item in page
         .text_items
         .iter()
-        .filter(|i| !is_unusable_native(i) && !i.text.trim().is_empty())
+        .filter(|i| !is_unusable_native(i) && !is_oblique(i) && !i.text.trim().is_empty())
     {
         let x0 = ((item.x - MASK_MARGIN_PT) * sx).floor().max(0.0) as usize;
         let y0 = ((item.y - MASK_MARGIN_PT) * sy).floor().max(0.0) as usize;
@@ -2004,6 +2084,20 @@ fn mask_native_text(pixels: &mut [u8], width: u32, height: u32, page: &Page, cha
 
 fn is_unusable_native(item: &TextItem) -> bool {
     item.has_unicode_map_error || is_likely_garbled(&item.text)
+}
+
+/// Degrees a native item's baseline may sit off a multiple of 90° and still count as
+/// axis-aligned text. Diagonal watermarks run at 30-60°; posters and slides tilt design text
+/// by 10-15°, which must keep blocking duplicate OCR lines.
+const OBLIQUE_MIN_DEG: f32 = 20.0;
+
+/// A native item drawn at an oblique angle, such as a diagonal watermark across a scan.
+/// Its axis-aligned box is far larger than its ink (a 45° line's box is a square as wide
+/// as the line is long), so it neither says how much of the page the text layer covers
+/// nor where OCR lines would duplicate it.
+fn is_oblique(item: &TextItem) -> bool {
+    let off = item.rotation.rem_euclid(90.0);
+    off.min(90.0 - off) > OBLIQUE_MIN_DEG
 }
 
 /// Total area of filled vector paths not accounted for by native text items.
@@ -2065,10 +2159,31 @@ const ACCENTED_VOWELS: &str = "àáâãäåāăąǎȁȃȧ\
     ùúûüũūŭůűųǔǖǘǚǜȕȗ\
     ụủưứừửữự";
 
+/// Codes and identifiers carry no vowel signal: a token with a digit, `_` or `[` ("1044R",
+/// "VDD_HV", "PC[13]"), a URL or address, or a short all-caps one ("CLTN", "HCKC", "BSDS"). A timetable, a pinout
+/// or a code table is mostly these, and counting them put whole clean pages under the garble
+/// floor, so their text layer was replaced by OCR. Substitution garble decodes to word-like
+/// tokens, which are still counted.
+fn is_code_token(tok: &str) -> bool {
+    if tok
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '_' | '[' | '/' | '@'))
+        || tok.contains("www.")
+    {
+        return true;
+    }
+    let letters = tok.chars().filter(|c| c.is_alphabetic()).count();
+    letters <= 5 && tok.chars().all(|c| !c.is_alphabetic() || c.is_uppercase())
+}
+
 fn count_letters_and_vowels(text: &str) -> (usize, usize) {
     let mut letters = 0usize;
     let mut vowels = 0usize;
-    for ch in text.chars() {
+    for ch in text
+        .split_whitespace()
+        .filter(|t| !is_code_token(t))
+        .flat_map(str::chars)
+    {
         if ch.is_ascii_alphabetic() {
             letters += 1;
             if matches!(ch.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u') {
@@ -2080,6 +2195,18 @@ fn count_letters_and_vowels(text: &str) -> (usize, usize) {
         }
     }
     (letters, vowels)
+}
+
+/// Letters outside Latin script (accented Latin vowels and other Latin letters excluded).
+fn other_script_letters(text: &str) -> usize {
+    text.chars()
+        .filter(|c| {
+            c.is_alphabetic()
+                && !c.is_ascii()
+                && !('\u{00C0}'..='\u{024F}').contains(c)
+                && !('\u{1E00}'..='\u{1EFF}').contains(c)
+        })
+        .count()
 }
 
 /// Minimum ASCII letters before a group of text is worth judging for garbling.
@@ -2135,6 +2262,10 @@ fn garbled_scope(page: &Page) -> GarbledScope {
     let mut total_vowels = 0usize;
     // Keyed by font name, so text sharing a ToUnicode map is judged together.
     let mut per_font: HashMap<Option<&str>, (usize, usize)> = HashMap::new();
+    // Letters of other scripts (Cyrillic, Greek, ...): the vowel ratio reads Latin text only, so
+    // a page or font that is mostly another script is not judged by its few Latin words.
+    let mut per_font_other: HashMap<Option<&str>, usize> = HashMap::new();
+    let mut total_other = 0usize;
     // Complex-script text with unmapped conjunct / ligature glyphs (see `script_intrusions`).
     let mut per_font_script: HashMap<Option<&str>, (usize, usize)> = HashMap::new();
     let (mut total_script, mut total_intrusions) = (0usize, 0usize);
@@ -2146,9 +2277,15 @@ fn garbled_scope(page: &Page) -> GarbledScope {
     let (mut total_ctrl, mut total_chars) = (0usize, 0usize);
     let mut per_font_tok: HashMap<Option<&str>, (usize, usize)> = HashMap::new();
     let (mut total_judged, mut total_malformed) = (0usize, 0usize);
+    // Glyphs with no mapping at all (see `unmapped_chars`).
+    let mut per_font_unmapped: HashMap<Option<&str>, (usize, usize)> = HashMap::new();
+    let (mut total_unmapped, mut total_visible) = (0usize, 0usize);
     // Misread glyphs (see `misread_glyphs`), per base font: intruding char -> its distinct words
     // and the distinct tails it opens.
     let mut per_base_misread: HashMap<Option<&str>, MisreadByChar> = HashMap::new();
+    // Text in the wrong code page or in visual order (see `EncodingSlips`).
+    let mut per_font_slips: HashMap<Option<&str>, EncodingSlips> = HashMap::new();
+    let mut total_slips = EncodingSlips::default();
     for it in &page.text_items {
         if !it.math && !is_symbol_font(it.font_name.as_deref()) {
             let words = per_base_misread
@@ -2170,6 +2307,19 @@ fn garbled_scope(page: &Page) -> GarbledScope {
                 .or_insert((0, 0));
             e.0 += c;
             e.1 += n;
+            // (glyphs PDFium already flagged as unmappable are judged by `native_text_length`)
+            let (u, n) = if it.has_unicode_map_error {
+                (0, 0)
+            } else {
+                unmapped_chars(&it.text)
+            };
+            total_unmapped += u;
+            total_visible += n;
+            let e = per_font_unmapped
+                .entry(it.font_name.as_deref())
+                .or_insert((0, 0));
+            e.0 += u;
+            e.1 += n;
             let (j, m) = malformed_tokens(&it.text);
             total_judged += j;
             total_malformed += m;
@@ -2187,9 +2337,18 @@ fn garbled_scope(page: &Page) -> GarbledScope {
         let (l, v) = count_letters_and_vowels(&it.text);
         total_letters += l;
         total_vowels += v;
+        let o = other_script_letters(&it.text);
+        total_other += o;
+        *per_font_other.entry(it.font_name.as_deref()).or_insert(0) += o;
         let entry = per_font.entry(it.font_name.as_deref()).or_insert((0, 0));
         entry.0 += l;
         entry.1 += v;
+        let slips = EncodingSlips::of(&it.text);
+        total_slips.add(&slips);
+        per_font_slips
+            .entry(it.font_name.as_deref())
+            .or_default()
+            .add(&slips);
         let (sc, intr) = script_intrusions(&it.text);
         total_script += sc;
         total_intrusions += intr;
@@ -2208,11 +2367,13 @@ fn garbled_scope(page: &Page) -> GarbledScope {
         e.1 += sy;
     }
 
-    if ratio_is_garbled(total_letters, total_vowels)
+    if (ratio_is_garbled(total_letters, total_vowels) && total_other <= total_letters)
         || intrusions_are_garbled(total_script, total_intrusions)
         || symbols_are_garbled(total_sym_letters, total_sym)
         || controls_are_garbled(total_ctrl, total_chars)
         || tokens_are_garbled(total_judged, total_malformed)
+        || unmapped_are_garbled(total_unmapped, total_visible)
+        || total_slips.garbled()
     {
         return GarbledScope::WholePage;
     }
@@ -2220,7 +2381,11 @@ fn garbled_scope(page: &Page) -> GarbledScope {
     let min_share = (total_letters as f32 * GARBLE_MIN_FONT_SHARE).ceil() as usize;
     let mut fonts: HashSet<Option<String>> = per_font
         .into_iter()
-        .filter(|&(_, (letters, vowels))| letters >= min_share && ratio_is_garbled(letters, vowels))
+        .filter(|&(font, (letters, vowels))| {
+            letters >= min_share
+                && ratio_is_garbled(letters, vowels)
+                && per_font_other.get(&font).copied().unwrap_or(0) <= letters
+        })
         .map(|(font, _)| font.map(str::to_string))
         .collect();
     fonts.extend(
@@ -2246,6 +2411,18 @@ fn garbled_scope(page: &Page) -> GarbledScope {
         per_font_tok
             .into_iter()
             .filter(|&(_, (j, m))| tokens_are_garbled(j, m))
+            .map(|(font, _)| font.map(str::to_string)),
+    );
+    fonts.extend(
+        per_font_unmapped
+            .into_iter()
+            .filter(|&(_, (u, n))| unmapped_are_garbled(u, n))
+            .map(|(font, _)| font.map(str::to_string)),
+    );
+    fonts.extend(
+        per_font_slips
+            .into_iter()
+            .filter(|(_, slips)| slips.garbled())
             .map(|(font, _)| font.map(str::to_string)),
     );
     // A misread glyph condemns every subset of its base font on the page: a producer that
@@ -2306,6 +2483,127 @@ fn script_intrusions(text: &str) -> (usize, usize) {
     (script, intrusions)
 }
 
+/// Signs of text decoded in the wrong code page, or stored in visual order: every character is a
+/// valid letter, so none of the other checks see it, but the page reads as nonsense.
+/// - `latin1`: letters in U+00C0..U+00FF. Cyrillic (or Armenian, Greek, Hebrew) in an 8-bit code
+///   page read as Latin-1 is made of them ("Ìîíòàæ êîíâåêòîðà" for "Монтаж конвектора"); no
+///   language written in Latin letters uses them for half its letters.
+/// - `arabic_odd`: code points Arabic text does not use (the rare letters U+063B..U+063F, the
+///   annotation marks U+0656..U+065F, `٭ ٮ ٯ ٴ`; not U+0653..U+0655, the combining madda and
+///   hamza of decomposed text) and Arabic-Indic digits inside a word
+///   ("ٞ٭وٴى، س٫ٟى", "حُـِحثٖ٤٣َ"), and a dammatan or kasratan with a letter after it
+///   ("انجلٌزٌة" for "انجليزية"; they only end words): a font whose glyph codes were read as
+///   Arabic code points.
+/// - `arabic_reversed`: Arabic words starting with teh marbuta, a letter that only ends words
+///   ("ةديج ةيعون" for "نوعية جيدة"): text stored in visual order, each word back to front.
+/// - `ascii_shift`: one of `; < = > ? @` between two capitals or digits ("?@>2545=8S B5:CM53>",
+///   "CB6OL9AAO= CDB86<AGFO="): Cyrillic whose codes lost their high byte, landing on U+0030..U+004F.
+#[derive(Default)]
+struct EncodingSlips {
+    visible: usize,
+    ascii_shift: usize,
+    letters: usize,
+    latin1: usize,
+    arabic: usize,
+    arabic_odd: usize,
+    arabic_words: usize,
+    arabic_reversed: usize,
+}
+
+/// Fewest Latin-1 letters, and their least share of all letters, for text to count as garbled.
+/// Mojibake pages sit above 0.8; no clean page measured came above 0.5.
+const LATIN1_MIN: usize = 30;
+const LATIN1_MIN_SHARE: f32 = 0.5;
+/// Fewest Arabic letters to judge, fewest odd code points, and their least rate per Arabic
+/// letter. Vocalised and Persian / Urdu pages stay at zero; the garbled ones start near 3%.
+const ARABIC_MIN_LETTERS: usize = 100;
+const ARABIC_ODD_MIN: usize = 10;
+const ARABIC_ODD_MIN_RATE: f32 = 0.02;
+/// Fewest shifted-ASCII marks, and their least share of the visible characters. The
+/// garbled pages measured sit at 6-10%; gene lists and parts tables, the densest clean text, under 5%.
+const ASCII_SHIFT_MIN: usize = 30;
+const ASCII_SHIFT_MIN_SHARE: f32 = 0.06;
+/// Fewest back-to-front Arabic words, and their least share of the Arabic words.
+const ARABIC_REVERSED_MIN: usize = 5;
+const ARABIC_REVERSED_MIN_SHARE: f32 = 0.05;
+
+fn is_arabic_letter(c: char) -> bool {
+    matches!(c as u32, 0x0621..=0x064A | 0x0671..=0x06D3 | 0xFB50..=0xFDFF | 0xFE70..=0xFEFC)
+}
+
+impl EncodingSlips {
+    fn of(text: &str) -> Self {
+        let mut s = EncodingSlips::default();
+        let cs: Vec<char> = text.chars().collect();
+        for (i, &c) in cs.iter().enumerate() {
+            let o = c as u32;
+            if c.is_alphabetic() {
+                s.letters += 1;
+            }
+            if !c.is_whitespace() {
+                s.visible += 1;
+            }
+            let cap = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+            if matches!(c, ';' | '<' | '=' | '>' | '?' | '@')
+                && i > 0
+                && cap(cs[i - 1])
+                && cs.get(i + 1).is_some_and(|&n| cap(n))
+            {
+                s.ascii_shift += 1;
+            }
+            if (0xC0..=0xFF).contains(&o) && o != 0xD7 && o != 0xF7 {
+                s.latin1 += 1;
+            }
+            if is_arabic_letter(c) {
+                s.arabic += 1;
+            }
+            let odd = match o {
+                0x063B..=0x063F | 0x0656..=0x065F | 0x066D..=0x066F | 0x0674 => true,
+                0x0660..=0x0669 | 0x06F0..=0x06F9 => {
+                    i > 0
+                        && is_arabic_letter(cs[i - 1])
+                        && cs.get(i + 1).is_some_and(|&n| is_arabic_letter(n))
+                }
+                0x064C | 0x064D => cs.get(i + 1).is_some_and(|&n| is_arabic_letter(n)),
+                _ => false,
+            };
+            s.arabic_odd += usize::from(odd);
+        }
+        for w in text.split_whitespace() {
+            if w.chars().filter(|&c| is_arabic_letter(c)).count() >= 3 {
+                s.arabic_words += 1;
+                let first = w.chars().next();
+                s.arabic_reversed +=
+                    usize::from(matches!(first, Some('\u{0629}' | '\u{FE93}' | '\u{FE94}')));
+            }
+        }
+        s
+    }
+
+    fn add(&mut self, o: &EncodingSlips) {
+        self.visible += o.visible;
+        self.ascii_shift += o.ascii_shift;
+        self.letters += o.letters;
+        self.latin1 += o.latin1;
+        self.arabic += o.arabic;
+        self.arabic_odd += o.arabic_odd;
+        self.arabic_words += o.arabic_words;
+        self.arabic_reversed += o.arabic_reversed;
+    }
+
+    fn garbled(&self) -> bool {
+        (self.latin1 >= LATIN1_MIN && self.latin1 as f32 >= self.letters as f32 * LATIN1_MIN_SHARE)
+            || (self.arabic >= ARABIC_MIN_LETTERS
+                && self.arabic_odd >= ARABIC_ODD_MIN
+                && self.arabic_odd as f32 >= self.arabic as f32 * ARABIC_ODD_MIN_RATE)
+            || (self.arabic_reversed >= ARABIC_REVERSED_MIN
+                && self.arabic_reversed as f32
+                    >= self.arabic_words as f32 * ARABIC_REVERSED_MIN_SHARE)
+            || (self.ascii_shift >= ASCII_SHIFT_MIN
+                && self.ascii_shift as f32 >= self.visible as f32 * ASCII_SHIFT_MIN_SHARE)
+    }
+}
+
 /// Fewest symbol intrusions, and their least rate per letter, for text to count as garbled
 /// (see [`symbol_intrusions`]). On ParseBench v2 the garbled pages sit at 5.2-8.0%, the
 /// highest clean one at 2.2%.
@@ -2362,6 +2660,31 @@ fn control_chars(text: &str) -> (usize, usize) {
         }
     }
     (ctrl, visible + ctrl)
+}
+
+/// (unmapped glyphs, visible characters) in `text`: U+FFFD, which PDF text extraction yields for
+/// a glyph its font maps to nothing usable, and private-use code points, which a font without a
+/// ToUnicode map reports for its own glyph ids. A page of "����� ��������" reads as nothing.
+/// Symbol fonts (whose private-use codes are their glyphs) are left out by the caller.
+fn unmapped_chars(text: &str) -> (usize, usize) {
+    let mut unmapped = 0;
+    let mut visible = 0;
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        visible += 1;
+        if c == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&c) {
+            unmapped += 1;
+        }
+    }
+    (unmapped, visible)
+}
+
+/// Fewest unmapped glyphs, and their least share of the visible characters, for text to count as
+/// garbled: a stray unmapped bullet or logo glyph stays under it.
+const UNMAPPED_MIN: usize = 10;
+const UNMAPPED_MIN_RATE: f32 = 0.15;
+
+fn unmapped_are_garbled(unmapped: usize, chars: usize) -> bool {
+    unmapped >= UNMAPPED_MIN && unmapped as f32 >= chars as f32 * UNMAPPED_MIN_RATE
 }
 
 const CONTROL_MIN: usize = 5;
@@ -2643,6 +2966,55 @@ const RULE_ARTIFACT_MAX_ASPECT: f32 = 0.35;
 /// An OCR result that is a misread of a rule/border or pure decoration, not
 /// text: no letters or digits at all, or a single bar-like glyph in a box far
 /// narrower than it is tall.
+/// Han, kana or Hangul.
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// OCR junk by script, for a short reading (up to 12 letters) mostly in a script the page doesn't
+/// use (`page`): one with a token mixing letters of two or more non-Latin scripts ("ব๔েு": no
+/// writing does that), or one of up to 8 letters. Icons, logos and textures read as Devanagari,
+/// Thai or Telugu fragments. Latin is never foreign (labels, codes and units appear on pages of
+/// every script).
+fn is_foreign_fragment(text: &str, page: &HashSet<u32>) -> bool {
+    let letters: Vec<u32> = text
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .map(script_of)
+        .collect();
+    if letters.is_empty() || letters.len() > 12 {
+        return false;
+    }
+    let mut n: HashMap<u32, usize> = HashMap::new();
+    for &s in &letters {
+        *n.entry(s).or_default() += 1;
+    }
+    let (script, k) = n.into_iter().max_by_key(|&(s, k)| (k, s)).unwrap();
+    // text in a script the page uses stays, misreads and all (Lao read with Thai letters,
+    // Nepali with a stray Bengali one)
+    if script == 0 || script == 2 || page.contains(&script) {
+        return false;
+    }
+    let mixed = text.split_whitespace().any(|tok| {
+        let scripts: HashSet<u32> = tok
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .map(script_of)
+            .filter(|&s| s != 0 && s != 2)
+            .collect();
+        scripts.len() >= 2 && !(scripts.len() == 2 && scripts.contains(&1))
+    });
+    mixed || (letters.len() <= 8 && k * 2 >= letters.len() && !page.is_empty())
+}
+
+/// A reading of one or two CJK characters and nothing else.
+fn is_lone_cjk(text: &str) -> bool {
+    let t: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    !t.is_empty() && t.len() <= 2 && t.iter().all(|&c| is_cjk(c))
+}
+
 fn is_rule_artifact(text: &str, w: f32, h: f32) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
@@ -2690,6 +3062,7 @@ fn native_width_coverage(items: &[TextItem], x: f32, y: f32, w: f32, h: f32) -> 
     }
     let mut spans: Vec<(f32, f32)> = items
         .iter()
+        .filter(|it| !is_oblique(it))
         .filter(|it| {
             let v = (y + h).min(it.y + it.height) - y.max(it.y);
             v > 0.5 * h.min(it.height)
@@ -2708,6 +3081,8 @@ fn native_width_coverage(items: &[TextItem], x: f32, y: f32, w: f32, h: f32) -> 
     covered / w
 }
 
+/// Whether an OCR box overlaps a native text item, within `tolerance`. Oblique native items
+/// (see `is_oblique`) never count: a diagonal watermark's box spans text it does not cover.
 fn overlaps_existing_text(
     items: &[TextItem],
     ocr_x: f32,
@@ -2716,7 +3091,7 @@ fn overlaps_existing_text(
     ocr_h: f32,
     tolerance: f32,
 ) -> bool {
-    for item in items {
+    for item in items.iter().filter(|item| !is_oblique(item)) {
         let item_right = item.x + item.width;
         let item_bottom = item.y + item.height;
 
@@ -3415,12 +3790,88 @@ mod tests {
         assert_eq!(count_letters_and_vowels("مرحبا こんにちは"), (0, 0));
     }
 
+    /// Text in the wrong code page or in visual order is all valid letters; `EncodingSlips`
+    /// tells it from clean text in the same scripts.
+    #[test]
+    fn test_encoding_slips_flag_wrong_code_page_text() {
+        let page_of = |line: &str| -> String { vec![line; 12].join(" ") };
+        let garbled = [
+            // Cyrillic (CP1251) read as Latin-1
+            "Ìîíòàæ êîíâåêòîðà Ýòîò êîíâåêòîð ìîæåò áûòü óñòàíîâëåí â ëþáîì ïîìåùåíèè",
+            // glyph codes read as Arabic code points
+            "ٞ٭وٴى، س٫ٟى اق آس٧ب٨ ثفسف ٦ب ْف٬ ا٪ؽاق ٖفآ٨ ٦دۇٴؽ ؼـس٭ـٮ",
+            "أكٜق كٚ٤ ػٖ ٞٓهلٚ ٖٓ حَُٜحع حُيحثَ ك٢ كِٔطٖ٤",
+            // dammatan standing in for a letter inside words
+            "لغه انجلٌزٌة تٌحرري اٌلتقدر المجموع تعبٌر شفوى",
+            // Cyrillic with the high byte lost
+            "?@>2545=8S B5:CM53> 8 ?@> G=>3> :>=B@>;S >A2>5=8S 48AF8?;8=O 8 D>@ 20=8S >1M8E",
+            // Arabic in visual order, each word back to front
+            "في نم ةئفلا هذه ةيعون ةديج ةيلاع",
+        ];
+        for g in garbled {
+            assert!(EncodingSlips::of(&page_of(g)).garbled(), "{g}");
+        }
+        let clean = [
+            "Монтаж конвектора. Этот конвектор может быть установлен в любом помещении.",
+            "Événement créé à l'été : élève, théâtre, déjà réglé, frère aîné, où ça ?",
+            "Tiếng Việt có rất nhiều dấu: được, đã, đến, để, là, và, các, những, một",
+            "وزيادة على هذا، لم يعالج الفضيل قضايا وطنه فحسب، فقد كان غيره متأثرا",
+            "بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ الْحَمْدُ لِلَّهِ رَبِّ الْعَالَمِينَ",
+            "پس از هبوط نطفه های بشری و همراه شدن آب حیات در سال ۱۳۹۹ و ۲۵٪ بود",
+            "ΕΛΛΗΝΙΚΗ ΔΗΜΟΚΡΑΤΙΑ ΝΟΜΟΣ ΗΜΑΘΙΑΣ ΔΗΜΟΣ ΗΡΩΙΚΗΣ ΠΟΛΕΩΣ ΝΑΟΥΣΑΣ",
+            "كتابٌ جديدٌ في بيتٍ قديمٍ، وهذا علمٌ نافعٌ لكل طالبٍ مجتهدٍ في مدرسةٍ",
+            // a gene list and scope settings: dense in `;` and `=`, yet under the share
+            "cg0456 chr4 RP11-783N5.1;TAPT1;TAPT1 0.72 TSS1500;Body Island VIN=5V/div \
+             Time=1ms/div load step T=50 and T=100 for the channels listed above",
+        ];
+        for c in clean {
+            assert!(!EncodingSlips::of(&page_of(c)).garbled(), "{c}");
+        }
+    }
+
+    #[test]
+    fn test_garbled_scope_flags_a_mojibake_font() {
+        let mut items: Vec<(&str, &str)> = HEALTHY_PARAGRAPH
+            .iter()
+            .map(|t| ("Helvetica", *t))
+            .collect();
+        items.push((
+            "Pragmatica",
+            "Ìîíòàæ êîíâåêòîðà Ýòîò êîíâåêòîð ìîæåò áûòü óñòàíîâëåí â ëþáîì ïîìåùåíèè",
+        ));
+        let page = make_font_page(&items);
+        match garbled_scope(&page) {
+            GarbledScope::Fonts(f) => {
+                assert!(f.contains(&Some("Pragmatica".to_string())));
+                assert!(!f.contains(&Some("Helvetica".to_string())));
+            }
+            _ => panic!("expected the mojibake font alone to be flagged"),
+        }
+    }
+
     #[test]
     fn test_garbled_scope_clean_page() {
         let items: Vec<(&str, &str)> = HEALTHY_PARAGRAPH
             .iter()
             .map(|t| ("Helvetica", *t))
             .collect();
+        let page = make_font_page(&items);
+        assert!(matches!(garbled_scope(&page), GarbledScope::None));
+        assert!(!page_is_garbled(&page));
+    }
+
+    /// A bus timetable / pinout: almost every letter is in a station code or a signal name, so
+    /// the raw vowel ratio sits under the garble floor though the text layer is clean.
+    #[test]
+    fn test_garbled_scope_code_table_is_clean() {
+        let rows = [
+            "Trip Duty Duty Bus CT CLTN CLTN HCKC HCKC DALS BALP ESXR ISLNH BLBY TCTR",
+            "No. Start End Run KR S KR AR GR JC HS SN S SQ SG",
+            "J2320 J2520 D902 DG04 DF17 D410 CE15 CE08 CD01 8104 8221 0C07 0C08",
+            "VDD_HV VSS_HV VDD_LV VSS_LV PC[13] PC[12] PH[10] PE[12] PCIR PCIR HPCR VCSN",
+            "137 442 442 227 1034 1044 1053 1055 1101 1105 1109 1116 1129 1134",
+        ];
+        let items: Vec<(&str, &str)> = rows.iter().map(|t| ("Helvetica", *t)).collect();
         let page = make_font_page(&items);
         assert!(matches!(garbled_scope(&page), GarbledScope::None));
         assert!(!page_is_garbled(&page));
@@ -3667,6 +4118,7 @@ mod tests {
                     polygon: None,
                     words: Vec::new(),
                     rotation: None,
+                    faint: false,
                 }]
             },
             error: error.map(str::to_owned),
@@ -4084,6 +4536,7 @@ mod tests {
                     polygon: None,
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 },
                 OcrResult {
                     text: "world".into(),
@@ -4092,6 +4545,7 @@ mod tests {
                     polygon: None,
                     rotation: None,
                     words: Vec::new(),
+                    faint: false,
                 },
             ],
             error: None,
@@ -4167,6 +4621,7 @@ mod tests {
             polygon: None,
             words,
             rotation: None,
+            faint: false,
         };
         let measured = vec![
             ocr_word("Invoice", [11.0, 21.0, 60.0, 29.0]),
@@ -4223,6 +4678,7 @@ mod tests {
                 ocr_word("total", [10.0, 35.0, 20.0, 55.0]),
                 ocr_word("amount", [10.0, 5.0, 20.0, 30.0]),
             ],
+            faint: false,
         };
         let page = merge_ocr_page(vec![line], 72.0);
         let item = &page.text_items[0];
@@ -4258,6 +4714,7 @@ mod tests {
                 polygon: Some(polygon),
                 words,
                 rotation,
+                faint: false,
             };
             merge_ocr_page(vec![line], 144.0).text_items.remove(0)
         };
@@ -4311,6 +4768,7 @@ mod tests {
             polygon: None,
             rotation: None,
             words: Vec::new(),
+            faint: false,
         };
         let results = vec![
             word("Logement", 10.0, 10.0),
@@ -4348,5 +4806,100 @@ mod tests {
                 "figure word {w:?} was dropped: {texts:?}"
             );
         }
+    }
+
+    fn rotated(text: &str, x: f32, y: f32, w: f32, h: f32, rotation: f32) -> TextItem {
+        TextItem {
+            text: text.into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            rotation,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn oblique_means_off_every_quarter_turn() {
+        for r in [0.0, 1.5, 12.0, 88.0, 90.0, 180.0, 270.0, 348.0, 359.0] {
+            assert!(!is_oblique(&rotated("a", 0.0, 0.0, 1.0, 1.0, r)), "{r}");
+        }
+        for r in [30.0, 45.0, 135.0, 315.0, 330.0] {
+            assert!(is_oblique(&rotated("a", 0.0, 0.0, 1.0, 1.0, r)), "{r}");
+        }
+    }
+
+    /// A diagonal watermark's box spans the page; OCR lines under it are not duplicates of it.
+    #[test]
+    fn oblique_native_text_does_not_block_ocr_lines() {
+        let watermark = vec![rotated("WATERMARK", -100.0, 0.0, 600.0, 600.0, 315.0)];
+        assert!(!overlaps_existing_text(
+            &watermark, 50.0, 200.0, 150.0, 12.0, 2.0
+        ));
+        assert_eq!(
+            native_width_coverage(&watermark, 50.0, 200.0, 150.0, 12.0),
+            0.0
+        );
+        let level = vec![rotated("HEADER", -100.0, 0.0, 600.0, 600.0, 0.0)];
+        assert!(overlaps_existing_text(
+            &level, 50.0, 200.0, 150.0, 12.0, 2.0
+        ));
+    }
+
+    /// The OCR raster keeps the pixels under an oblique item; level text is blanked as before.
+    #[test]
+    fn mask_leaves_oblique_native_text_alone() {
+        let page = Page {
+            page_width: 10.0,
+            page_height: 10.0,
+            text_items: vec![
+                rotated("WATERMARK", 0.0, 0.0, 10.0, 10.0, 45.0),
+                rotated("level", 0.0, 0.0, 2.0, 2.0, 0.0),
+            ],
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; 10 * 10];
+        mask_native_text(&mut pixels, 10, 10, &page, 1);
+        assert_eq!(pixels[0], 255, "level text is masked");
+        assert_eq!(pixels[9 * 10 + 9], 0, "the watermark's box is not");
+    }
+
+    /// A scan carrying a diagonal watermark and a short header line as native text: the
+    /// watermark's box must not make the text layer look like it covers the page.
+    #[test]
+    fn oblique_native_text_does_not_count_as_coverage() {
+        let page = Page {
+            page_width: 600.0,
+            page_height: 800.0,
+            text_items: vec![
+                rotated("WATERMARK ACADEMY", 50.0, 250.0, 470.0, 300.0, 330.0),
+                rotated(
+                    "Notes and more notes at a site",
+                    60.0,
+                    780.0,
+                    460.0,
+                    20.0,
+                    0.0,
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(page_has_sparse_native_text(&page));
+        let stats = calculate_native_page_complexity(&page, &[], 0, 1);
+        assert!(stats.text_coverage < 0.05, "{}", stats.text_coverage);
+        assert!(stats.reasons.contains(&ComplexityReason::SparseText));
+    }
+
+    #[test]
+    fn coverage_of_a_page_without_counted_text_is_positive_zero() {
+        let page = Page {
+            page_width: 100.0,
+            page_height: 100.0,
+            text_items: vec![rotated("WATERMARK", 0.0, 0.0, 100.0, 100.0, 45.0)],
+            ..Default::default()
+        };
+        let stats = calculate_native_page_complexity(&page, &[], 0, 1);
+        assert!(stats.text_coverage.is_sign_positive());
     }
 }
