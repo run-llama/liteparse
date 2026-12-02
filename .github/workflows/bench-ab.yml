@@ -158,7 +158,12 @@ jobs:
         run: |
           cargo build --release -p liteparse --bin lit
           # lit loads PDFium at run time and looks next to its own executable
-          mkdir -p dist && cp target/release/lit target/release/deps/libpdfium.so dist/
+          # (the build's copy in target/release/deps isn't always made; the download cache always has it)
+          lib=$(find target/release ~/.cache/pdfium-rs -name libpdfium.so -print -quit)
+          test -n "$lib"
+          mkdir -p dist && cp target/release/lit "$lib" dist/
+          # without the build machine's paths, as the bench jobs run it
+          PDFIUM_LIB_PATH= HOME=/nonexistent dist/lit parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q | grep -q .
           dist/lit --version
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
