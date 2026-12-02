@@ -160,6 +160,11 @@ pub const FLATTEN_SUCCESS: u32 = 1;
 pub const FLATTEN_NOTHINGTODO: u32 = 2;
 pub const FLAT_NORMALDISPLAY: u32 = 0;
 pub const FLAT_PRINT: u32 = 1;
+pub const FPDF_INCREMENTAL: u32 = 1;
+pub const FPDF_NO_INCREMENTAL: u32 = 2;
+pub const FPDF_REMOVE_SECURITY_DEPRECATED: u32 = 3;
+pub const FPDF_REMOVE_SECURITY: u32 = 4;
+pub const FPDF_SUBSET_NEW_FONTS: u32 = 8;
 pub const FPDF_TEXT_RENDERMODE_FPDF_TEXTRENDERMODE_UNKNOWN: FPDF_TEXT_RENDERMODE = -1;
 pub const FPDF_TEXT_RENDERMODE_FPDF_TEXTRENDERMODE_FILL: FPDF_TEXT_RENDERMODE = 0;
 pub const FPDF_TEXT_RENDERMODE_FPDF_TEXTRENDERMODE_STROKE: FPDF_TEXT_RENDERMODE = 1;
@@ -1785,6 +1790,25 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn FPDFFont_GetCharGlyphIndex(font: FPDF_FONT, char_code: u32) -> ::std::os::raw::c_int;
 }
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct FPDF_GLYPH_LP_ {
+    pub char_code: ::std::os::raw::c_uint,
+    pub x: f32,
+    pub y: f32,
+}
+pub type FPDF_GLYPH_LP = FPDF_GLYPH_LP_;
+unsafe extern "C" {
+    pub fn FPDFTextObj_CountGlyphs(text_object: FPDF_PAGEOBJECT) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn FPDFTextObj_GetGlyphs(
+        text_object: FPDF_PAGEOBJECT,
+        start_index: ::std::os::raw::c_int,
+        count: ::std::os::raw::c_int,
+        buffer: *mut FPDF_GLYPH_LP,
+    ) -> ::std::os::raw::c_int;
+}
 unsafe extern "C" {
     pub fn FPDFGlyphPath_CountGlyphSegments(glyphpath: FPDF_GLYPHPATH) -> ::std::os::raw::c_int;
 }
@@ -3370,4 +3394,32 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn FPDF_CopyViewerPreferences(dest_doc: FPDF_DOCUMENT, src_doc: FPDF_DOCUMENT)
         -> FPDF_BOOL;
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct FPDF_FILEWRITE_ {
+    pub version: ::std::os::raw::c_int,
+    pub WriteBlock: ::std::option::Option<
+        unsafe extern "C" fn(
+            self_: *mut FPDF_FILEWRITE_,
+            data: *const ::std::os::raw::c_void,
+            size: ::std::os::raw::c_ulong,
+        ) -> ::std::os::raw::c_int,
+    >,
+}
+pub type FPDF_FILEWRITE = FPDF_FILEWRITE_;
+unsafe extern "C" {
+    pub fn FPDF_SaveAsCopy(
+        document: FPDF_DOCUMENT,
+        file_write: *mut FPDF_FILEWRITE,
+        flags: FPDF_DWORD,
+    ) -> FPDF_BOOL;
+}
+unsafe extern "C" {
+    pub fn FPDF_SaveWithVersion(
+        document: FPDF_DOCUMENT,
+        file_write: *mut FPDF_FILEWRITE,
+        flags: FPDF_DWORD,
+        file_version: ::std::os::raw::c_int,
+    ) -> FPDF_BOOL;
 }

@@ -297,6 +297,12 @@ impl TextChar<'_> {
         if obj.is_null() { None } else { Some(obj) }
     }
 
+    /// The [`PageObject::id`](crate::PageObject::id) of the text object
+    /// drawing this character; `None` for generated characters.
+    pub fn object_id(&self) -> Option<usize> {
+        self.text_object().map(|object| object as usize)
+    }
+
     /// Advance width of the ASCII space (char code 0x20) in this character's
     /// font, expressed per em (i.e. for `font_size = 1.0`). Multiply by the
     /// actual font size to get the space width in text-space points. Returns
