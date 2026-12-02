@@ -2838,7 +2838,9 @@ fn page_math_spans(
                     })
             })
         });
-        let text = if let Some(c) = named.or_else(|| {
+        let text = if crate::tex_math::always_use_char_code(&font_name) {
+            RawText::Code(cv.char_code())
+        } else if let Some(c) = named.or_else(|| {
             glyph_decoder
                 .decode(&cv, unicode)
                 .and_then(|d| d.chars().next())
