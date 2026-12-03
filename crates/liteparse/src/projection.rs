@@ -838,6 +838,17 @@ fn form_lines(
 
     *items = merged_items;
 
+    /// Whether two vertical spans share a visual line: at least one span's
+    /// vertical midpoint falls inside the other span's bounds. Requiring a
+    /// midpoint overlap (rather than any edge touch) keeps consecutive lines
+    /// separate when tall font Ascent/Descent metrics exceed the leading.
+    #[inline]
+    fn vertical_spans_share_line(min_a: f32, max_a: f32, min_b: f32, max_b: f32) -> bool {
+        let mid_a = (min_a + max_a) * 0.5;
+        let mid_b = (min_b + max_b) * 0.5;
+        (mid_b >= min_a && mid_b <= max_a) || (mid_a >= min_b && mid_a <= max_b)
+    }
+
     // try to find the bounding box that forms a line and group items by line
     let mut lines: Vec<Vec<ProjectedTextItem>> = Vec::new();
     let mut current_line: Vec<ProjectedTextItem> = Vec::new();
@@ -906,9 +917,12 @@ fn form_lines(
                 && !margin_mismatch
                 && !too_tall
                 && (y_within_tolerance
-                    || (item.item.y + item.item.height * 0.5 >= current_line_min_y
-                        && item.item.y + item.item.height * 0.5 <= current_line_max_y)
-                    || (item.item.y >= current_line_min_y && item.item.y <= current_line_max_y))
+                    || vertical_spans_share_line(
+                        current_line_min_y,
+                        current_line_max_y,
+                        item.item.y,
+                        item.item.y + item.item.height,
+                    ))
             {
                 current_line_min_y = current_line_min_y.min(item.item.y);
                 current_line_max_y = current_line_max_y.max(item.item.y + item.item.height);
@@ -1129,8 +1143,13 @@ fn form_lines(
         if let Some(previous) = merged.last_mut() {
             let (previous_min_y, previous_max_y) = prev_range;
 
-            // Do the two lines overlap vertically?
-            let lines_overlap = previous_max_y > current_min_y && previous_min_y < current_max_y;
+            // Do the two lines overlap at either line's vertical midpoint?
+            let lines_overlap = vertical_spans_share_line(
+                previous_min_y,
+                previous_max_y,
+                current_min_y,
+                current_max_y,
+            );
 
             if lines_overlap {
                 let bbox_overlap = current.iter().any(|bbox| {
