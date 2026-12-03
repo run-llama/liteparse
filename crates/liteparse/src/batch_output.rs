@@ -17,8 +17,7 @@ pub fn batch_output_paths(
         let path = Path::new(input);
         let relative = path.strip_prefix(input_dir).unwrap_or(path);
         let output = output_dir.join(relative).with_extension(out_ext);
-        // Match the Node CLI on platforms with case-insensitive default filesystems.
-        let key = if cfg!(any(target_os = "windows", target_os = "macos")) {
+        let key = if case_insensitive(&output) {
             PathBuf::from(output.to_string_lossy().to_lowercase())
         } else {
             output.clone()
@@ -38,6 +37,39 @@ pub fn batch_output_paths(
     Ok(outputs)
 }
 
+#[cfg(not(target_os = "macos"))]
+fn case_insensitive(_output: &Path) -> bool {
+    cfg!(target_os = "windows")
+}
+
+#[cfg(target_os = "macos")]
+fn case_insensitive(output: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // Output directories may not exist yet. Query the nearest existing ancestor.
+    for parent in output.ancestors().skip(1) {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        match parent.metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Ok(metadata) if metadata.is_dir() => {
+                let Ok(path) = CString::new(parent.as_os_str().as_bytes()) else {
+                    break;
+                };
+                // SAFETY: The path is NUL-terminated and lives through the call.
+                return unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) } != 1;
+            }
+            _ => break,
+        }
+    }
+    // Preserve collision detection when the volume's behavior is unknown.
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +83,32 @@ mod tests {
         assert!(error.to_string().contains("docs/report.pdf"));
         assert!(error.to_string().contains("docs/report.png"));
         assert!(error.to_string().contains("report.txt"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn batch_output_respects_destination_volume_case_sensitivity() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("CaseProbe"), []).unwrap();
+        let insensitive = temp.path().join("caseprobe").exists();
+        let output = temp.path().join("new").join("out");
+        let files = ["docs/Report.pdf", "docs/report.pdf"].map(String::from);
+
+        let result = batch_output_paths(&files, "docs", output.to_str().unwrap(), "txt");
+        if insensitive {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("output path collision")
+            );
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                [output.join("Report.txt"), output.join("report.txt")]
+            );
+        }
+        assert!(!output.exists());
     }
 
     #[test]

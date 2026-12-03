@@ -2148,6 +2148,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "image",
+ "libc",
  "liteparse-pdfium",
  "liteparse-pdfium-sys",
  "lopdf",
