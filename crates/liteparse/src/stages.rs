@@ -733,11 +733,29 @@ fn resolve_soft_hyphens(md: &str) -> String {
 /// the heuristic ones; heuristic table and figure blocks stay.
 pub fn layout_blocks(page: &ParsedPage, blocks: &[PositionedBlock]) -> Vec<LayoutBlock> {
     let heuristic = crate::layout::blocks_for_page(page, blocks);
-    if page.model_blocks.is_empty() {
+    let mut out = if page.model_blocks.is_empty() {
         heuristic
     } else {
         crate::layout::with_model_blocks(page, heuristic)
+    };
+    // The blocks read the same words as the markdown: a model block's text and a wrapped
+    // table cell keep a line-end hyphen as a SOFT HYPHEN plus a space (`meth\u{AD} ods`),
+    // which the markdown resolves when it is rendered.
+    for block in &mut out {
+        if let Some(text) = block.text.as_mut() {
+            *text = resolve_soft_hyphens(text);
+        }
+        for row in block
+            .header
+            .iter_mut()
+            .chain(block.rows.iter_mut().flatten())
+        {
+            for cell in row {
+                cell.text = resolve_soft_hyphens(&cell.text);
+            }
+        }
     }
+    out
 }
 
 /// Point duplicate-image figure references at the canonical image's file
@@ -1215,6 +1233,42 @@ mod tests {
         let rows = out[0].rows.as_ref().unwrap();
         assert!(rows[0][0].text_item_indices.is_empty());
         assert_eq!(rows[1][1].text_item_indices, vec![1]);
+    }
+
+    #[test]
+    fn layout_blocks_resolve_soft_hyphens_like_markdown() {
+        let page = ParsedPage {
+            model_blocks: vec![crate::table_model::ModelBlock {
+                bbox: Rect {
+                    x: 50.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 40.0,
+                },
+                class: crate::table_model::BLOCK_CLASSES
+                    .iter()
+                    .position(|c| *c == "Text")
+                    .expect("a Text class"),
+                text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
+            }],
+            ..page_with(1, vec![])
+        };
+        let out = layout_blocks(&page, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].text.as_deref(),
+            Some("Most methods obtain bounding boxes")
+        );
+
+        let table = PositionedBlock::new(
+            Block::MergedTable {
+                rows: vec![vec![SpanCell::new("bound\u{AD} ing box")]],
+                header_rows: 0,
+            },
+            None,
+        );
+        let out = layout_blocks(&page_with(1, vec![]), &[table]);
+        assert_eq!(out[0].rows.as_ref().unwrap()[0][0].text, "bounding box");
     }
 
     #[test]
