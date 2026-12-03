@@ -9,13 +9,17 @@ use liteparse::{LiteParse, LiteParseConfig};
 /// one word as two objects with no space between them and must stay one word. The third
 /// line's word is kerned apart inside one object, and a lone space object drawn later in the
 /// content stream (another run's trailing space) lands in that gap: it isn't this word's
-/// break, so the word stays whole.
+/// break, so the word stays whole. The fourth line is how InDesign marks a hyphenation
+/// point: a zero-width space inside `/Span << /ActualText (\xAD) >>`, between the two
+/// halves of the word. It stands for a soft hyphen, not a space, so the word stays whole.
 fn heading_pdf() -> Vec<u8> {
     let content = "BT /F1 1 Tf 12 0 0 12 72 700 Tm (51-8.1)Tj 2.84 0 Td ( )Tj 0.16 0 Td \
 (Savings Provisions)Tj ET\n\
 BT /F1 1 Tf 12 0 0 12 72 670 Tm (51-9.1 Auth)Tj (ority)Tj ET\n\
 BT /F1 1 Tf 12 0 0 12 72 640 Tm [(Ch) -30 (apter)]TJ ET\n\
-BT /F1 1 Tf 12 0 0 12 85 640 Tm ( )Tj ET";
+BT /F1 1 Tf 12 0 0 12 85 640 Tm ( )Tj ET\n\
+BT /F1 1 Tf 0 TL 12 0 0 12 72 610 Tm (com)Tj /Span << /ActualText (\\255) >> BDC 2.1 0 Td \
+( )Tj EMC T* (parability)Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -65,6 +69,11 @@ async fn lone_space_object_keeps_word_break() {
         .collect();
     assert_eq!(
         lines,
-        ["51-8.1 Savings Provisions", "51-9.1 Authority", "Chapter"]
+        [
+            "51-8.1 Savings Provisions",
+            "51-9.1 Authority",
+            "Chapter",
+            "comparability"
+        ]
     );
 }

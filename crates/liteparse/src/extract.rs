@@ -1953,7 +1953,10 @@ fn tracking_line(
 /// The skipped object still marks the word break: this keeps the viewport origin of every
 /// top-level zero-width text object that draws at least one glyph, so the missing-space
 /// recovery can honour it. Objects that draw nothing (an empty `()Tj`, or a `BT`…`ET` that
-/// only sets a font, which many generators emit mid-word) are not word breaks. Built only
+/// only sets a font, which many generators emit mid-word) are not word breaks, and neither
+/// is a space marked as standing for other text: InDesign draws one at each hyphenation
+/// point inside `/Span << /ActualText (\xAD) >>` ("com-parability"), and PDFium reads that
+/// soft hyphen back as an empty string. Built only
 /// when the recovery first needs it, once per page for both extraction passes.
 struct DroppedSpaces {
     /// (y, x, content-stream index) of each such object, sorted by y.
@@ -1980,6 +1983,9 @@ impl DroppedSpaces {
             if (b.right - b.left).abs() < 0.01
                 && (b.top - b.bottom).abs() < 0.01
                 && object.glyph_codes().is_some_and(|c| !c.is_empty())
+                && object
+                    .actual_text()
+                    .is_none_or(|t| !t.is_empty() && t.chars().all(char::is_whitespace))
             {
                 let (x, y) = vp_xform.transform_point(b.left, b.bottom);
                 origins.push((y, x, index));

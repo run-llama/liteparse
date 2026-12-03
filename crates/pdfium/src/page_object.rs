@@ -259,6 +259,38 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
         })
     }
 
+    /// The `/ActualText` of the innermost marked-content section around the object that
+    /// has one (`/Span << /ActualText (...) >> BDC`): the text the object stands for, which
+    /// replaces what it draws. `None` when no mark carries one, or when the PDFium build
+    /// lacks the calls.
+    pub fn actual_text(&self) -> Option<String> {
+        let count_marks = crate::ffi_fn!(FPDFPageObj_CountMarks)?;
+        let get_mark = crate::ffi_fn!(FPDFPageObj_GetMark)?;
+        let get_string = crate::ffi_fn!(FPDFPageObjMark_GetParamStringValue)?;
+        // SAFETY: `handle` is a live page object; marks are read by index below its count.
+        let n = unsafe { count_marks(self.handle) };
+        let key = c"ActualText";
+        for index in (0..n.max(0)).rev() {
+            let mark = unsafe { get_mark(self.handle, index as std::os::raw::c_ulong) };
+            if mark.is_null() {
+                continue;
+            }
+            let mut len: std::os::raw::c_ulong = 0;
+            // SAFETY: a null buffer with length 0 only asks for the needed size in bytes.
+            if unsafe { get_string(mark, key.as_ptr(), std::ptr::null_mut(), 0, &mut len) } == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+            // SAFETY: `buf` holds `len` bytes.
+            if unsafe { get_string(mark, key.as_ptr(), buf.as_mut_ptr(), len, &mut len) } == 0 {
+                continue;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(String::from_utf16_lossy(&buf[..end]));
+        }
+        None
+    }
+
     /// The char codes a text object draws (`FPDFTextObj_GetGlyphs`), read from the object
     /// itself rather than the text page, which leaves some objects out. `None` for other
     /// objects, on error, or when the PDFium build lacks the calls.
