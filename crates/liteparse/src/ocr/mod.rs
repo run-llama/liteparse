@@ -68,6 +68,16 @@ pub type OcrFuture<'a> = Pin<
     Box<dyn Future<Output = Result<Vec<OcrResult>, Box<dyn std::error::Error + Send + Sync>>> + 'a>,
 >;
 
+/// A high-resolution greyscale raster of the same page as the OCR image, for engines that
+/// re-read small print from it (ocria-nano's selective high-res pass). Same page area as the
+/// OCR image, at `w / image width` times its scale.
+#[derive(Debug)]
+pub struct HiresImage {
+    pub data: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+}
+
 pub struct OcrOptions {
     pub language: String,
     /// Resolution (pixels per inch) the page image was rendered at. OCR engines
@@ -81,6 +91,8 @@ pub struct OcrOptions {
     /// Read large pages of dense small text in overlapping tiles (see
     /// `LiteParseConfig::ocr_tiling`). Only ocria-nano tiles; the other engines ignore it.
     pub tiling: bool,
+    /// High-resolution raster of the page for re-reading small lines (None = no second pass).
+    pub hires: Option<std::sync::Arc<HiresImage>>,
 }
 
 /// On native targets, `OcrEngine` and its returned futures must be `Send` so
@@ -194,6 +206,7 @@ mod tests {
             dpi: 150.0,
             request_fields: Default::default(),
             tiling: false,
+            hires: None,
         };
         let r = engine.recognize(&[], 1, 1, &opts).await.unwrap();
         assert_eq!(r.len(), 1);
