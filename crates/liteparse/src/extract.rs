@@ -1951,15 +1951,21 @@ fn tracking_line(
 /// object's box has zero width and PDFium skips it, so the gap is left to PDFium's own
 /// space heuristic, which misses a word space set narrower than usual ("51-8.1Savings").
 /// The skipped object still marks the word break: this keeps the viewport origin of every
-/// top-level zero-width text object so the missing-space recovery can honour it.
+/// top-level zero-width text object that draws at least one glyph, so the missing-space
+/// recovery can honour it. Objects that draw nothing (an empty `()Tj`, or a `BT`…`ET` that
+/// only sets a font, which many generators emit mid-word) are not word breaks. Built only
+/// when the recovery first needs it, once per page for both extraction passes.
 struct DroppedSpaces {
-    /// (y, x) viewport origins, sorted by y.
-    origins: Vec<(f32, f32)>,
+    /// (y, x, content-stream index) of each such object, sorted by y.
+    origins: Vec<(f32, f32, usize)>,
+    /// Content-stream index of every top-level text object, by `PageObject::id`.
+    order: std::collections::HashMap<usize, usize>,
 }
 
 impl DroppedSpaces {
     fn new(page: &Page, vp_xform: &pdfium::ViewportTransform) -> Self {
         let mut origins = Vec::new();
+        let mut order = std::collections::HashMap::new();
         for index in 0..page.object_count() {
             let Some(object) = page.object(index) else {
                 continue;
@@ -1967,26 +1973,47 @@ impl DroppedSpaces {
             if object.kind() != pdfium::PageObjectKind::Text {
                 continue;
             }
+            order.insert(object.id(), index);
             let Some(b) = object.bounds() else {
                 continue;
             };
-            if (b.right - b.left).abs() < 0.01 && (b.top - b.bottom).abs() < 0.01 {
+            if (b.right - b.left).abs() < 0.01
+                && (b.top - b.bottom).abs() < 0.01
+                && object.glyph_codes().is_some_and(|c| !c.is_empty())
+            {
                 let (x, y) = vp_xform.transform_point(b.left, b.bottom);
-                origins.push((y, x));
+                origins.push((y, x, index));
             }
         }
         origins.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Self { origins }
+        Self { origins, order }
     }
 
-    /// Whether a skipped text object sits on `baseline` (within `y_tol`) with its
-    /// origin after `after` and no further than `before` along the line.
-    fn between(&self, baseline: f32, y_tol: f32, after: f32, before: f32) -> bool {
-        let start = self.origins.partition_point(|&(y, _)| y < baseline - y_tol);
+    /// Whether a skipped text object sits on `baseline` (within `y_tol`) with its origin
+    /// after `after` and no further than `before` along the line, and is drawn between the
+    /// objects of the two glyphs around the gap (`prev_object`, `next_object`). The content
+    /// order keeps a space object that belongs to other text (a cell's trailing space under a
+    /// right-aligned number, say) from splitting a word it happens to lie inside.
+    fn between(
+        &self,
+        baseline: f32,
+        y_tol: f32,
+        (after, before): (f32, f32),
+        (prev_object, next_object): (Option<usize>, Option<usize>),
+    ) -> bool {
+        let (Some(&prev), Some(&next)) = (
+            prev_object.and_then(|o| self.order.get(&o)),
+            next_object.and_then(|o| self.order.get(&o)),
+        ) else {
+            return false;
+        };
+        let start = self
+            .origins
+            .partition_point(|&(y, _, _)| y < baseline - y_tol);
         self.origins[start..]
             .iter()
-            .take_while(|&&(y, _)| y <= baseline + y_tol)
-            .any(|&(_, x)| x > after && x <= before)
+            .take_while(|&&(y, _, _)| y <= baseline + y_tol)
+            .any(|&(_, x, index)| x > after && x <= before && prev < index && index < next)
     }
 }
 
@@ -2138,14 +2165,15 @@ fn extract_page_text_items(
         output_options,
         math_chars,
     );
-    let (items, cal, tight) = extract_page_text_items_pass(args, None)?;
+    let dropped_spaces = std::cell::OnceCell::new();
+    let (items, cal, tight) = extract_page_text_items_pass(args, &dropped_spaces, None)?;
     if !tight {
         return Ok(items);
     }
     // A font set tighter than its space metric is only known once the page has shown a few
     // of its spaces, so the words before that fused ("believeIamjust"); read the page once
     // more with the calibration known from the start.
-    let (items, _, _) = extract_page_text_items_pass(args, Some(cal))?;
+    let (items, _, _) = extract_page_text_items_pass(args, &dropped_spaces, Some(cal))?;
     Ok(items)
 }
 
@@ -2161,6 +2189,7 @@ fn extract_page_text_items_pass(
         &ExtractionOutputOptions,
         &std::collections::HashSet<i32>,
     ),
+    dropped_spaces: &std::cell::OnceCell<DroppedSpaces>,
     seed_cal: Option<SpaceCal>,
 ) -> Result<(Vec<TextItem>, SpaceCal, bool), LiteParseError> {
     let ExtractionOutputOptions {
@@ -2221,7 +2250,6 @@ fn extract_page_text_items_pass(
     );
 
     let (tracking_spaces, tracking) = tracking_generated_spaces(text_page, char_count);
-    let dropped_spaces = DroppedSpaces::new(page, &vp_xform);
     for i in 0..char_count {
         let ch = text_page.char_at_unchecked(i);
         let cv = CharView {
@@ -2719,18 +2747,22 @@ fn extract_page_text_items_pass(
                 // A space the PDF draws as its own zero-width object (see `DroppedSpaces`):
                 // the glyph after it starts past the previous glyph, so the word break is real
                 // even when the gap is narrower than the threshold above.
-                let drawn_space = loose_gap > 0.0
-                    && seg.rotation_deg.abs() < 1.0
-                    && !seg.dir_is_rtl(c)
-                    && baseline.is_some_and(|b| {
-                        dropped_spaces.between(
-                            b,
-                            0.2 * em_vp,
-                            seg.last_char_loose_left,
-                            vp_loose.left.min(vp_strict.left),
-                        )
-                    });
-                if (both_alnum && thresh > 0.0 && loose_gap > thresh) || drawn_space {
+                let drawn_space = || {
+                    loose_gap > 0.0
+                        && seg.rotation_deg.abs() < 1.0
+                        && !seg.dir_is_rtl(c)
+                        && baseline.is_some_and(|b| {
+                            dropped_spaces
+                                .get_or_init(|| DroppedSpaces::new(page, &vp_xform))
+                                .between(
+                                    b,
+                                    0.2 * em_vp,
+                                    (seg.last_char_loose_left, vp_loose.left.min(vp_strict.left)),
+                                    (seg.last_char_object, cv.text_object().map(|o| o as usize)),
+                                )
+                        })
+                };
+                if (both_alnum && thresh > 0.0 && loose_gap > thresh) || drawn_space() {
                     seg.text.push(' ');
                     seg.break_word();
                 }
@@ -4473,6 +4505,8 @@ struct SegmentBuilder {
     // that matches the segment's writing direction.
     last_char_left: f32,
     last_char_loose_left: f32,
+    // Text object that drew the last char (`PageObject::id`); `None` for a generated one.
+    last_char_object: Option<usize>,
     // Writing direction of the segment, latched from its first strong-direction
     // character. Stays `None` through leading neutrals (digits, punctuation) so
     // a segment opening with "(" still picks up RTL from the Hebrew/Arabic
@@ -4552,6 +4586,7 @@ impl SegmentBuilder {
             last_char_loose_right: f32::MIN,
             last_char_left: f32::MAX,
             last_char_loose_left: f32::MAX,
+            last_char_object: None,
             dir_rtl: None,
             last_char_bottom: f32::MIN,
             last_char_baseline: None,
@@ -4750,6 +4785,7 @@ impl SegmentBuilder {
         self.last_char_loose_right = vp_loose.right;
         self.last_char_left = vp_strict.left;
         self.last_char_loose_left = vp_loose.left;
+        self.last_char_object = cv.text_object().map(|o| o as usize);
         self.last_char_bottom = vp_strict.bottom;
         self.last_char_baseline = baseline;
         self.last_char_loose_height = (vp_loose.bottom - vp_loose.top).abs();
@@ -4901,6 +4937,7 @@ impl SegmentBuilder {
             self.last_char_loose_right = vp_loose.right;
             self.last_char_left = vp_strict.left;
             self.last_char_loose_left = vp_loose.left;
+            self.last_char_object = cv.text_object().map(|o| o as usize);
             self.last_char_bottom = vp_strict.bottom;
             self.last_char_baseline = baseline;
             self.last_char_loose_height = (vp_loose.bottom - vp_loose.top).abs();

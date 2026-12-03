@@ -6,11 +6,16 @@ use liteparse::{LiteParse, LiteParseConfig};
 /// are separate text objects, and the title starts only 0.16 em after the space's origin,
 /// so the gap is narrower than a normal word space. Helvetica's space glyph has no
 /// outline, so PDFium drops the space object from the text page. The second line draws
-/// one word as two objects with no space between them and must stay one word.
+/// one word as two objects with no space between them and must stay one word. The third
+/// line's word is kerned apart inside one object, and a lone space object drawn later in the
+/// content stream (another run's trailing space) lands in that gap: it isn't this word's
+/// break, so the word stays whole.
 fn heading_pdf() -> Vec<u8> {
     let content = "BT /F1 1 Tf 12 0 0 12 72 700 Tm (51-8.1)Tj 2.84 0 Td ( )Tj 0.16 0 Td \
 (Savings Provisions)Tj ET\n\
-BT /F1 1 Tf 12 0 0 12 72 670 Tm (51-9.1 Auth)Tj (ority)Tj ET";
+BT /F1 1 Tf 12 0 0 12 72 670 Tm (51-9.1 Auth)Tj (ority)Tj ET\n\
+BT /F1 1 Tf 12 0 0 12 72 640 Tm [(Ch) -30 (apter)]TJ ET\n\
+BT /F1 1 Tf 12 0 0 12 85 640 Tm ( )Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -58,5 +63,8 @@ async fn lone_space_object_keeps_word_break() {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    assert_eq!(lines, ["51-8.1 Savings Provisions", "51-9.1 Authority"]);
+    assert_eq!(
+        lines,
+        ["51-8.1 Savings Provisions", "51-9.1 Authority", "Chapter"]
+    );
 }

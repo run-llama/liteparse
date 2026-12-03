@@ -259,6 +259,25 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
         })
     }
 
+    /// The char codes a text object draws (`FPDFTextObj_GetGlyphs`), read from the object
+    /// itself rather than the text page, which leaves some objects out. `None` for other
+    /// objects, on error, or when the PDFium build lacks the calls.
+    pub fn glyph_codes(&self) -> Option<Vec<u32>> {
+        if self.kind() != PageObjectKind::Text {
+            return None;
+        }
+        let count_glyphs = crate::ffi_fn!(FPDFTextObj_CountGlyphs)?;
+        let get_glyphs = crate::ffi_fn!(FPDFTextObj_GetGlyphs)?;
+        // SAFETY: `handle` is a live text object; `glyphs` holds `n` records.
+        let n = unsafe { count_glyphs(self.handle) };
+        let len = usize::try_from(n).ok()?;
+        let mut glyphs = vec![pdfium_sys::FPDF_GLYPH_LP::default(); len];
+        if len > 0 && unsafe { get_glyphs(self.handle, 0, n, glyphs.as_mut_ptr()) } != n {
+            return None;
+        }
+        Some(glyphs.iter().map(|g| g.char_code).collect())
+    }
+
     /// The object's bounding box (`FPDFPageObj_GetBounds`) in the space pdfium
     /// reports it in — its own matrix applied, ancestor form matrices not — as a
     /// y-up rect (`top > bottom`).
