@@ -3819,11 +3819,6 @@ const RULED_VLINE_MIN_COVERAGE: f32 = 0.2;
 /// table-detection pass on the page. The global ruled pass, the per-region
 /// ruled pass, the leaf-veto re-check, and the rule-band pass all consume the
 /// same segments; extracting per call would redo the work once per region.
-pub(super) struct ShadedRect {
-    bbox: Rect,
-    fill: String,
-}
-
 pub(super) struct RuleSegments {
     /// Horizontal segments, clustered by y.
     hs: Vec<HSeg>,
@@ -3838,6 +3833,13 @@ pub(super) struct RuleSegments {
     soft_hs: Vec<HSeg>,
     /// Visible (non-white, non-transparent) filled rectangles in painting order.
     shaded: Vec<ShadedRect>,
+}
+
+/// A visible filled rectangle and its normalised ARGB fill, kept so a ruled
+/// table can tell a shaded header row from its body (`shaded_first_row_eligible`).
+pub(super) struct ShadedRect {
+    bbox: Rect,
+    fill: String,
 }
 
 pub(super) fn extract_rule_segments(graphics: &[GraphicPrimitive]) -> RuleSegments {
@@ -5390,7 +5392,6 @@ fn build_ruled_table(
 /// magnitude; a stub on a real column edge leaves it flat.
 const STRADDLE_IMPROVEMENT: f32 = 0.05;
 
-#[allow(clippy::too_many_arguments)]
 /// Return the topmost visible background fill covering `(x0..x1, y0..y1)`.
 ///
 /// Iterates `shaded` in reverse painting order so a header row fill painted on
@@ -5462,6 +5463,7 @@ fn shaded_first_row_eligible(
     !(1..n_rows).any(|r| row_uniform_shade(r) == Some(header_fill))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ruled_table_from(
     hs: &[HSeg],
     soft_hs: &[HSeg],
