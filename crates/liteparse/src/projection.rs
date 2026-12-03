@@ -3802,8 +3802,14 @@ fn xy_bucket_pt(length: f32) -> f32 {
 /// Density threshold for a "valley", expressed as a fraction of the local
 /// median non-zero bucket density.
 const XY_T_DENS: f32 = 0.10;
-/// Minimum vertical-cut (column gutter) valley width.
+/// Minimum vertical-cut (column gutter) valley width for body text.
 const XY_MIN_V_VALLEY_PT: f32 = 8.0;
+/// Small print sets its columns closer together: on 6 pt encyclopedia and newspaper pages the
+/// gutter is narrower than 8 pt. So the minimum is this multiple of the median line height,
+/// clamped to `XY_MIN_V_VALLEY_FLOOR_PT..=XY_MIN_V_VALLEY_PT`. Counted in 2 pt buckets, that
+/// is the same 4-bucket minimum as before once lines are taller than 10 pt.
+const XY_MIN_V_VALLEY_FACTOR: f32 = 0.6;
+const XY_MIN_V_VALLEY_FLOOR_PT: f32 = 4.0;
 /// Minimum horizontal-cut (row gap) valley width, expressed as a multiple of
 /// the median line height.
 const XY_MIN_H_VALLEY_FACTOR: f32 = 1.4;
@@ -4078,7 +4084,9 @@ fn xy_find_best_cut(
     }
 
     let min_valley_pt = match axis {
-        CutAxis::Vertical => XY_MIN_V_VALLEY_PT,
+        CutAxis::Vertical => {
+            (median_h * XY_MIN_V_VALLEY_FACTOR).clamp(XY_MIN_V_VALLEY_FLOOR_PT, XY_MIN_V_VALLEY_PT)
+        }
         CutAxis::Horizontal => median_h * XY_MIN_H_VALLEY_FACTOR,
     };
     let min_valley_buckets = ((min_valley_pt / bucket_pt).ceil() as usize).max(1);
@@ -6433,6 +6441,43 @@ mod tests {
             .collect();
         let region = xy_cut(&items, 612.0, 792.0, &[]);
         assert!(matches!(region.kind, RegionKind::Leaf { .. }));
+    }
+
+    /// Two columns of `line_h`-pt lines with a 6 pt gutter (x 250..256); the vertical cut
+    /// the density valley finds, if any.
+    fn vertical_cut_across_6pt_gutter(line_h: f32) -> Option<CutCandidate> {
+        let mut items = Vec::new();
+        for row in 0..8 {
+            let y = 100.0 + row as f32 * line_h * 1.25;
+            items.push(item_at("left column text", 50.0, y, 200.0, line_h));
+            items.push(item_at("right column text", 256.0, y, 200.0, line_h));
+        }
+        let idxs: Vec<usize> = (0..items.len()).collect();
+        let bbox = Rect {
+            x: 50.0,
+            y: 100.0,
+            width: 406.0,
+            height: 8.0 * line_h * 1.25,
+        };
+        xy_find_best_cut(&items, &idxs, &bbox, CutAxis::Vertical, line_h, &[])
+    }
+
+    #[test]
+    fn column_gutter_minimum_scales_down_for_small_print() {
+        // 6 pt lines (encyclopedia and newspaper small print) set their columns a few points
+        // apart; a fixed 8 pt minimum never sees the gutter (#708).
+        let cut = vertical_cut_across_6pt_gutter(6.0).expect("6 pt gutter between 6 pt lines");
+        assert!(cut.position > 250.0 && cut.position < 256.0);
+        // Body text keeps the 8 pt minimum: a 6 pt gap between 12 pt lines is no gutter.
+        assert!(vertical_cut_across_6pt_gutter(12.0).is_none());
+    }
+
+    #[test]
+    fn column_gutter_minimum_is_back_to_8pt_just_above_10pt_lines() {
+        // 0.6 x 10 pt = 6 pt, 3 buckets: the 6 pt gutter still counts...
+        assert!(vertical_cut_across_6pt_gutter(10.0).is_some());
+        // ...0.6 x 10.5 pt = 6.3 pt rounds up to 4 buckets, the old 8 pt minimum.
+        assert!(vertical_cut_across_6pt_gutter(10.5).is_none());
     }
 
     fn text_item(text: &str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
