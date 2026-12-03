@@ -420,7 +420,7 @@ impl LiteParse {
 
     /// The layout model (LayoutNet) a parse would run: the one given to
     /// [`Self::with_table_net`], else `config.table_model`, else (with the
-    /// OCRia-nano backend) the installed package's. Loaded once per process.
+    /// OCRia-nano backend) the installed package's. Loaded and cached per path.
     pub fn layout_model(&self) -> Option<&'static crate::table_model::net::TableNet> {
         self.table_net_override.or_else(|| {
             self.config
