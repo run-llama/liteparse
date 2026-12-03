@@ -5937,6 +5937,16 @@ fn find_bucket(boundaries: &[f32], val: f32) -> Option<usize> {
     None
 }
 
+/// A ruled grid component found in page graphics: its bbox and the positions of its rules.
+#[derive(Debug, Clone)]
+pub(crate) struct TableGrid {
+    pub(crate) rect: Rect,
+    /// x of each vertical rule, ascending.
+    pub(crate) xs: Vec<f32>,
+    /// y of each horizontal rule, ascending.
+    pub(crate) ys: Vec<f32>,
+}
+
 /// Detect candidate ruled-table bounding rectangles from page graphics alone.
 ///
 /// Unlike `detect_ruled_tables`, this runs *before* projection and ignores text
@@ -5952,6 +5962,19 @@ pub fn detect_table_rects(
     page_width: f32,
     page_height: f32,
 ) -> Vec<Rect> {
+    detect_table_grids(graphics, page_width, page_height)
+        .into_iter()
+        .map(|g| g.rect)
+        .collect()
+}
+
+/// [`detect_table_rects`] with each grid's rule positions, so a caller can look at what
+/// sits in its cells.
+pub(crate) fn detect_table_grids(
+    graphics: &[GraphicPrimitive],
+    page_width: f32,
+    page_height: f32,
+) -> Vec<TableGrid> {
     let (hs, vs, _) = extract_h_v_segments(graphics);
     let hs = cluster_h_segments(hs);
     let vs = cluster_v_segments(vs);
@@ -5961,8 +5984,8 @@ pub fn detect_table_rects(
     let components = find_grid_components(&hs, &vs);
     let mut out = Vec::new();
     for (h_idx, v_idx) in components {
-        let ys: Vec<f32> = h_idx.iter().map(|&i| hs[i].y).collect();
-        let xs: Vec<f32> = v_idx.iter().map(|&i| vs[i].x).collect();
+        let mut ys: Vec<f32> = h_idx.iter().map(|&i| hs[i].y).collect();
+        let mut xs: Vec<f32> = v_idx.iter().map(|&i| vs[i].x).collect();
         let y_min = ys.iter().copied().fold(f32::INFINITY, f32::min);
         let y_max = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let x_min = xs.iter().copied().fold(f32::INFINITY, f32::min);
@@ -5981,11 +6004,17 @@ pub fn detect_table_rects(
         {
             continue;
         }
-        out.push(Rect {
-            x: x_min,
-            y: y_min,
-            width: w,
-            height: h,
+        ys.sort_by(f32::total_cmp);
+        xs.sort_by(f32::total_cmp);
+        out.push(TableGrid {
+            rect: Rect {
+                x: x_min,
+                y: y_min,
+                width: w,
+                height: h,
+            },
+            xs,
+            ys,
         });
     }
     out

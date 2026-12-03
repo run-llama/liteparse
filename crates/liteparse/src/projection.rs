@@ -3305,6 +3305,91 @@ pub fn project_pages_for_markdown(pages: Vec<Page>) -> Vec<ParsedPage> {
     project_pages(pages, true)
 }
 
+/// A ruled grid is a layout frame (newspaper column rules, article boxes) rather than a table
+/// when the cell a typical text line sits in holds at least this many lines...
+const FRAME_MIN_LINES_PER_CELL: usize = 6;
+/// ...and those lines fill, on average, at least this fraction of their cell's width, as
+/// prose does (`XY_COLUMN_MIN_FILL` makes the same call for column splits). Table cells hold a
+/// line or a few, and values leave most of the cell empty.
+const FRAME_MIN_FILL: f32 = 0.6;
+/// Rule pairs closer than this bound no text cell (a double rule, a border's inner line).
+const FRAME_MIN_CELL_WIDTH_PT: f32 = 20.0;
+
+/// Whether `grid` frames running text instead of tabulating it. A frame must not become an
+/// XY-cut obstacle: it would block every column cut inside it, and the columns would be read
+/// across, line by line (#708).
+fn is_layout_frame(grid: &crate::markdown_layout::TableGrid, items: &[TextItem]) -> bool {
+    let (xs, ys) = (&grid.xs, &grid.ys);
+    if xs.len() < 2 || ys.len() < 2 {
+        return false;
+    }
+    let n_rows = ys.len() - 1;
+    // (cell index, item) for each item inside a text cell; a list per cell would cost one
+    // allocation per cell, and a dense grid can have millions of cells
+    let mut placed: Vec<(usize, &TextItem)> = Vec::new();
+    for it in items {
+        if it.text.trim().is_empty() {
+            continue;
+        }
+        let (cx, cy) = (it.x + it.width / 2.0, it.y + it.height / 2.0);
+        let col = xs.partition_point(|&x| x < cx);
+        let row = ys.partition_point(|&y| y < cy);
+        // outside the grid, or centred on a rule
+        if !(1..xs.len()).contains(&col)
+            || !(1..ys.len()).contains(&row)
+            || xs[col] == cx
+            || ys[row] == cy
+            || xs[col] - xs[col - 1] < FRAME_MIN_CELL_WIDTH_PT
+        {
+            continue;
+        }
+        placed.push(((col - 1) * n_rows + row - 1, it));
+    }
+    // by cell, then top to bottom; stable, so items on the same y keep their order
+    placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.y.total_cmp(&b.1.y)));
+
+    // (lines, mean fill) per cell that holds text
+    let mut stats: Vec<(usize, f32)> = Vec::new();
+    for group in placed.chunk_by(|a, b| a.0 == b.0) {
+        let col = group[0].0 / n_rows;
+        let cell_width = xs[col + 1] - xs[col];
+        // (top, height, left, right) of each line
+        let mut lines: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for &(_, it) in group {
+            match lines.last_mut() {
+                Some(l) if (it.y - l.0).abs() < 0.5 * l.1.max(it.height) => {
+                    l.2 = l.2.min(it.x);
+                    l.3 = l.3.max(it.x + it.width);
+                }
+                _ => lines.push((it.y, it.height.max(1.0), it.x, it.x + it.width)),
+            }
+        }
+        let fill = lines
+            .iter()
+            .map(|l| ((l.3 - l.2) / cell_width).min(1.0))
+            .sum::<f32>()
+            / lines.len() as f32;
+        stats.push((lines.len(), fill));
+    }
+    if stats.is_empty() {
+        return false;
+    }
+
+    // weighted by lines: the cell a typical line sits in, not a typical cell
+    stats.sort_by_key(|s| s.0);
+    let total: usize = stats.iter().map(|s| s.0).sum();
+    let mut seen = 0;
+    let median_lines = stats
+        .iter()
+        .find(|s| {
+            seen += s.0;
+            seen * 2 >= total
+        })
+        .map_or(0, |s| s.0);
+    let mean_fill = stats.iter().map(|s| s.0 as f32 * s.1).sum::<f32>() / total as f32;
+    median_lines >= FRAME_MIN_LINES_PER_CELL && mean_fill >= FRAME_MIN_FILL
+}
+
 fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
     pages
         .into_iter()
@@ -3345,11 +3430,16 @@ fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
             // so a table's inter-column gaps don't get picked as page-level
             // V-cuts (column-major reading order is the dominant TEDS=0
             // failure mode on the bench: docs 083/120/130/etc.).
-            let table_rects = crate::markdown_layout::detect_table_rects(
+            let table_rects: Vec<Rect> = crate::markdown_layout::detect_table_grids(
                 &page.graphics,
                 page.page_width,
                 page.page_height,
-            );
+            )
+            .into_iter()
+            // a frame of rules around running text is no table to keep whole
+            .filter(|grid| !is_layout_frame(grid, &page.text_items))
+            .map(|grid| grid.rect)
+            .collect();
             let mut obstacles: Vec<Rect> = Vec::with_capacity(figures.len() + table_rects.len());
             obstacles.extend(figures.iter().cloned());
             obstacles.extend(table_rects.iter().cloned());
@@ -6343,6 +6433,148 @@ mod tests {
             .collect();
         let region = xy_cut(&items, 612.0, 792.0, &[]);
         assert!(matches!(region.kind, RegionKind::Leaf { .. }));
+    }
+
+    fn text_item(text: &str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
+        TextItem {
+            text: text.to_string(),
+            x,
+            y,
+            width,
+            height,
+            ..Default::default()
+        }
+    }
+
+    fn rule(x1: f32, y1: f32, x2: f32, y2: f32) -> GraphicPrimitive {
+        GraphicPrimitive::Stroke {
+            x1,
+            y1,
+            x2,
+            y2,
+            color: None,
+            width: 0.5,
+        }
+    }
+
+    const LEFT_PROSE: &str = "the left column runs on with prose here";
+    const RIGHT_PROSE: &str = "and the right column holds prose as well";
+
+    /// A box of rules around two columns of prose, one row high: the column rule between
+    /// them and the box edges form a 2-cell grid.
+    fn framed_two_column_page() -> Page {
+        let mut text_items = Vec::new();
+        for row in 0..8 {
+            let y = 100.0 + row as f32 * 15.0;
+            text_items.push(text_item(LEFT_PROSE, 45.0, y, 245.0, 12.0));
+            text_items.push(text_item(RIGHT_PROSE, 300.0, y, 255.0, 12.0));
+        }
+        Page {
+            ocr_deskew: None,
+            page_number: 1,
+            page_label: None,
+            page_width: 612.0,
+            page_height: 792.0,
+            content_bounds: None,
+            graphics: vec![
+                rule(40.0, 90.0, 560.0, 90.0),
+                rule(40.0, 300.0, 560.0, 300.0),
+                rule(40.0, 90.0, 40.0, 300.0),
+                rule(295.0, 90.0, 295.0, 300.0),
+                rule(560.0, 90.0, 560.0, 300.0),
+            ],
+            vector_graphics: None,
+            text_items,
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+        }
+    }
+
+    fn grid(xs: &[f32], ys: &[f32]) -> crate::markdown_layout::TableGrid {
+        crate::markdown_layout::TableGrid {
+            rect: Rect {
+                x: xs[0],
+                y: ys[0],
+                width: xs[xs.len() - 1] - xs[0],
+                height: ys[ys.len() - 1] - ys[0],
+            },
+            xs: xs.to_vec(),
+            ys: ys.to_vec(),
+        }
+    }
+
+    #[test]
+    fn layout_frame_needs_many_lines_that_fill_their_cell() {
+        // Two column cells of eight full-width prose lines: a frame.
+        let page = framed_two_column_page();
+        let frame = grid(&[40.0, 295.0, 560.0], &[90.0, 300.0]);
+        assert!(is_layout_frame(&frame, &page.text_items));
+
+        // A ruled table of values, one short line per cell.
+        let (xs, ys) = (
+            [40.0, 200.0, 300.0, 400.0],
+            [90.0, 110.0, 130.0, 150.0, 170.0],
+        );
+        let mut values = Vec::new();
+        for &top in &ys[..4] {
+            for &left in &xs[..3] {
+                values.push(text_item("1,234.5", left + 4.0, top + 6.0, 30.0, 8.0));
+            }
+        }
+        assert!(!is_layout_frame(&grid(&xs, &ys), &values));
+
+        // Full-width text that wraps to three lines per cell is still a table.
+        let ys = [90.0, 130.0, 170.0];
+        let mut wrapped = Vec::new();
+        for &top in &ys[..2] {
+            for line in 0..3 {
+                let y = top + 4.0 + line as f32 * 11.0;
+                wrapped.push(text_item("a long description", 44.0, y, 150.0, 8.0));
+            }
+        }
+        assert!(!is_layout_frame(&grid(&[40.0, 200.0], &ys), &wrapped));
+
+        // A tall cell of many short values is a column of numbers, not prose.
+        let column: Vec<TextItem> = (0..10)
+            .map(|row| text_item("12", 44.0, 94.0 + row as f32 * 11.0, 12.0, 8.0))
+            .collect();
+        assert!(!is_layout_frame(
+            &grid(&[40.0, 200.0], &[90.0, 210.0]),
+            &column
+        ));
+    }
+
+    #[test]
+    fn rule_frame_around_prose_columns_does_not_block_the_column_cut() {
+        // Newspaper column rules and article boxes form a ruled grid. Treated as a table, it
+        // blocks every cut through it and the columns are read across, line by line (#708).
+        let page = framed_two_column_page();
+        assert_eq!(
+            crate::markdown_layout::detect_table_rects(
+                &page.graphics,
+                page.page_width,
+                page.page_height
+            )
+            .len(),
+            1
+        );
+        let parsed = project_pages_to_grid(vec![page]).remove(0);
+        assert!(has_vertical_split(&parsed.regions));
+        assert!(
+            parsed
+                .projected_lines
+                .iter()
+                .all(|l| !(l.text.contains("left column") && l.text.contains("right column"))),
+            "columns read across: {:?}",
+            parsed
+                .projected_lines
+                .iter()
+                .map(|l| &l.text)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
