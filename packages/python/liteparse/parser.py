@@ -205,6 +205,7 @@ def _convert_native_result(native_result: Any) -> ParseResult:
                         y=w.y,
                         width=w.width,
                         height=w.height,
+                        confidence=w.confidence,
                     )
                     for w in getattr(item, "words", [])
                 ],

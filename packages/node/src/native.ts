@@ -95,6 +95,7 @@ export interface NativeWordBox {
   y: number;
   width: number;
   height: number;
+  confidence?: number;
 }
 
 export interface NativeTextItem {
