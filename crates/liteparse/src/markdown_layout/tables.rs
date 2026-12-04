@@ -485,6 +485,44 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
     cells
 }
 
+/// Verified word geometry for the spans that make up `cell`. `None` means the
+/// geometry is missing or unusable, so callers may use the character-position
+/// estimate; `Some` is authoritative and a failed anchor match must propagate.
+fn verified_cell_words<'a>(
+    line: &'a ProjectedLine,
+    cell: &TableCell,
+) -> Option<Vec<&'a crate::types::WordBox>> {
+    if line.rtl {
+        return None;
+    }
+    let mut spans: Vec<&TextItem> = line
+        .spans
+        .iter()
+        .filter(|span| !span.text.trim().is_empty())
+        .filter(|span| {
+            let centre = span.x + span.width.max(0.0) / 2.0;
+            centre >= cell.start_x - TABLE_TRACK_TOLERANCE_PT
+                && centre <= cell.end_x + TABLE_TRACK_TOLERANCE_PT
+        })
+        .collect();
+    spans.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if spans.is_empty() {
+        return None;
+    }
+    let mut words = Vec::new();
+    for span in spans {
+        let rotation = span.rotation.rem_euclid(360.0);
+        if !(rotation <= 5.0 || rotation >= 355.0) {
+            return None;
+        }
+        words.extend(verified_words(span)?);
+    }
+    if words.is_empty() || words.windows(2).any(|pair| pair[0].x > pair[1].x) {
+        return None;
+    }
+    Some(words)
+}
+
 /// When a candidate row has fewer cells than the established column count,
 /// look for cells whose x-range straddles multiple column tracks (likely two
 /// or more adjacent words that PDFium merged into a single text run) and
@@ -493,7 +531,11 @@ pub(super) fn split_cells(line: &ProjectedLine) -> Vec<TableCell> {
 ///
 /// Returns the patched cells if every short cell could be cleanly split to
 /// recover `tracks.len()` cells total; otherwise `None`.
-fn recover_merged_cell(mut cells: Vec<TableCell>, tracks: &[f32]) -> Option<Vec<TableCell>> {
+fn recover_merged_cell(
+    mut cells: Vec<TableCell>,
+    tracks: &[f32],
+    line: Option<&ProjectedLine>,
+) -> Option<Vec<TableCell>> {
     let target = tracks.len();
     if cells.len() >= target {
         return None;
@@ -524,12 +566,20 @@ fn recover_merged_cell(mut cells: Vec<TableCell>, tracks: &[f32]) -> Option<Vec<
         let i = best_i?;
         let cell = cells[i].clone();
         // Split the merged cell text at each contained track after the first.
-        let pieces = split_text_at_x_anchors(
-            cell.text.trim(),
-            cell.start_x,
-            cell.end_x - cell.start_x,
-            &best_contained[1..],
-        )?;
+        let pieces = match line.and_then(|line| verified_cell_words(line, &cell)) {
+            Some(words) => split_words_at_x_anchors(
+                &words,
+                &best_contained[1..],
+                TABLE_TRACK_TOLERANCE_PT,
+                true,
+            )?,
+            None => split_text_at_x_anchors(
+                cell.text.trim(),
+                cell.start_x,
+                cell.end_x - cell.start_x,
+                &best_contained[1..],
+            )?,
+        };
         if pieces.iter().any(|p| p.is_empty()) {
             return None;
         }
@@ -887,11 +937,15 @@ fn cells_from_pieces(
             _ => {
                 let anchors: Vec<f32> = covered[1..].iter().map(|&i| tracks[i]).collect();
                 // Real word x's first; the character-index estimate only when
-                // this piece has no verified word geometry to cut on.
-                let pieces =
-                    split_words_at_x_anchors(&span.words, &anchors, tol).or_else(|| {
-                        split_text_at_x_anchors(&span.text, span.x, span.end_x - span.x, &anchors)
-                    })?;
+                // this piece has no verified word geometry to cut on. When the
+                // geometry is present but no word boundary matches, that is
+                // evidence against a column split — falling back to the linear
+                // estimate would manufacture one inside continuous text.
+                let pieces = if span.words.is_empty() {
+                    split_text_at_x_anchors(&span.text, span.x, span.end_x - span.x, &anchors)
+                } else {
+                    split_words_at_x_anchors(&span.words, &anchors, tol, false)
+                }?;
                 let bold = is_bold_item(span.span);
                 for (idx, piece) in covered.iter().zip(pieces.iter()) {
                     if piece.is_empty() {
@@ -1023,12 +1077,15 @@ fn is_value_like(text: &str) -> bool {
 /// Returns `None` when there are too few words to host every anchor, when two
 /// anchors want the same boundary, or when an anchor's nearest boundary is
 /// further away than the track tolerance - a miss that large means no word
-/// actually starts at this column. The caller can then reject the candidate
-/// or use a different representation, depending on its detection context.
+/// actually starts at this column. With `require_gutter`, ordinary word spaces
+/// are rejected too: the boundary must be a visible column gutter. The caller
+/// can then reject the candidate or use a different representation, depending
+/// on its detection context.
 fn split_words_at_x_anchors(
     words: &[&crate::types::WordBox],
     anchors: &[f32],
     tolerance: f32,
+    require_gutter: bool,
 ) -> Option<Vec<String>> {
     if anchors.is_empty() || words.len() < anchors.len() + 1 {
         return None;
@@ -1041,6 +1098,18 @@ fn split_words_at_x_anchors(
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
         if dist > tolerance {
             return None;
+        }
+        if require_gutter {
+            // A column boundary is a visible gutter, not an ordinary word space
+            // that merely happens to start near the track. Scale the floor with
+            // the word boxes (PDFium heights track the font's line box) and keep
+            // the same absolute floor as gutter detection.
+            let gap = words[k].x - (words[k - 1].x + words[k - 1].width.max(0.0));
+            let min_gutter =
+                (words[k].height.min(words[k - 1].height) * 0.5).max(SPAN_GUTTER_MIN_PT);
+            if gap < min_gutter {
+                return None;
+            }
         }
         cuts.push(k);
     }
@@ -1552,7 +1621,7 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             // threshold — common in tightly-set numeric tables (e.g. the
             // "MEMORYBANK 5.00 4.77" case on page 6 of the AMEM paper).
             // Recover by splitting straddling cells on internal whitespace.
-            if let Some(patched) = recover_merged_cell(cells.clone(), &tracks) {
+            if let Some(patched) = recover_merged_cell(cells.clone(), &tracks, Some(&lines[j])) {
                 cells = patched;
             }
         }
@@ -1870,7 +1939,7 @@ fn absorb_header_lines(
         if absorbed.is_empty() && skipped.is_empty() && cells.len() < column_count {
             const HEADER_MAX_CELL_CHARS: usize = 30;
             let tracks: Vec<f32> = track_ranges.iter().map(|r| r.0).collect();
-            if let Some(recovered) = recover_merged_cell(cells.clone(), &tracks)
+            if let Some(recovered) = recover_merged_cell(cells.clone(), &tracks, Some(&lines[cand]))
                 && recovered
                     .iter()
                     .all(|c| c.text.chars().count() <= HEADER_MAX_CELL_CHARS)
@@ -2641,7 +2710,7 @@ fn split_description_cell_at_anchor(
     }
     // A miss with verified geometry is evidence against a column boundary.
     // Propagate it rather than guessing a split that could turn prose into a row.
-    let pieces = split_words_at_x_anchors(&words, &[anchor_x], DESC_LIST_TRACK_TOL_PT)?;
+    let pieces = split_words_at_x_anchors(&words, &[anchor_x], DESC_LIST_TRACK_TOL_PT, false)?;
     Some((pieces[0].clone(), pieces[1].clone()))
 }
 
@@ -7531,7 +7600,7 @@ mod tests {
             },
         ];
         let tracks = vec![50.0, 150.0, 250.0];
-        let out = recover_merged_cell(row, &tracks).expect("recovery should succeed");
+        let out = recover_merged_cell(row, &tracks, None).expect("recovery should succeed");
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].text, "MEMORYBANK");
         assert_eq!(out[1].text, "5.00");
@@ -7565,17 +7634,18 @@ mod tests {
         let out = recover_merged_cell(
             row(vec![7, 8], vec![(50.0, 110.0), (152.0, 160.0)]),
             &tracks,
+            None,
         )
         .unwrap();
         assert_eq!(out[0].text_item_indices, vec![7]);
         assert_eq!(out[1].text_item_indices, vec![8]);
         assert_eq!(out[2].text_item_indices, vec![9]);
         // One merged run across the track feeds both parts.
-        let out = recover_merged_cell(row(vec![7], vec![(50.0, 160.0)]), &tracks).unwrap();
+        let out = recover_merged_cell(row(vec![7], vec![(50.0, 160.0)]), &tracks, None).unwrap();
         assert_eq!(out[0].text_item_indices, vec![7]);
         assert_eq!(out[1].text_item_indices, vec![7]);
         // Without ranges, both parts keep every item.
-        let out = recover_merged_cell(row(vec![7, 8], Vec::new()), &tracks).unwrap();
+        let out = recover_merged_cell(row(vec![7, 8], Vec::new()), &tracks, None).unwrap();
         assert_eq!(out[0].text_item_indices, vec![7, 8]);
         assert_eq!(out[1].text_item_indices, vec![7, 8]);
     }
@@ -7639,7 +7709,7 @@ mod tests {
             },
         ];
         let tracks = vec![50.0, 150.0, 250.0, 350.0];
-        let out = recover_merged_cell(row, &tracks).expect("recovery should succeed");
+        let out = recover_merged_cell(row, &tracks, None).expect("recovery should succeed");
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].text, "MEMORYBANK");
         assert_eq!(out[1].text, "13.18");
@@ -7660,7 +7730,7 @@ mod tests {
             item_x_ranges: Vec::new(),
         }];
         let tracks = vec![50.0, 150.0];
-        assert!(recover_merged_cell(row, &tracks).is_none());
+        assert!(recover_merged_cell(row, &tracks, None).is_none());
     }
 
     #[test]
