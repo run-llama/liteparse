@@ -625,7 +625,7 @@ pub struct BlockOptions<'a> {
 ///
 /// Returns `None` for a page with no projected lines (blank, or fully OCR
 /// without font metadata): there is no structure to report, and rendering
-/// falls back to the projection text in a fence.
+/// falls back to the projection text.
 pub fn extract_blocks(
     page: &ParsedPage,
     signals: &DocumentSignals,
@@ -677,18 +677,14 @@ pub fn extract_blocks(
 }
 
 /// Render one page's markdown from its blocks. A page that classified to
-/// `None` renders its projection text inside a ```` ```text ```` fence so
-/// nothing is silently dropped.
+/// `None` renders its projection text as plain lines so nothing is silently
+/// dropped; a blank page renders empty.
 pub fn render_page_markdown(page: &ParsedPage, blocks: Option<&[PositionedBlock]>) -> String {
     match blocks {
         Some(blocks) => resolve_soft_hyphens(&render_blocks(blocks)),
         None => {
-            let mut out = String::from("```text\n");
-            out.push_str(&page.text);
-            if !page.text.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("```");
+            let mut out = String::new();
+            markdown_layout::render_plain_lines(page.text.lines(), &mut out);
             out
         }
     }
@@ -1272,12 +1268,20 @@ mod tests {
     }
 
     #[test]
-    fn page_without_projected_lines_falls_back_to_fenced_text() {
+    fn page_without_projected_lines_falls_back_to_plain_text() {
         let mut p = page_with(1, vec![]);
-        p.text = "hello".into();
-        let out = render_document(&[p]);
-        assert!(out.contains("```text"));
-        assert!(out.contains("hello"));
+        p.text = "    hello   world\n\n\n  a_b *c*\n".into();
+        assert_eq!(
+            render_page_markdown(&p, None),
+            "hello   world\n\na_b \\*c\\*"
+        );
+    }
+
+    #[test]
+    fn blank_page_renders_empty() {
+        let mut p = page_with(1, vec![]);
+        p.text = " \n\n".into();
+        assert_eq!(render_page_markdown(&p, None), "");
     }
 
     #[test]

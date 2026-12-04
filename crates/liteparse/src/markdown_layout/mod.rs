@@ -3,8 +3,8 @@
 //! Consumes `ProjectedLine` entries from each `ParsedPage` and groups them into
 //! a sequence of `Block`s: headings, paragraphs, list items, code blocks,
 //! tables (ruled and borderless), horizontal rules, and figures. Tabular
-//! regions that can't be classified confidently fall back to a fenced grid
-//! projection rather than a mangled pipe table.
+//! regions that can't be classified confidently fall back to their plain
+//! lines rather than a mangled pipe table.
 
 mod blocks;
 mod classify;
@@ -21,7 +21,7 @@ mod tables;
 
 pub use blocks::{
     Block, Cell, PositionedBlock, SpanCell, rejoin_paragraphs_around_figures, render_blocks,
-    splice_soft_hyphens, split_repeated_header_tables,
+    render_plain_lines, splice_soft_hyphens, split_repeated_header_tables,
 };
 pub use classify::classify_page_with_filters;
 pub(crate) use classify::line_page_boxes;

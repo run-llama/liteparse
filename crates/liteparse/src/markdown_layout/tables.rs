@@ -1746,8 +1746,8 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
 
     if cv > TABLE_ROW_SPACING_MAX_CV {
         // Suggestive layout but the row cadence is too irregular to trust as a
-        // clean table — surface as a fenced fallback so the structure is at
-        // least preserved.
+        // clean table — surface its plain lines so the content is at least
+        // preserved.
         // Every line the run consumes, not only the rows: lines folded into a
         // row's cells and stepped-over lines are inside `start..end` too.
         let raw: Vec<String> = lines[start_idx..end]
