@@ -1641,7 +1641,8 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
 /// row-label column with no rules between rows ("Emilia-Romagna" / "Friuli-Venezia Giulia",
 /// issue #692) can score as one cell, which then spans the two value rows. A wrapped cell's next
 /// line has no row of its own; here every line lines up with cells in other columns, so each line
-/// is the label of that row. Header lines are left alone.
+/// is the label of that row. Each row must also fill the next column (a group label's sub-rows
+/// don't), and a phrase broken across lines or header lines stay whole.
 #[allow(clippy::too_many_arguments)]
 fn split_row_stacks(
     units: &[DUnit],
@@ -1657,6 +1658,16 @@ fn split_row_stacks(
     for c in 0..cells.len() {
         let n = r_in[c].len();
         if n < 2 || cells[c].len() != n || cells[c].iter().any(|&i| l.node(idx[i], 1) > 0.0) {
+            continue;
+        }
+        // every spanned row has its own cell in the next column: a group label over its sub-rows
+        // ("Demographic" / "Information" beside "Age (mean (SD))" / "") leaves a gap there
+        let next = c_in[c].iter().max().map_or(0, |&q| q + 1);
+        if !r_in[c].iter().all(|&r| {
+            rows[r]
+                .iter()
+                .any(|&o| o != c && r_in[o].len() == 1 && c_in[o].contains(&next))
+        }) {
             continue;
         }
         // each spanned row's centre, from its one-row cells in other columns
@@ -1692,6 +1703,17 @@ fn split_row_stacks(
             line_row.push(k);
         }
         if line_row.len() != n {
+            continue;
+        }
+        // a phrase or list broken across the lines ("rs2228099," / "rs4379678", "Annual" /
+        // "household", "...implementation;" / "Electoral rules") is one cell spanning the rows,
+        // however its lines fall
+        let mut by_y = cells[c].clone();
+        by_y.sort_by(|&a, &b| ub(a)[1].partial_cmp(&ub(b)[1]).unwrap());
+        if by_y.windows(2).any(|w| {
+            let above = &units[idx[w[0]]].text;
+            above.trim_end().ends_with(';') || continues(above, &units[idx[w[1]]].text)
+        }) {
             continue;
         }
         let group = std::mem::take(&mut cells[c]);
