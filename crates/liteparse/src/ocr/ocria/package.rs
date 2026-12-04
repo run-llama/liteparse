@@ -4,9 +4,9 @@
 
 pub const OCRIA_NANO: &str = "ocria-nano";
 /// The ocria-nano release this build of lit installs.
-pub const OCRIA_NANO_VERSION: &str = "1.0.0";
+pub const OCRIA_NANO_VERSION: &str = "1.0.1";
 /// Where released model files are fetched from (`<base>/<file>`).
-pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.0";
+pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.1";
 
 pub struct PinnedFile {
     pub name: &'static str,
@@ -34,6 +34,11 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
         name: "rec_latin.onnx",
         size: 943530,
         sha256: "7ac8f6815b4b127f244c14f86c51f65224c82e022c1ee71f867f2be955be4da4",
+    },
+    PinnedFile {
+        name: "rec_latin.u8.onnx",
+        size: 943530,
+        sha256: "3aae063e2b9cb4190f74073144d6854b3b8e1f59eeaf51694947756adf283844",
     },
     PinnedFile {
         name: "rec_latin.charset.json",

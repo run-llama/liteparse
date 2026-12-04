@@ -3,9 +3,9 @@ use std::marker::PhantomData;
 use crate::bitmap::Bitmap;
 use crate::document::{Document, FormEnvironment};
 use crate::error::PdfiumError;
-use crate::ffi;
 use crate::text_page::TextPage;
 use crate::types::{Color, RectF};
+use crate::{ffi, ffi_fn};
 
 /// Bounding box of an embedded image object on a page.
 /// Coordinates are in PDF points with top-left origin (Y-down).
@@ -255,6 +255,26 @@ pub struct Page<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
+    /// Whether the document's viewer preferences set `/Direction /R2L`. PDFium then hands
+    /// back the pieces of a left-to-right line that needs bidi reordering in right-to-left
+    /// order, so text extraction has to put them back.
+    pub fn viewer_direction_is_r2l(&self) -> bool {
+        let Some(get_name) = ffi_fn!(FPDF_VIEWERREF_GetName) else {
+            return false;
+        };
+        let mut buf = [0 as std::os::raw::c_char; 8];
+        let len = unsafe {
+            get_name(
+                self.doc_handle,
+                c"Direction".as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as std::os::raw::c_ulong,
+            )
+        };
+        // `len` counts the trailing NUL; a value longer than the buffer is not "R2L".
+        len == 4 && buf[..3].iter().map(|&b| b as u8).eq(*b"R2L")
+    }
+
     /// Page width in raw MediaBox units, exactly as PDFium reports it
     /// (ignores `/UserUnit`; multiply by [`Self::user_unit`] for the real
     /// size, or use [`Self::viewport_size`] which already does).

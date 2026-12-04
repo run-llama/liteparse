@@ -18,11 +18,13 @@ use crate::ocr::ocria::package::{MODEL_BASE_URL, OCRIA_NANO_FILES, PinnedFile};
 pub use crate::ocr::ocria::package::{OCRIA_NANO, OCRIA_NANO_VERSION};
 
 /// LayoutNet ships twice, one copy per platform: the Rust implementation (`tablenet.bin`) is the
-/// faster one on macOS (Accelerate), ONNX Runtime (`tablenet.onnx`) everywhere else.
+/// faster one on macOS (Accelerate), ONNX Runtime (`tablenet.onnx`) everywhere else. The
+/// uint8-weight recognizers (`*.u8.onnx`) are only ever loaded on x86-64.
 fn wanted(f: &PinnedFile) -> bool {
     match f.name {
         "tablenet.bin" => cfg!(target_os = "macos"),
         "tablenet.onnx" => !cfg!(target_os = "macos"),
+        n if n.ends_with(".u8.onnx") => cfg!(target_arch = "x86_64"),
         _ => true,
     }
 }
