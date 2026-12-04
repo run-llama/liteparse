@@ -3305,6 +3305,113 @@ pub fn project_pages_for_markdown(pages: Vec<Page>) -> Vec<ParsedPage> {
     project_pages(pages, true)
 }
 
+/// A ruled grid is a layout frame (newspaper column rules, article boxes) rather than a table
+/// when the cell a typical text line sits in holds at least this many lines...
+const FRAME_MIN_LINES_PER_CELL: usize = 6;
+/// ...and those lines fill, on average, at least this fraction of their cell's width, as
+/// prose does (`XY_COLUMN_MIN_FILL` makes the same call for column splits). Table cells hold a
+/// line or a few, and values leave most of the cell empty.
+const FRAME_MIN_FILL: f32 = 0.6;
+/// Rule pairs closer than this bound no text cell (a double rule, a border's inner line).
+const FRAME_MIN_CELL_WIDTH_PT: f32 = 20.0;
+/// A frame holds running text: letters make up at least this share of the non-space
+/// characters in its cells. A ruled table of figures without row rules also has tall cells
+/// of lines that fill them, but they are mostly digits.
+const FRAME_MIN_LETTER_SHARE: f32 = 0.6;
+
+/// Whether `grid` frames running text instead of tabulating it. A frame must not become an
+/// XY-cut obstacle: it would block every column cut inside it, and the columns would be read
+/// across, line by line (#708).
+fn is_layout_frame(grid: &crate::markdown_layout::TableGrid, items: &[TextItem]) -> bool {
+    let (xs, ys) = (&grid.xs, &grid.ys);
+    if xs.len() < 2 || ys.len() < 2 {
+        return false;
+    }
+    let n_rows = ys.len() - 1;
+    // (cell index, item) for each item inside a text cell; a list per cell would cost one
+    // allocation per cell, and a dense grid can have millions of cells
+    let mut placed: Vec<(usize, &TextItem)> = Vec::new();
+    for it in items {
+        if it.text.trim().is_empty() {
+            continue;
+        }
+        let (cx, cy) = (it.x + it.width / 2.0, it.y + it.height / 2.0);
+        let col = xs.partition_point(|&x| x < cx);
+        let row = ys.partition_point(|&y| y < cy);
+        // outside the grid, or centred on a rule
+        if !(1..xs.len()).contains(&col)
+            || !(1..ys.len()).contains(&row)
+            || xs[col] == cx
+            || ys[row] == cy
+            || xs[col] - xs[col - 1] < FRAME_MIN_CELL_WIDTH_PT
+        {
+            continue;
+        }
+        placed.push(((col - 1) * n_rows + row - 1, it));
+    }
+    // by cell, then top to bottom; stable, so items on the same y keep their order
+    placed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.y.total_cmp(&b.1.y)));
+
+    // (lines, mean fill) per cell that holds text
+    let mut stats: Vec<(usize, f32)> = Vec::new();
+    for group in placed.chunk_by(|a, b| a.0 == b.0) {
+        let col = group[0].0 / n_rows;
+        let cell_width = xs[col + 1] - xs[col];
+        // (top, height, left, right) of each line
+        let mut lines: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for &(_, it) in group {
+            match lines.last_mut() {
+                Some(l) if (it.y - l.0).abs() < 0.5 * l.1.max(it.height) => {
+                    l.2 = l.2.min(it.x);
+                    l.3 = l.3.max(it.x + it.width);
+                }
+                _ => lines.push((it.y, it.height.max(1.0), it.x, it.x + it.width)),
+            }
+        }
+        let fill = lines
+            .iter()
+            .map(|l| ((l.3 - l.2) / cell_width).min(1.0))
+            .sum::<f32>()
+            / lines.len() as f32;
+        stats.push((lines.len(), fill));
+    }
+    if stats.is_empty() {
+        return false;
+    }
+    // A ruled grid of 2+ columns and 2+ rows with text in every cell is read as a table; a
+    // frame's rules box articles, headlines and pictures and usually leave some cells empty.
+    let text_columns = xs
+        .windows(2)
+        .filter(|w| w[1] - w[0] >= FRAME_MIN_CELL_WIDTH_PT)
+        .count();
+    if n_rows >= 2 && text_columns >= 2 && stats.len() == text_columns * n_rows {
+        return false;
+    }
+    let (letters, chars) = placed
+        .iter()
+        .flat_map(|(_, it)| it.text.chars().filter(|c| !c.is_whitespace()))
+        .fold((0usize, 0usize), |(l, n), c| {
+            (l + c.is_alphabetic() as usize, n + 1)
+        });
+    if (letters as f32) < FRAME_MIN_LETTER_SHARE * chars as f32 {
+        return false;
+    }
+
+    // weighted by lines: the cell a typical line sits in, not a typical cell
+    stats.sort_by_key(|s| s.0);
+    let total: usize = stats.iter().map(|s| s.0).sum();
+    let mut seen = 0;
+    let median_lines = stats
+        .iter()
+        .find(|s| {
+            seen += s.0;
+            seen * 2 >= total
+        })
+        .map_or(0, |s| s.0);
+    let mean_fill = stats.iter().map(|s| s.0 as f32 * s.1).sum::<f32>() / total as f32;
+    median_lines >= FRAME_MIN_LINES_PER_CELL && mean_fill >= FRAME_MIN_FILL
+}
+
 fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
     pages
         .into_iter()
@@ -3345,11 +3452,16 @@ fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
             // so a table's inter-column gaps don't get picked as page-level
             // V-cuts (column-major reading order is the dominant TEDS=0
             // failure mode on the bench: docs 083/120/130/etc.).
-            let table_rects = crate::markdown_layout::detect_table_rects(
+            let table_rects: Vec<Rect> = crate::markdown_layout::detect_table_grids(
                 &page.graphics,
                 page.page_width,
                 page.page_height,
-            );
+            )
+            .into_iter()
+            // a frame of rules around running text is no table to keep whole
+            .filter(|grid| !is_layout_frame(grid, &page.text_items))
+            .map(|grid| grid.rect)
+            .collect();
             let mut obstacles: Vec<Rect> = Vec::with_capacity(figures.len() + table_rects.len());
             obstacles.extend(figures.iter().cloned());
             obstacles.extend(table_rects.iter().cloned());
@@ -3712,8 +3824,18 @@ fn xy_bucket_pt(length: f32) -> f32 {
 /// Density threshold for a "valley", expressed as a fraction of the local
 /// median non-zero bucket density.
 const XY_T_DENS: f32 = 0.10;
-/// Minimum vertical-cut (column gutter) valley width.
+/// Minimum vertical-cut (column gutter) valley width for body text.
 const XY_MIN_V_VALLEY_PT: f32 = 8.0;
+/// Small print sets its columns closer together: on 6 pt encyclopedia and newspaper pages the
+/// gutter is narrower than 8 pt. So the minimum is this multiple of the median line height,
+/// clamped to `XY_MIN_V_VALLEY_FLOOR_PT..=XY_MIN_V_VALLEY_PT`. Counted in 2 pt buckets, that
+/// is the same 4-bucket minimum as before once lines are taller than 10 pt.
+const XY_MIN_V_VALLEY_FACTOR: f32 = 0.6;
+const XY_MIN_V_VALLEY_FLOOR_PT: f32 = 4.0;
+/// A gutter narrower than `XY_MIN_V_VALLEY_PT` only counts when the content on each side of
+/// it, out to the region's edge, spans at least this many line heights: small-print prose
+/// columns do, while the narrow gap beside a table's column of figures does not.
+const XY_NARROW_GUTTER_MIN_SIDE_LINES: f32 = 8.0;
 /// Minimum horizontal-cut (row gap) valley width, expressed as a multiple of
 /// the median line height.
 const XY_MIN_H_VALLEY_FACTOR: f32 = 1.4;
@@ -3988,7 +4110,9 @@ fn xy_find_best_cut(
     }
 
     let min_valley_pt = match axis {
-        CutAxis::Vertical => XY_MIN_V_VALLEY_PT,
+        CutAxis::Vertical => {
+            (median_h * XY_MIN_V_VALLEY_FACTOR).clamp(XY_MIN_V_VALLEY_FLOOR_PT, XY_MIN_V_VALLEY_PT)
+        }
         CutAxis::Horizontal => median_h * XY_MIN_H_VALLEY_FACTOR,
     };
     let min_valley_buckets = ((min_valley_pt / bucket_pt).ceil() as usize).max(1);
@@ -4003,7 +4127,13 @@ fn xy_find_best_cut(
             }
             let e = i; // exclusive
             let width = e - s;
-            if width >= min_valley_buckets {
+            let narrow_ok = axis == CutAxis::Horizontal
+                || width as f32 * bucket_pt >= XY_MIN_V_VALLEY_PT
+                || ((s - first_dense) as f32 * bucket_pt
+                    >= XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h
+                    && (last_dense + 1 - e) as f32 * bucket_pt
+                        >= XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h);
+            if width >= min_valley_buckets && narrow_ok {
                 let mean: f32 = density[s..e].iter().sum::<f32>() / width as f32;
                 let depth = (1.0 - mean / median).max(0.0);
                 let score = width as f32 * depth;
@@ -6343,6 +6473,270 @@ mod tests {
             .collect();
         let region = xy_cut(&items, 612.0, 792.0, &[]);
         assert!(matches!(region.kind, RegionKind::Leaf { .. }));
+    }
+
+    /// Two columns of `line_h`-pt lines with a 6 pt gutter (x 250..256); the vertical cut
+    /// the density valley finds, if any.
+    fn vertical_cut_across_6pt_gutter(line_h: f32) -> Option<CutCandidate> {
+        let mut items = Vec::new();
+        for row in 0..8 {
+            let y = 100.0 + row as f32 * line_h * 1.25;
+            items.push(item_at("left column text", 50.0, y, 200.0, line_h));
+            items.push(item_at("right column text", 256.0, y, 200.0, line_h));
+        }
+        let idxs: Vec<usize> = (0..items.len()).collect();
+        let bbox = Rect {
+            x: 50.0,
+            y: 100.0,
+            width: 406.0,
+            height: 8.0 * line_h * 1.25,
+        };
+        xy_find_best_cut(&items, &idxs, &bbox, CutAxis::Vertical, line_h, &[])
+    }
+
+    #[test]
+    fn column_gutter_minimum_scales_down_for_small_print() {
+        // 6 pt lines (encyclopedia and newspaper small print) set their columns a few points
+        // apart; a fixed 8 pt minimum never sees the gutter (#708).
+        let cut = vertical_cut_across_6pt_gutter(6.0).expect("6 pt gutter between 6 pt lines");
+        assert!(cut.position > 250.0 && cut.position < 256.0);
+        // Body text keeps the 8 pt minimum: a 6 pt gap between 12 pt lines is no gutter.
+        assert!(vertical_cut_across_6pt_gutter(12.0).is_none());
+    }
+
+    #[test]
+    fn column_gutter_minimum_is_back_to_8pt_just_above_10pt_lines() {
+        // 0.6 x 10 pt = 6 pt, 3 buckets: the 6 pt gutter still counts...
+        assert!(vertical_cut_across_6pt_gutter(10.0).is_some());
+        // ...0.6 x 10.5 pt = 6.3 pt rounds up to 4 buckets, the old 8 pt minimum.
+        assert!(vertical_cut_across_6pt_gutter(10.5).is_none());
+    }
+
+    #[test]
+    fn narrow_gutter_does_not_split_off_a_table_column() {
+        // A tax table in 7 pt print: a 24 pt column of income figures, then the rest of the
+        // table, 6 pt apart (dense_table_286). The small-print minimum would take that gap
+        // for a column gutter and read the figures apart from their rows.
+        let mut items = Vec::new();
+        for row in 0..30 {
+            let y = 100.0 + row as f32 * 9.0;
+            items.push(item_at("14,050", 50.0, y, 24.0, 7.0));
+            items.push(item_at("1,746 1,754 1,761 1,769", 80.0, y, 400.0, 7.0));
+        }
+        let idxs: Vec<usize> = (0..items.len()).collect();
+        let bbox = Rect {
+            x: 50.0,
+            y: 100.0,
+            width: 430.0,
+            height: 30.0 * 9.0,
+        };
+        assert!(xy_find_best_cut(&items, &idxs, &bbox, CutAxis::Vertical, 7.0, &[]).is_none());
+    }
+
+    fn text_item(text: &str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
+        TextItem {
+            text: text.to_string(),
+            x,
+            y,
+            width,
+            height,
+            ..Default::default()
+        }
+    }
+
+    fn rule(x1: f32, y1: f32, x2: f32, y2: f32) -> GraphicPrimitive {
+        GraphicPrimitive::Stroke {
+            x1,
+            y1,
+            x2,
+            y2,
+            color: None,
+            width: 0.5,
+        }
+    }
+
+    const LEFT_PROSE: &str = "the left column runs on with prose here";
+    const RIGHT_PROSE: &str = "and the right column holds prose as well";
+
+    /// A box of rules around two columns of prose, one row high: the column rule between
+    /// them and the box edges form a 2-cell grid.
+    fn framed_two_column_page() -> Page {
+        let mut text_items = Vec::new();
+        for row in 0..8 {
+            let y = 100.0 + row as f32 * 15.0;
+            text_items.push(text_item(LEFT_PROSE, 45.0, y, 245.0, 12.0));
+            text_items.push(text_item(RIGHT_PROSE, 300.0, y, 255.0, 12.0));
+        }
+        Page {
+            ocr_deskew: None,
+            page_number: 1,
+            page_label: None,
+            page_width: 612.0,
+            page_height: 792.0,
+            content_bounds: None,
+            graphics: vec![
+                rule(40.0, 90.0, 560.0, 90.0),
+                rule(40.0, 300.0, 560.0, 300.0),
+                rule(40.0, 90.0, 40.0, 300.0),
+                rule(295.0, 90.0, 295.0, 300.0),
+                rule(560.0, 90.0, 560.0, 300.0),
+            ],
+            vector_graphics: None,
+            text_items,
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+        }
+    }
+
+    fn grid(xs: &[f32], ys: &[f32]) -> crate::markdown_layout::TableGrid {
+        crate::markdown_layout::TableGrid {
+            rect: Rect {
+                x: xs[0],
+                y: ys[0],
+                width: xs[xs.len() - 1] - xs[0],
+                height: ys[ys.len() - 1] - ys[0],
+            },
+            xs: xs.to_vec(),
+            ys: ys.to_vec(),
+        }
+    }
+
+    #[test]
+    fn layout_frame_needs_many_lines_that_fill_their_cell() {
+        // Two column cells of eight full-width prose lines: a frame.
+        let page = framed_two_column_page();
+        let frame = grid(&[40.0, 295.0, 560.0], &[90.0, 300.0]);
+        assert!(is_layout_frame(&frame, &page.text_items));
+
+        // A ruled table of values, one short line per cell.
+        let (xs, ys) = (
+            [40.0, 200.0, 300.0, 400.0],
+            [90.0, 110.0, 130.0, 150.0, 170.0],
+        );
+        let mut values = Vec::new();
+        for &top in &ys[..4] {
+            for &left in &xs[..3] {
+                values.push(text_item("1,234.5", left + 4.0, top + 6.0, 30.0, 8.0));
+            }
+        }
+        assert!(!is_layout_frame(&grid(&xs, &ys), &values));
+
+        // Full-width text that wraps to three lines per cell is still a table.
+        let ys = [90.0, 130.0, 170.0];
+        let mut wrapped = Vec::new();
+        for &top in &ys[..2] {
+            for line in 0..3 {
+                let y = top + 4.0 + line as f32 * 11.0;
+                wrapped.push(text_item("a long description", 44.0, y, 150.0, 8.0));
+            }
+        }
+        assert!(!is_layout_frame(&grid(&[40.0, 200.0], &ys), &wrapped));
+
+        // A tall cell of many short values is a column of numbers, not prose.
+        let column: Vec<TextItem> = (0..10)
+            .map(|row| text_item("12", 44.0, 94.0 + row as f32 * 11.0, 12.0, 8.0))
+            .collect();
+        assert!(!is_layout_frame(
+            &grid(&[40.0, 200.0], &[90.0, 210.0]),
+            &column
+        ));
+    }
+
+    #[test]
+    fn ruled_table_of_numbers_without_row_rules_is_not_a_frame() {
+        // Rate tables often rule their columns but not their rows, so one cell holds a whole
+        // column of rows, and the values fill the narrow cell as prose would
+        // (dense_table_015: column groups of "CODE ELR RATIO" rows). Numbers are no running
+        // text, and the grid must stay an obstacle.
+        let xs = [40.0, 140.0, 240.0, 340.0];
+        let ys = [90.0, 300.0];
+        let mut items = Vec::new();
+        for &left in &xs[..3] {
+            items.push(text_item("CODE ELR RATIO", left + 4.0, 94.0, 90.0, 8.0));
+            for row in 0..15 {
+                let y = 108.0 + row as f32 * 12.0;
+                items.push(text_item("0005 0.957 0.41", left + 4.0, y, 90.0, 8.0));
+            }
+        }
+        assert!(!is_layout_frame(&grid(&xs, &ys), &items));
+    }
+
+    #[test]
+    fn ruled_table_with_text_in_every_cell_is_not_a_frame() {
+        // A 3 x 3 ruled table: a header row, and in the body one column lists many form names
+        // that fill its cells, so the cell a typical line sits in looks like a prose column
+        // (SERFF_Interstate page 42).
+        let xs = [40.0, 190.0, 390.0, 540.0];
+        let ys = [90.0, 110.0, 200.0, 500.0];
+        let mut items = vec![
+            text_item("STANDARD", 44.0, 96.0, 50.0, 8.0),
+            text_item("FORM(S)", 194.0, 96.0, 45.0, 8.0),
+            text_item("FORM NUMBER", 394.0, 96.0, 70.0, 8.0),
+            text_item("Life Insurance Policy", 44.0, 114.0, 110.0, 8.0),
+            text_item("Uniform Standards", 44.0, 126.0, 95.0, 8.0),
+            text_item("N/A", 394.0, 114.0, 20.0, 8.0),
+            text_item("Uniform Standards for", 44.0, 204.0, 115.0, 8.0),
+            text_item("Filing Revisions", 44.0, 216.0, 90.0, 8.0),
+            text_item("N/A", 394.0, 204.0, 20.0, 8.0),
+        ];
+        for row in 0..6 {
+            let y = 114.0 + row as f32 * 12.0;
+            items.push(text_item("Compact Whole Life Series", 194.0, y, 185.0, 8.0));
+        }
+        for row in 0..22 {
+            let y = 204.0 + row as f32 * 12.0;
+            items.push(text_item(
+                "Term Life Revised Actuarial Memo",
+                194.0,
+                y,
+                185.0,
+                8.0,
+            ));
+        }
+        assert!(!is_layout_frame(&grid(&xs, &ys), &items));
+
+        // The same rules around two prose columns, with the other cells empty (a headline
+        // band, a picture), are a frame.
+        let mut prose = Vec::new();
+        for row in 0..20 {
+            let y = 204.0 + row as f32 * 12.0;
+            prose.push(text_item(LEFT_PROSE, 194.0, y, 185.0, 8.0));
+            prose.push(text_item(RIGHT_PROSE, 394.0, y, 140.0, 8.0));
+        }
+        assert!(is_layout_frame(&grid(&xs, &ys), &prose));
+    }
+
+    #[test]
+    fn rule_frame_around_prose_columns_does_not_block_the_column_cut() {
+        // Newspaper column rules and article boxes form a ruled grid. Treated as a table, it
+        // blocks every cut through it and the columns are read across, line by line (#708).
+        let page = framed_two_column_page();
+        assert_eq!(
+            crate::markdown_layout::detect_table_rects(
+                &page.graphics,
+                page.page_width,
+                page.page_height
+            )
+            .len(),
+            1
+        );
+        let parsed = project_pages_to_grid(vec![page]).remove(0);
+        assert!(has_vertical_split(&parsed.regions));
+        assert!(
+            parsed
+                .projected_lines
+                .iter()
+                .all(|l| !(l.text.contains("left column") && l.text.contains("right column"))),
+            "columns read across: {:?}",
+            parsed
+                .projected_lines
+                .iter()
+                .map(|l| &l.text)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
