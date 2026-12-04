@@ -15,7 +15,9 @@ async fn first_row_extra_value_does_not_merge_following_rows() {
     });
     let result = parser
         .parse_input(PdfInput::Bytes(
-            include_bytes!("fixtures/merged_rows.pdf").as_slice().to_vec(),
+            include_bytes!("fixtures/merged_rows.pdf")
+                .as_slice()
+                .to_vec(),
         ))
         .await
         .unwrap();

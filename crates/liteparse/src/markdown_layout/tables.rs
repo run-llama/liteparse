@@ -1581,6 +1581,13 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
                 .filter_map(|c| match_track_idx(c, &track_ranges))
                 .collect();
             let all_align_track = mapping.len() == cells.len();
+            // A row label is never repeated on a wrapped continuation line. When both
+            // lines start with a populated first column, this is a fresh row even if
+            // the baselines are tightly stacked.
+            let repeats_row_label = all_align_track
+                && mapping.first() == Some(&0)
+                && !cells[0].text.trim().is_empty()
+                && !rows.last().unwrap().2[0].text.trim().is_empty();
             // Sparse-new-row path runs FIRST. When the line sits a clear
             // inter-row gap below the previous row AND its cells map to
             // distinct tracks, treat it as a new row with empty cells at
@@ -1589,7 +1596,8 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
             // header), which a naive wrap path would merge into the header.
             if all_align_track
                 && cells.len() >= 2
-                && bottom_gap >= line_height * TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC
+                && (bottom_gap >= line_height * TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC
+                    || repeats_row_label)
             {
                 let mut distinct = mapping.clone();
                 distinct.sort_unstable();
