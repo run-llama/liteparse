@@ -609,6 +609,13 @@
             "Preview ignored word-box output setting");
           check(JSON.stringify(preview.textItems) === JSON.stringify(final.pages[0].textItems),
             "Preview differs from final word-box setting");
+          if (emitWordBoxes) {
+            const ocrWords = final.pages[0].textItems
+              .filter((item) => item.confidence !== undefined)
+              .flatMap((item) => item.words ?? []);
+            check(ocrWords.length > 0 && ocrWords.every((word) => Math.abs(word.confidence - 0.99) < 1e-6),
+              "OCR word boxes lost their confidence");
+          }
         } finally { p.free(); }
       }
 

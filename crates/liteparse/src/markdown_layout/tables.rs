@@ -6764,6 +6764,7 @@ mod tests {
                     y: 0.0,
                     width: *width,
                     height: font_size,
+                    confidence: None,
                 })
                 .collect(),
             ..Default::default()
@@ -6980,6 +6981,7 @@ mod tests {
                     y: 0.0,
                     width: *ww,
                     height: 10.0,
+                    confidence: None,
                 })
                 .collect(),
             ..Default::default()

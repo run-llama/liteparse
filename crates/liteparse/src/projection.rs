@@ -6312,6 +6312,7 @@ mod tests {
             y: 760.0,
             width: 8.0,
             height: 10.0,
+            confidence: None,
         });
         items.push(footer_item);
         let (lines, regions) = build_projected_lines(&items, 612.0, 792.0, &[]);
@@ -6831,6 +6832,7 @@ mod tests {
                         y,
                         width: 10.0,
                         height: 8.0,
+                        confidence: None,
                     }],
                     ..Default::default()
                 },
@@ -6846,6 +6848,7 @@ mod tests {
                         y: y + 0.01,
                         width: 8.0,
                         height: 7.5,
+                        confidence: None,
                     }],
                     ..Default::default()
                 },

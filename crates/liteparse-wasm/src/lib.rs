@@ -375,6 +375,8 @@ pub struct WordBox {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
 }
 
 #[derive(Serialize, Tsify)]
@@ -1593,6 +1595,7 @@ fn to_js_pages(
                                         y: w.y,
                                         width: w.width,
                                         height: w.height,
+                                        confidence: w.confidence,
                                     })
                                     .collect(),
                             )
@@ -2033,6 +2036,7 @@ pub fn search_items(items: Vec<SearchTextItem>, options: SearchOptions) -> Vec<T
                             y: w.y,
                             width: w.width,
                             height: w.height,
+                            confidence: w.confidence,
                         })
                         .collect(),
                 )

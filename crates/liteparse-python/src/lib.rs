@@ -38,6 +38,8 @@ struct PyWordBox {
     width: f64,
     #[pyo3(get)]
     height: f64,
+    #[pyo3(get)]
+    confidence: Option<f64>,
 }
 
 #[pymethods]
@@ -58,6 +60,7 @@ impl PyWordBox {
             y: word.y as f64,
             width: word.width as f64,
             height: word.height as f64,
+            confidence: word.confidence.map(|v| v as f64),
         }
     }
 }
@@ -2137,6 +2140,28 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn word_confidence_reaches_python_type() {
+        let item = liteparse::types::TextItem {
+            text: "a b".into(),
+            words: vec![
+                liteparse::types::WordBox {
+                    text: "a".into(),
+                    confidence: Some(0.5),
+                    ..Default::default()
+                },
+                liteparse::types::WordBox {
+                    text: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let words = PyTextItem::from_rust_for_output(item, false, true).words;
+        assert_eq!(words[0].confidence, Some(0.5));
+        assert_eq!(words[1].confidence, None);
     }
 
     #[test]

@@ -211,6 +211,7 @@ export interface JsWordBox {
   y: number
   width: number
   height: number
+  confidence?: number
 }
 export interface JsTextItem {
   text: string

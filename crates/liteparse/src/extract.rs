@@ -4572,6 +4572,7 @@ impl SegmentBuilder {
                 y: self.word_top,
                 width: self.word_right - self.word_left,
                 height: self.word_bottom - self.word_top,
+                confidence: None,
             });
         }
         self.cur_word.clear();

@@ -389,6 +389,8 @@ for (const page of pages) {
 
 `emit_word_boxes` splits each text item into per-word sub-boxes (`TextItem.words`), for word-level bounding-box attribution.
 
+A word read by OCR also has a `confidence` (0.0–1.0): the confidence of the OCR result it came from. Tesseract reads word by word, so each word has its own score; an engine that reads lines gives every word of a line the line's score. When items join into one, each word keeps its score, and the item's `confidence` is its first word's. Words of native text have no `confidence`.
+
 This one is **library- and bindings-only**. Word boxes are deliberately excluded from `--format json`, because on a text-heavy document they dwarf the rest of the payload. There is no CLI flag; reach for it from Node, Python, Rust, or WASM.
 
 <Tabs>

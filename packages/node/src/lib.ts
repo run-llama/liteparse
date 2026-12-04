@@ -209,6 +209,7 @@ export interface WordBox {
   y: number;
   width: number;
   height: number;
+  confidence?: number;
 }
 
 export interface TextItem {

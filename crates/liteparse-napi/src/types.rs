@@ -446,6 +446,7 @@ pub struct JsWordBox {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub confidence: Option<f64>,
 }
 
 impl JsWordBox {
@@ -456,6 +457,7 @@ impl JsWordBox {
             y: word.y as f64,
             width: word.width as f64,
             height: word.height as f64,
+            confidence: word.confidence.map(|v| v as f64),
         }
     }
 }
@@ -1533,6 +1535,28 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn word_confidence_reaches_napi_type() {
+        let item = TextItem {
+            text: "a b".into(),
+            words: vec![
+                WordBox {
+                    text: "a".into(),
+                    confidence: Some(0.5),
+                    ..Default::default()
+                },
+                WordBox {
+                    text: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let words = JsTextItem::from_rust_for_output(&item, false, true).words;
+        assert_eq!(words[0].confidence, Some(0.5));
+        assert_eq!(words[1].confidence, None);
     }
 
     #[test]
