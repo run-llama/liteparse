@@ -3314,6 +3314,10 @@ const FRAME_MIN_LINES_PER_CELL: usize = 6;
 const FRAME_MIN_FILL: f32 = 0.6;
 /// Rule pairs closer than this bound no text cell (a double rule, a border's inner line).
 const FRAME_MIN_CELL_WIDTH_PT: f32 = 20.0;
+/// A frame holds running text: letters make up at least this share of the non-space
+/// characters in its cells. A ruled table of figures without row rules also has tall cells
+/// of lines that fill them, but they are mostly digits.
+const FRAME_MIN_LETTER_SHARE: f32 = 0.6;
 
 /// Whether `grid` frames running text instead of tabulating it. A frame must not become an
 /// XY-cut obstacle: it would block every column cut inside it, and the columns would be read
@@ -3372,6 +3376,24 @@ fn is_layout_frame(grid: &crate::markdown_layout::TableGrid, items: &[TextItem])
         stats.push((lines.len(), fill));
     }
     if stats.is_empty() {
+        return false;
+    }
+    // A ruled grid of 2+ columns and 2+ rows with text in every cell is read as a table; a
+    // frame's rules box articles, headlines and pictures and usually leave some cells empty.
+    let text_columns = xs
+        .windows(2)
+        .filter(|w| w[1] - w[0] >= FRAME_MIN_CELL_WIDTH_PT)
+        .count();
+    if n_rows >= 2 && text_columns >= 2 && stats.len() == text_columns * n_rows {
+        return false;
+    }
+    let (letters, chars) = placed
+        .iter()
+        .flat_map(|(_, it)| it.text.chars().filter(|c| !c.is_whitespace()))
+        .fold((0usize, 0usize), |(l, n), c| {
+            (l + c.is_alphabetic() as usize, n + 1)
+        });
+    if (letters as f32) < FRAME_MIN_LETTER_SHARE * chars as f32 {
         return false;
     }
 
@@ -3810,6 +3832,10 @@ const XY_MIN_V_VALLEY_PT: f32 = 8.0;
 /// is the same 4-bucket minimum as before once lines are taller than 10 pt.
 const XY_MIN_V_VALLEY_FACTOR: f32 = 0.6;
 const XY_MIN_V_VALLEY_FLOOR_PT: f32 = 4.0;
+/// A gutter narrower than `XY_MIN_V_VALLEY_PT` only counts when the content on each side of
+/// it, out to the region's edge, spans at least this many line heights: small-print prose
+/// columns do, while the narrow gap beside a table's column of figures does not.
+const XY_NARROW_GUTTER_MIN_SIDE_LINES: f32 = 8.0;
 /// Minimum horizontal-cut (row gap) valley width, expressed as a multiple of
 /// the median line height.
 const XY_MIN_H_VALLEY_FACTOR: f32 = 1.4;
@@ -4101,7 +4127,13 @@ fn xy_find_best_cut(
             }
             let e = i; // exclusive
             let width = e - s;
-            if width >= min_valley_buckets {
+            let narrow_ok = axis == CutAxis::Horizontal
+                || width as f32 * bucket_pt >= XY_MIN_V_VALLEY_PT
+                || ((s - first_dense) as f32 * bucket_pt
+                    >= XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h
+                    && (last_dense + 1 - e) as f32 * bucket_pt
+                        >= XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h);
+            if width >= min_valley_buckets && narrow_ok {
                 let mean: f32 = density[s..e].iter().sum::<f32>() / width as f32;
                 let depth = (1.0 - mean / median).max(0.0);
                 let score = width as f32 * depth;
@@ -6480,6 +6512,27 @@ mod tests {
         assert!(vertical_cut_across_6pt_gutter(10.5).is_none());
     }
 
+    #[test]
+    fn narrow_gutter_does_not_split_off_a_table_column() {
+        // A tax table in 7 pt print: a 24 pt column of income figures, then the rest of the
+        // table, 6 pt apart (dense_table_286). The small-print minimum would take that gap
+        // for a column gutter and read the figures apart from their rows.
+        let mut items = Vec::new();
+        for row in 0..30 {
+            let y = 100.0 + row as f32 * 9.0;
+            items.push(item_at("14,050", 50.0, y, 24.0, 7.0));
+            items.push(item_at("1,746 1,754 1,761 1,769", 80.0, y, 400.0, 7.0));
+        }
+        let idxs: Vec<usize> = (0..items.len()).collect();
+        let bbox = Rect {
+            x: 50.0,
+            y: 100.0,
+            width: 430.0,
+            height: 30.0 * 9.0,
+        };
+        assert!(xy_find_best_cut(&items, &idxs, &bbox, CutAxis::Vertical, 7.0, &[]).is_none());
+    }
+
     fn text_item(text: &str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
         TextItem {
             text: text.to_string(),
@@ -6590,6 +6643,70 @@ mod tests {
             &grid(&[40.0, 200.0], &[90.0, 210.0]),
             &column
         ));
+    }
+
+    #[test]
+    fn ruled_table_of_numbers_without_row_rules_is_not_a_frame() {
+        // Rate tables often rule their columns but not their rows, so one cell holds a whole
+        // column of rows, and the values fill the narrow cell as prose would
+        // (dense_table_015: column groups of "CODE ELR RATIO" rows). Numbers are no running
+        // text, and the grid must stay an obstacle.
+        let xs = [40.0, 140.0, 240.0, 340.0];
+        let ys = [90.0, 300.0];
+        let mut items = Vec::new();
+        for &left in &xs[..3] {
+            items.push(text_item("CODE ELR RATIO", left + 4.0, 94.0, 90.0, 8.0));
+            for row in 0..15 {
+                let y = 108.0 + row as f32 * 12.0;
+                items.push(text_item("0005 0.957 0.41", left + 4.0, y, 90.0, 8.0));
+            }
+        }
+        assert!(!is_layout_frame(&grid(&xs, &ys), &items));
+    }
+
+    #[test]
+    fn ruled_table_with_text_in_every_cell_is_not_a_frame() {
+        // A 3 x 3 ruled table: a header row, and in the body one column lists many form names
+        // that fill its cells, so the cell a typical line sits in looks like a prose column
+        // (SERFF_Interstate page 42).
+        let xs = [40.0, 190.0, 390.0, 540.0];
+        let ys = [90.0, 110.0, 200.0, 500.0];
+        let mut items = vec![
+            text_item("STANDARD", 44.0, 96.0, 50.0, 8.0),
+            text_item("FORM(S)", 194.0, 96.0, 45.0, 8.0),
+            text_item("FORM NUMBER", 394.0, 96.0, 70.0, 8.0),
+            text_item("Life Insurance Policy", 44.0, 114.0, 110.0, 8.0),
+            text_item("Uniform Standards", 44.0, 126.0, 95.0, 8.0),
+            text_item("N/A", 394.0, 114.0, 20.0, 8.0),
+            text_item("Uniform Standards for", 44.0, 204.0, 115.0, 8.0),
+            text_item("Filing Revisions", 44.0, 216.0, 90.0, 8.0),
+            text_item("N/A", 394.0, 204.0, 20.0, 8.0),
+        ];
+        for row in 0..6 {
+            let y = 114.0 + row as f32 * 12.0;
+            items.push(text_item("Compact Whole Life Series", 194.0, y, 185.0, 8.0));
+        }
+        for row in 0..22 {
+            let y = 204.0 + row as f32 * 12.0;
+            items.push(text_item(
+                "Term Life Revised Actuarial Memo",
+                194.0,
+                y,
+                185.0,
+                8.0,
+            ));
+        }
+        assert!(!is_layout_frame(&grid(&xs, &ys), &items));
+
+        // The same rules around two prose columns, with the other cells empty (a headline
+        // band, a picture), are a frame.
+        let mut prose = Vec::new();
+        for row in 0..20 {
+            let y = 204.0 + row as f32 * 12.0;
+            prose.push(text_item(LEFT_PROSE, 194.0, y, 185.0, 8.0));
+            prose.push(text_item(RIGHT_PROSE, 394.0, y, 140.0, 8.0));
+        }
+        assert!(is_layout_frame(&grid(&xs, &ys), &prose));
     }
 
     #[test]
