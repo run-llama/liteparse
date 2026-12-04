@@ -3,9 +3,9 @@ use std::marker::PhantomData;
 use crate::bitmap::Bitmap;
 use crate::document::{Document, FormEnvironment};
 use crate::error::PdfiumError;
-use crate::ffi;
 use crate::text_page::TextPage;
 use crate::types::{Color, RectF};
+use crate::{ffi, ffi_fn};
 
 /// Bounding box of an embedded image object on a page.
 /// Coordinates are in PDF points with top-left origin (Y-down).
@@ -227,6 +227,9 @@ pub struct PdfFormField {
     pub value: Option<String>,
     pub export_value: Option<String>,
     pub field_flags: i32,
+    /// The widget annotation's `/F` flags (`FPDF_ANNOT_FLAG_*`), which say
+    /// whether a viewer shows the widget: Invisible, Hidden, NoView.
+    pub annotation_flags: i32,
     pub control_count: Option<i32>,
     pub control_index: Option<i32>,
     pub checked: Option<bool>,
@@ -252,6 +255,26 @@ pub struct Page<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
+    /// Whether the document's viewer preferences set `/Direction /R2L`. PDFium then hands
+    /// back the pieces of a left-to-right line that needs bidi reordering in right-to-left
+    /// order, so text extraction has to put them back.
+    pub fn viewer_direction_is_r2l(&self) -> bool {
+        let Some(get_name) = ffi_fn!(FPDF_VIEWERREF_GetName) else {
+            return false;
+        };
+        let mut buf = [0 as std::os::raw::c_char; 8];
+        let len = unsafe {
+            get_name(
+                self.doc_handle,
+                c"Direction".as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as std::os::raw::c_ulong,
+            )
+        };
+        // `len` counts the trailing NUL; a value longer than the buffer is not "R2L".
+        len == 4 && buf[..3].iter().map(|&b| b as u8).eq(*b"R2L")
+    }
+
     /// Page width in raw MediaBox units, exactly as PDFium reports it
     /// (ignores `/UserUnit`; multiply by [`Self::user_unit`] for the real
     /// size, or use [`Self::viewport_size`] which already does).
@@ -746,6 +769,52 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             images: results,
             error_count,
         }
+    }
+
+    /// Viewport-space boxes of images inside form XObjects (which
+    /// [`Self::image_bounds`] skips), clamped to the page.
+    pub fn form_image_bounds(&self, min_size_pt: f32) -> Vec<ImageBounds> {
+        let view_box = self.view_box().unwrap_or(RectF {
+            left: 0.0,
+            top: self.height(),
+            right: self.width(),
+            bottom: 0.0,
+        });
+        let mut page_rects = Vec::new();
+        let obj_count = unsafe { ffi!(FPDFPage_CountObjects(self.handle)) };
+        for i in 0..obj_count {
+            let obj = unsafe { ffi!(FPDFPage_GetObject(self.handle, i)) };
+            if obj.is_null()
+                || unsafe { ffi!(FPDFPageObj_GetType(obj)) } != pdfium_sys::FPDF_PAGEOBJ_FORM as i32
+            {
+                continue;
+            }
+            collect_form_images(obj, &FS_IDENTITY, 0, &mut page_rects);
+        }
+
+        page_rects
+            .into_iter()
+            .filter_map(|r| {
+                let clamped = RectF {
+                    left: r.left.max(view_box.left),
+                    right: r.right.min(view_box.right),
+                    bottom: r.bottom.max(view_box.bottom),
+                    top: r.top.min(view_box.top),
+                };
+                if clamped.right - clamped.left < min_size_pt
+                    || clamped.top - clamped.bottom < min_size_pt
+                {
+                    return None;
+                }
+                let v = self.bounds_to_viewport(&view_box, &clamped);
+                Some(ImageBounds {
+                    x: v.left,
+                    y: v.top,
+                    width: v.right - v.left,
+                    height: v.bottom - v.top,
+                })
+            })
+            .collect()
     }
 
     /// Extract bounding boxes of filled vector path objects on this page,
@@ -1345,6 +1414,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
                 value,
                 export_value,
                 field_flags: unsafe { ffi!(FPDFAnnot_GetFormFieldFlags(form.handle, annot)) },
+                annotation_flags: unsafe { ffi!(FPDFAnnot_GetFlags(annot)) },
                 control_count,
                 control_index,
                 checked,
@@ -1751,6 +1821,62 @@ fn compose_matrix(
     }
 }
 
+/// Page-space boxes of images in a form and its nested forms.
+fn collect_form_images(
+    form: pdfium_sys::FPDF_PAGEOBJECT,
+    parent: &pdfium_sys::FS_MATRIX,
+    depth: u32,
+    out: &mut Vec<RectF>,
+) {
+    const MAX_DEPTH: u32 = 8;
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let mut fm = FS_IDENTITY;
+    unsafe { ffi!(FPDFPageObj_GetMatrix(form, &mut fm)) };
+    let form_to_page = compose_matrix(parent, &fm);
+
+    let n = unsafe { ffi!(FPDFFormObj_CountObjects(form)) };
+    for i in 0..n {
+        let child = unsafe { ffi!(FPDFFormObj_GetObject(form, i as std::os::raw::c_ulong)) };
+        if child.is_null() {
+            continue;
+        }
+        match unsafe { ffi!(FPDFPageObj_GetType(child)) } as u32 {
+            pdfium_sys::FPDF_PAGEOBJ_FORM => {
+                collect_form_images(child, &form_to_page, depth + 1, out);
+            }
+            pdfium_sys::FPDF_PAGEOBJ_IMAGE => {
+                // The image matrix maps the unit square into the form.
+                let mut im = FS_IDENTITY;
+                if unsafe { ffi!(FPDFPageObj_GetMatrix(child, &mut im)) } == 0 {
+                    continue;
+                }
+                let m = compose_matrix(&form_to_page, &im);
+                let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+                let mut rect = RectF {
+                    left: f32::INFINITY,
+                    right: f32::NEG_INFINITY,
+                    bottom: f32::INFINITY,
+                    top: f32::NEG_INFINITY,
+                };
+                for (x, y) in corners {
+                    let px = m.a * x + m.c * y + m.e;
+                    let py = m.b * x + m.d * y + m.f;
+                    rect.left = rect.left.min(px);
+                    rect.right = rect.right.max(px);
+                    rect.bottom = rect.bottom.min(py);
+                    rect.top = rect.top.max(py);
+                }
+                if rect.left.is_finite() && rect.top.is_finite() {
+                    out.push(rect);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Recursively collect path objects, descending into Form XObjects. `parent`
 /// is the accumulated form matrix mapping this object's content space into
 /// page space (identity at the top level).
@@ -2152,6 +2278,58 @@ mod tests {
     use super::*;
     use crate::Library;
 
+    /// 200x100 page: one image on the page, one in a form, one in a nested form.
+    fn form_images_pdf() -> Vec<u8> {
+        use crate::test_pdf::stream;
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R /Fx1 6 0 R >> >> >>".to_vec(),
+            stream("", b"q 30 0 0 30 150 10 cm /Im1 Do Q q /Fx1 Do Q"),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode",
+                b"00FFFF00>",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [2 0 0 2 10 5] /Resources << /XObject << /Im1 5 0 R /Fx2 7 0 R >> >>",
+                b"q 40 0 0 20 5 10 cm /Im1 Do Q q /Fx2 Do Q",
+            ),
+            stream(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 0 1 50 0] /Resources << /XObject << /Im1 5 0 R >> >>",
+                b"q 10 0 0 10 0 0 cm /Im1 Do Q",
+            ),
+        ];
+        crate::test_pdf::pdf(&objects)
+    }
+
+    #[test]
+    fn form_image_bounds_places_images_through_nested_form_matrices() {
+        let bytes = form_images_pdf();
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let page = document.page(0).unwrap();
+
+        let top = page.image_bounds(0.0, f32::INFINITY);
+        assert_eq!(top.len(), 1);
+
+        let nested: Vec<(f32, f32, f32, f32)> = page
+            .form_image_bounds(0.0)
+            .iter()
+            .map(|b| (b.x, b.y, b.width, b.height))
+            .collect();
+        assert_eq!(nested.len(), 2, "{nested:?}");
+        let close = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+            (a.0 - b.0).abs() < 1e-3
+                && (a.1 - b.1).abs() < 1e-3
+                && (a.2 - b.2).abs() < 1e-3
+                && (a.3 - b.3).abs() < 1e-3
+        };
+        assert!(close(nested[0], (20.0, 35.0, 80.0, 40.0)), "{nested:?}");
+        assert!(close(nested[1], (110.0, 75.0, 20.0, 20.0)), "{nested:?}");
+
+        assert_eq!(page.form_image_bounds(30.0).len(), 1);
+    }
+
     #[test]
     fn nested_form_matrix_composition_transforms_path_points_in_order() {
         // Outer form translates by (100, 20), inner form scales by (2, 3),
@@ -2205,26 +2383,7 @@ mod tests {
             "<< /Type /Annot /Subtype /Highlight /Rect [10 20 100 40] /QuadPoints [10 40 100 40 10 20 100 20] /Contents (review this) /T (Reviewer) /CreationDate (D:20260102030405Z) /M (D:20260103040506Z) >>",
             "<< /Type /Annot /Subtype /Link /Rect [10 50 100 70] /Border [0 0 0] /A << /S /URI /URI (https://example.com) >> >>",
         ];
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::with_capacity(objects.len());
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        pdf.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in offsets {
-            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        pdf
+        crate::test_pdf::pdf(&objects)
     }
 
     #[test]

@@ -136,6 +136,7 @@ impl OcrEngine for TesseractOcrEngine {
                             confidence: conf,
                             polygon: None,
                             rotation: None,
+                            faint: false,
                             words: Vec::new(),
                         });
                     }
@@ -152,33 +153,13 @@ impl OcrEngine for TesseractOcrEngine {
     }
 }
 
-/// Default tessdata directory. Matches the locations used by tesseract-rs's
-/// build-tesseract feature so any traineddata it downloaded at build time is
-/// also picked up here.
+/// Default tessdata directory: the one tesseract-rs's build-tesseract feature
+/// downloads traineddata into, so files it fetched at build time are also
+/// picked up here.
 fn default_tessdata_dir() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{}/Library/Application Support/tesseract-rs/tessdata", home);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{}/.tesseract-rs/tessdata", home);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(base) = std::env::var("APPDATA").ok().or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .map(|p| format!("{}\\AppData\\Roaming", p))
-        }) {
-            return format!("{}\\tesseract-rs\\tessdata", base);
-        }
-    }
-    "tessdata".to_string()
+    tesseract_rs::default_tessdata_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tessdata".to_string())
 }
 
 /// Ensure `<lang>.traineddata` exists in `dir`. If missing, downloads it from
