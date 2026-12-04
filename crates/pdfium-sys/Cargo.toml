@@ -1,6 +1,6 @@
 [package]
 name = "liteparse-pdfium-sys"
-version = "1.13.0"
+version = "1.17.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -19,3 +19,4 @@ bindgen = { version = "0.71", optional = true }
 flate2 = "1"
 tar = "0.4"
 ureq = "3"
+sha2 = "0.10"

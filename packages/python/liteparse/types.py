@@ -69,6 +69,9 @@ class LayoutCell:
     """
     text: str
     bbox: Optional[AnnotationRect] = None
+    #: Indices into the page's ``text_items`` of the items the cell was read
+    #: from, in reading order. Empty for padding cells.
+    text_item_indices: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -102,6 +105,10 @@ class LayoutBlock:
     #: Region this block occupies, in the same top-left 72-DPI viewport space
     #: as ``text_items``. The union of every source line that fed the block.
     bbox: Optional[AnnotationRect] = None
+    #: Indices into the page's ``text_items`` of every item the block was read
+    #: from, sorted. For tables, the union of the cells'. Empty for ``figure``
+    #: and for a ``rule`` drawn as a stroke.
+    text_item_indices: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -305,6 +312,20 @@ class PageError:
 
 
 @dataclass
+class OutlineTarget:
+    """A bookmark with a destination in the source document.
+
+    ``level`` is 1-based, ``page_index`` is zero-based, and ``y_pdf`` is an
+    optional vertical destination in PDF coordinates (origin bottom-left).
+    """
+
+    level: int
+    title: str
+    page_index: int
+    y_pdf: Optional[float]
+
+
+@dataclass
 class ParseResult:
     """Result of parsing a document."""
     pages: List[ParsedPage]
@@ -327,6 +348,8 @@ class ParseResult:
     doc_meta: Optional[DocumentMetadata] = None
     #: Raw XFA packets; present only when ``extract_xfa_packets=True``.
     xfa_packets: Optional[List[XfaPacket]] = None
+    #: Document bookmarks in tree order, including pages outside any selection.
+    outline: List[OutlineTarget] = field(default_factory=list)
 
     @property
     def num_pages(self) -> int:
@@ -460,6 +483,8 @@ class LiteParseConfig:
     ocr_request_fields: Dict[str, str]
     ocr_page_request_fields: Dict[int, Dict[str, str]]
     tessdata_path: Optional[str]
+    #: Built-in OCR engine in use: ``"tesseract"`` or ``"ocria-nano"``.
+    ocr_backend: str
     max_pages: int
     target_pages: Optional[str]
     extract_screenshots: bool
@@ -493,6 +518,8 @@ class LiteParseConfig:
     #: Keep running headers/footers in markdown output instead of stripping
     #: repeated page-band lines and page chrome.
     keep_headers_footers: bool = False
+    #: Learned table-structure model (weights file path), if any.
+    table_model: Optional[str] = None
     #: Keep text hidden by rectangular clips (e.g. overflow from a
     #: fixed-height table cell) instead of dropping it.
     keep_clipped_text: bool = False

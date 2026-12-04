@@ -89,6 +89,16 @@ pub struct PdfiumBindings {
         unsafe extern "C" fn(FPDF_DOCUMENT, *mut std::os::raw::c_int) -> FPDF_BOOL,
     pub FPDF_GetSecurityHandlerRevision: unsafe extern "C" fn(FPDF_DOCUMENT) -> std::os::raw::c_int,
     pub FPDF_GetDocPermissions: unsafe extern "C" fn(FPDF_DOCUMENT) -> std::os::raw::c_ulong,
+    // Loaded optionally like the signature calls below; callers treat a missing symbol as
+    // "no viewer preference".
+    pub FPDF_VIEWERREF_GetName: Option<
+        unsafe extern "C" fn(
+            FPDF_DOCUMENT,
+            FPDF_BYTESTRING,
+            *mut std::os::raw::c_char,
+            std::os::raw::c_ulong,
+        ) -> std::os::raw::c_ulong,
+    >,
     // `fpdf_signature` is absent from some trimmed pdfium builds, so these
     // three load optionally and callers fall back to "no signature info".
     pub FPDF_GetSignatureCount: Option<unsafe extern "C" fn(FPDF_DOCUMENT) -> std::os::raw::c_int>,
@@ -133,10 +143,8 @@ pub struct PdfiumBindings {
     pub FPDFPage_GetUserUnit: Option<unsafe extern "C" fn(FPDF_PAGE) -> f32>,
     pub FPDFPage_Flatten:
         Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> std::os::raw::c_int>,
-    /// `fpdf_edit.h` / `fpdf_ppo.h` page-editing entry points, used to build a
-    /// disposable single-page copy for widget-appearance text (see
-    /// `Document::widget_appearance_copy`). Optional like `FPDFPage_Flatten`: a
-    /// trimmed build without them loses widget text, not the parse.
+    /// Page-editing functions (object edits, widget-appearance copies).
+    /// Optional: a build without them still parses.
     pub FPDF_CreateNewDocument: Option<unsafe extern "C" fn() -> FPDF_DOCUMENT>,
     pub FPDF_ImportPagesByIndex: Option<
         unsafe extern "C" fn(
@@ -151,6 +159,48 @@ pub struct PdfiumBindings {
         Option<unsafe extern "C" fn(FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BOOL>,
     pub FPDFPageObj_Destroy: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT)>,
     pub FPDFPage_GenerateContent: Option<unsafe extern "C" fn(FPDF_PAGE) -> FPDF_BOOL>,
+    pub FPDFPage_InsertObjectAtIndex:
+        Option<unsafe extern "C" fn(FPDF_PAGE, FPDF_PAGEOBJECT, usize) -> FPDF_BOOL>,
+    pub FPDFFormObj_RemoveObject:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPageObj_TransformF:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
+    pub FPDFPageObj_TransformClipPath:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, f64, f64, f64, f64, f64, f64)>,
+    pub FPDFPageObj_HasTransparency: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPageObj_CountMarks:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
+    pub FPDFText_SetCharcodes:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const u32, usize) -> FPDF_BOOL>,
+    pub FPDFText_SetPositions:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const f32, usize) -> FPDF_BOOL>,
+    pub FPDFPageObj_SetMatrix:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL>,
+    /// Fork API (chromium/8193+): a text object's own glyphs, which a text
+    /// page may merge or drop.
+    pub FPDFTextObj_CountGlyphs:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
+    pub FPDFTextObj_GetGlyphs: Option<
+        unsafe extern "C" fn(
+            FPDF_PAGEOBJECT,
+            std::os::raw::c_int,
+            std::os::raw::c_int,
+            *mut FPDF_GLYPH_LP,
+        ) -> std::os::raw::c_int,
+    >,
+    /// `fpdf_save.h`: writing a document back out (see
+    /// `Document::save_to_bytes`). Optional: a trimmed build without them
+    /// cannot save, which a read-only parse never needs.
+    pub FPDF_SaveAsCopy:
+        Option<unsafe extern "C" fn(FPDF_DOCUMENT, *mut FPDF_FILEWRITE, FPDF_DWORD) -> FPDF_BOOL>,
+    pub FPDF_SaveWithVersion: Option<
+        unsafe extern "C" fn(
+            FPDF_DOCUMENT,
+            *mut FPDF_FILEWRITE,
+            FPDF_DWORD,
+            std::os::raw::c_int,
+        ) -> FPDF_BOOL,
+    >,
     pub FPDF_PageToDevice: unsafe extern "C" fn(
         FPDF_PAGE,
         std::os::raw::c_int,
@@ -625,6 +675,7 @@ impl PdfiumBindings {
             FPDF_GetFileVersion: load_fn!(lib, "FPDF_GetFileVersion"),
             FPDF_GetSecurityHandlerRevision: load_fn!(lib, "FPDF_GetSecurityHandlerRevision"),
             FPDF_GetDocPermissions: load_fn!(lib, "FPDF_GetDocPermissions"),
+            FPDF_VIEWERREF_GetName: load_fn_opt!(lib, "FPDF_VIEWERREF_GetName"),
             FPDF_GetSignatureCount: load_fn_opt!(lib, "FPDF_GetSignatureCount"),
             FPDF_GetSignatureObject: load_fn_opt!(lib, "FPDF_GetSignatureObject"),
             FPDFSignatureObj_GetByteRange: load_fn_opt!(lib, "FPDFSignatureObj_GetByteRange"),
@@ -646,6 +697,19 @@ impl PdfiumBindings {
             FPDFPage_RemoveObject: load_fn_opt!(lib, "FPDFPage_RemoveObject"),
             FPDFPageObj_Destroy: load_fn_opt!(lib, "FPDFPageObj_Destroy"),
             FPDFPage_GenerateContent: load_fn_opt!(lib, "FPDFPage_GenerateContent"),
+            FPDFPage_InsertObjectAtIndex: load_fn_opt!(lib, "FPDFPage_InsertObjectAtIndex"),
+            FPDFFormObj_RemoveObject: load_fn_opt!(lib, "FPDFFormObj_RemoveObject"),
+            FPDFPageObj_TransformF: load_fn_opt!(lib, "FPDFPageObj_TransformF"),
+            FPDFPageObj_TransformClipPath: load_fn_opt!(lib, "FPDFPageObj_TransformClipPath"),
+            FPDFPageObj_HasTransparency: load_fn_opt!(lib, "FPDFPageObj_HasTransparency"),
+            FPDFPageObj_CountMarks: load_fn_opt!(lib, "FPDFPageObj_CountMarks"),
+            FPDFText_SetCharcodes: load_fn_opt!(lib, "FPDFText_SetCharcodes"),
+            FPDFText_SetPositions: load_fn_opt!(lib, "FPDFText_SetPositions"),
+            FPDFPageObj_SetMatrix: load_fn_opt!(lib, "FPDFPageObj_SetMatrix"),
+            FPDFTextObj_CountGlyphs: load_fn_opt!(lib, "FPDFTextObj_CountGlyphs"),
+            FPDFTextObj_GetGlyphs: load_fn_opt!(lib, "FPDFTextObj_GetGlyphs"),
+            FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
+            FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),
             FPDFPage_CountObjects: load_fn!(lib, "FPDFPage_CountObjects"),
             FPDFPage_GetObject: load_fn!(lib, "FPDFPage_GetObject"),
