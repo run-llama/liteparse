@@ -1479,7 +1479,7 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
         cells = merged;
     }
     let nc = cells.len();
-    let cb: Vec<[f64; 4]> = cells
+    let mut cb: Vec<[f64; 4]> = cells
         .iter()
         .map(|g| {
             let mut b = [
@@ -1546,6 +1546,10 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
             c_in[c].push(k);
         }
     }
+    split_row_stacks(
+        units, idx, l, &mut cells, &mut cb, &mut rows, &mut r_in, &mut c_in,
+    );
+    let nc = cells.len();
     let n_rows0 = rows.len();
     let n_cols0 = cols.len();
     let mut placed: Vec<GridCell> = Vec::new();
@@ -1630,6 +1634,92 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
         head_rows,
         n_rows,
         n_cols,
+    }
+}
+
+/// Split a cell the model read as one wrapped cell when each of its lines sits on its own row: a
+/// row-label column with no rules between rows ("Emilia-Romagna" / "Friuli-Venezia Giulia",
+/// issue #692) can score as one cell, which then spans the two value rows. A wrapped cell's next
+/// line has no row of its own; here every line lines up with cells in other columns, so each line
+/// is the label of that row. Header lines are left alone.
+#[allow(clippy::too_many_arguments)]
+fn split_row_stacks(
+    units: &[DUnit],
+    idx: &[usize],
+    l: &Logits,
+    cells: &mut Vec<Vec<usize>>,
+    cb: &mut Vec<[f64; 4]>,
+    rows: &mut [Vec<usize>],
+    r_in: &mut Vec<Vec<usize>>,
+    c_in: &mut Vec<Vec<usize>>,
+) {
+    let ub = |i: usize| units[idx[i]].bx;
+    for c in 0..cells.len() {
+        let n = r_in[c].len();
+        if n < 2 || cells[c].len() != n || cells[c].iter().any(|&i| l.node(idx[i], 1) > 0.0) {
+            continue;
+        }
+        // each spanned row's centre, from its one-row cells in other columns
+        let centres: Option<Vec<f64>> = r_in[c]
+            .iter()
+            .map(|&r| {
+                let ys: Vec<f64> = rows[r]
+                    .iter()
+                    .filter(|&&o| o != c && r_in[o].len() == 1)
+                    .filter(|&&o| c_in[o].iter().all(|q| !c_in[c].contains(q)))
+                    .map(|&o| (cb[o][1] + cb[o][3]) / 2.0)
+                    .collect();
+                (!ys.is_empty()).then(|| ys.iter().sum::<f64>() / ys.len() as f64)
+            })
+            .collect();
+        let Some(centres) = centres else { continue };
+        // every line on a different row, close to that row's centre
+        let mut line_row = Vec::with_capacity(n);
+        for &i in &cells[c] {
+            let b = ub(i);
+            let (y, h) = ((b[1] + b[3]) / 2.0, b[3] - b[1]);
+            let k = (0..n)
+                .min_by(|&a, &b| {
+                    (centres[a] - y)
+                        .abs()
+                        .partial_cmp(&(centres[b] - y).abs())
+                        .unwrap()
+                })
+                .unwrap();
+            if (centres[k] - y).abs() > 0.35 * h || line_row.contains(&k) {
+                break;
+            }
+            line_row.push(k);
+        }
+        if line_row.len() != n {
+            continue;
+        }
+        let group = std::mem::take(&mut cells[c]);
+        for (j, (&i, &k)) in group.iter().zip(&line_row).enumerate() {
+            let r = r_in[c][k];
+            let t = if j == 0 {
+                cells[c] = vec![i];
+                c
+            } else {
+                cells.push(vec![i]);
+                cb.push([0.0; 4]);
+                r_in.push(Vec::new());
+                c_in.push(c_in[c].clone());
+                cells.len() - 1
+            };
+            cb[t] = ub(i);
+            if t != c {
+                rows[r].push(t);
+                r_in[t] = vec![r];
+            } else {
+                for &rr in &r_in[c] {
+                    if rr != r {
+                        rows[rr].retain(|&o| o != c);
+                    }
+                }
+            }
+        }
+        r_in[c] = vec![r_in[c][line_row[0]]];
     }
 }
 
@@ -2250,5 +2340,97 @@ mod tests {
         let (mut head, mut n) = (vec![0], 2);
         fold_header_wraps(&mut tail, &mut head, &mut n);
         assert_eq!(n, 2);
+    }
+
+    /// Units `(text, row, col, y0)`; pair logits: same row / same column by the given slots,
+    /// and same cell (weakly, as the model scores it) for the listed unit pairs.
+    fn grid_of(us: &[(&str, usize, usize, f64)], same_cell: &[(usize, usize)]) -> Grid {
+        let n = us.len();
+        let units: Vec<DUnit> = us
+            .iter()
+            .map(|&(t, _, c, y)| DUnit {
+                bx: [10.0 + 100.0 * c as f64, y, 50.0 + 100.0 * c as f64, y + 5.7],
+                text: t.to_string(),
+                h: 5.7 / 1.4,
+            })
+            .collect();
+        // a unit read into one cell with another shares that unit's row too
+        let rows_of = |i: usize| -> Vec<usize> {
+            let mut r = vec![us[i].1];
+            for &(a, b) in same_cell {
+                if a == i || b == i {
+                    r.push(us[a + b - i].1);
+                }
+            }
+            r
+        };
+        let mut pair = vec![-4.0f32; 4 * n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let row = rows_of(i).iter().any(|r| rows_of(j).contains(r));
+                let cell = i == j || same_cell.contains(&(i.min(j), i.max(j)));
+                pair[(n + i) * n + j] = if row { 4.0 } else { -4.0 };
+                pair[(2 * n + i) * n + j] = if us[i].2 == us[j].2 { 4.0 } else { -4.0 };
+                pair[(3 * n + i) * n + j] = if cell { 0.5 } else { -4.0 };
+            }
+        }
+        let l = Logits {
+            n,
+            node: vec![-1.0; n * 2],
+            pair,
+            cls: Vec::new(),
+            n_cls: 0,
+            n_pair: 4,
+        };
+        let idx: Vec<usize> = (0..n).collect();
+        decode_grid(&units, &idx, &l, &DecodeOptions::default())
+    }
+
+    #[test]
+    fn row_labels_read_as_one_cell_split_onto_their_rows() {
+        // issue #692: "Emilia-Romagna" / "Friuli-Venezia Giulia" scored as one cell
+        let g = grid_of(
+            &[
+                ("Campania", 0, 0, 296.0),
+                ("30.343", 0, 1, 296.0),
+                ("Emilia-Romagna", 1, 0, 302.9),
+                ("44.937", 1, 1, 302.9),
+                ("Friuli-Venezia Giulia", 2, 0, 309.8),
+                ("13.642", 2, 1, 309.8),
+            ],
+            &[(2, 4)],
+        );
+        let at = |r: usize, c: usize| {
+            g.cells
+                .iter()
+                .find(|x| x.r0 == r && x.c0 == c)
+                .map(|x| (x.text.as_str(), x.r1))
+        };
+        assert_eq!(g.n_rows, 3);
+        assert_eq!(at(1, 0), Some(("Emilia-Romagna", 1)));
+        assert_eq!(at(2, 0), Some(("Friuli-Venezia Giulia", 2)));
+        assert_eq!(at(2, 1), Some(("13.642", 2)));
+    }
+
+    #[test]
+    fn wrapped_label_stays_one_cell() {
+        // the second line has no value of its own: a wrap, not a row
+        let g = grid_of(
+            &[
+                ("Campania", 0, 0, 296.0),
+                ("30.343", 0, 1, 296.0),
+                ("Trentino-Alto", 1, 0, 302.9),
+                ("11.440", 1, 1, 302.9),
+                ("Adige", 1, 0, 309.8),
+                ("Umbria", 2, 0, 316.7),
+                ("9.785", 2, 1, 316.7),
+            ],
+            &[(2, 4)],
+        );
+        assert!(
+            g.cells
+                .iter()
+                .any(|c| c.c0 == 0 && c.text == "Trentino-Alto Adige")
+        );
     }
 }
