@@ -522,6 +522,8 @@ pub struct ExtractionOutputOptions {
     pub split_scripts: bool,
     /// Keep native text hidden by rectangular clips (e.g. overflow in a fixed-height cell).
     pub keep_clipped_text: bool,
+    /// Keep native typographic quotes and dashes instead of folding them to ASCII.
+    pub preserve_punctuation: bool,
 }
 
 fn non_empty(value: &Option<String>) -> Option<String> {
@@ -1764,13 +1766,19 @@ pub(crate) fn is_combining_mark(c: char) -> bool {
 /// Fold typographic punctuation to its ASCII equivalent so extracted text
 /// matches plain-ASCII transcriptions: curly quotes → `'`/`"`, the dash family
 /// (en/em/figure/non-breaking/minus) → `-`. Applied to every decoded character
-/// at extraction time so all output formats are consistent.
-fn normalize_punct(c: char) -> char {
+/// at extraction time so all output formats are consistent. `keep_typographic`
+/// (the `normalize_punctuation: false` opt-out) skips the quote/dash folding;
+/// math alphanumerics are always folded.
+fn normalize_punct(c: char, keep_typographic: bool) -> char {
     match c {
-        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => '\'',
-        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => '"',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' if !keep_typographic => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' if !keep_typographic => '"',
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-        | '\u{2212}' => '-',
+        | '\u{2212}'
+            if !keep_typographic =>
+        {
+            '-'
+        }
         '\u{1D400}'..='\u{1D7FF}' => fold_math_alphanumeric(c),
         _ => c,
     }
@@ -2267,7 +2275,7 @@ fn extract_page_text_items_pass(
                 },
             }
         };
-        let c = normalize_punct(c);
+        let c = normalize_punct(c, output_options.preserve_punctuation);
         let (c, ligature_tail) = if ligature_tail.is_empty()
             && decoded.is_none()
             && misdecoded_ti_ligature(text_page, i, char_count, c, &cv)
@@ -5096,7 +5104,11 @@ mod tests {
 
     #[test]
     fn math_alphanumerics_fold_to_plain() {
-        let fold = |s: &str| s.chars().map(normalize_punct).collect::<String>();
+        let fold = |s: &str| {
+            s.chars()
+                .map(|c| normalize_punct(c, false))
+                .collect::<String>()
+        };
         assert_eq!(fold("𝐿𝑜𝑤 𝐵𝐴𝑉 = 𝑅𝑍𝑀𝑆"), "Low BAV = RZMS");
         assert_eq!(fold("𝐱 𝔸 𝟙𝟚 𝛼𝛽 𝚺 ∂"), "x A 12 αβ Σ ∂");
     }
