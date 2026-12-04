@@ -252,9 +252,33 @@ fn pool(path: PathBuf) -> Result<SessionPool, OcriaError> {
     SessionPool::new(path, (cores() / 2).max(1))
 }
 
+/// Whether this CPU needs the uint8-weight recognizers. ONNX Runtime runs int8-weight (U8S8)
+/// convolutions on x86-64 without VNNI with VPMADDUBSW, whose 16-bit pair sums saturate, so the
+/// output differs from every other CPU (BHL all-pages CER 0.047 → 0.065 on an EPYC 7R13). The
+/// `*.u8.onnx` copies hold the same weights as uint8 (q + 128, zero point 128): bit-identical
+/// output through 32-bit accumulation everywhere, but the recognizer runs 1.75x slower than int8
+/// where VNNI is available, so they are only loaded where they are needed.
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_u8_weights() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        !(std::arch::is_x86_feature_detected!("avx512vnni")
+            || std::arch::is_x86_feature_detected!("avxvnni"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn recognizer(dir: &Path, group: &str) -> Result<Recognizer, OcriaError> {
-    let model = dir.join(format!("rec_{group}.onnx"));
+    let u8 = dir.join(format!("rec_{group}.u8.onnx"));
+    let model = if needs_u8_weights() && u8.exists() {
+        u8
+    } else {
+        dir.join(format!("rec_{group}.onnx"))
+    };
     let charset = dir.join(format!("rec_{group}.charset.json"));
     let chars: Vec<String> = serde_json::from_slice(
         &std::fs::read(&charset)
