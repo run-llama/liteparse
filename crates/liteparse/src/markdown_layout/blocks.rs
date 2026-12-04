@@ -213,9 +213,9 @@ pub enum Block {
         rows: Vec<Vec<SpanCell>>,
         header_rows: usize,
     },
-    /// Tabular-looking region we couldn't classify confidently — rendered
-    /// verbatim inside a fenced block to preserve visual structure for the
-    /// downstream LLM. Strictly better than emitting a mangled pipe table.
+    /// Tabular-looking region we couldn't classify confidently — rendered as
+    /// its plain lines, one per row. Strictly better than emitting a mangled
+    /// pipe table.
     GridFallback {
         lines: Vec<String>,
     },
@@ -819,6 +819,26 @@ fn render_html_table(rows: &[Vec<SpanCell>], header_rows: usize, out: &mut Strin
     out.push_str("\n</table>");
 }
 
+/// Render text lines as plain markdown: each line trimmed (leading spaces
+/// would start an indented code block) and inline-escaped, blank lines
+/// collapsed to one paragraph break.
+pub fn render_plain_lines<'a>(lines: impl IntoIterator<Item = &'a str>, out: &mut String) {
+    let start = out.len();
+    let mut blank = false;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            blank = true;
+            continue;
+        }
+        if out.len() > start {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        blank = false;
+        out.push_str(&escape_inline(line));
+    }
+}
+
 /// Render a list of blocks to a markdown string.
 pub fn render_blocks(blocks: &[PositionedBlock]) -> String {
     let mut out = String::new();
@@ -909,12 +929,7 @@ pub fn render_blocks(blocks: &[PositionedBlock]) -> String {
                 }
             }
             Block::GridFallback { lines } => {
-                out.push_str("```text\n");
-                for line in lines {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                out.push_str("```");
+                render_plain_lines(lines.iter().map(String::as_str), &mut out);
             }
             Block::CodeBlock { lines, lang } => {
                 // Pick a fence that doesn't appear inside the body. Standard
@@ -1067,6 +1082,14 @@ mod tests {
         let s = render(blocks);
         assert!(s.starts_with("~~~\n"));
         assert!(s.ends_with("~~~"));
+    }
+
+    #[test]
+    fn grid_fallback_renders_plain_lines() {
+        let blocks = vec![Block::GridFallback {
+            lines: vec!["    Name      Qty".into(), "Widget*     4".into()],
+        }];
+        assert_eq!(render(blocks), "Name      Qty\nWidget\\*     4");
     }
 
     fn grid(rows: &[&[&str]]) -> PositionedBlock {
