@@ -53,6 +53,11 @@ const CR_PROSE_VFILL: f32 = 0.55;
 /// characters: table cells ("1,644,143", "Rooms Occupied") stay under it, a narrow newsletter
 /// column's lines ("based on generations of") run 20 and more.
 const CR_PROSE_LEAF_MIN_CHARS: f32 = 16.0;
+/// ...and is made of words. A leaf with digits on every line, and this fraction or more of
+/// its letters and digits digits, is a column of codes or values ("CHUJP 347u8,4 O845AP",
+/// "8.33 ± 0.24Å") however long its cells run. Prose, address and name-card leaves stay
+/// under 0.2; a contact card's "Email:" line keeps it prose despite the phone numbers.
+const CR_CODE_LEAF_MIN_DIGIT_FRAC: f32 = 0.3;
 /// A prose side is dominated by single-cell lines: when this fraction or more
 /// of a side's lines split into ≥2 cells, it's a sliced table half (row
 /// fragments with internal column gaps), not flowing text.
@@ -177,6 +182,26 @@ fn side_prose_metrics(side: &[&ProjectedLine], side_x0: f32, side_x1: f32) -> (f
         sum_h += l.bbox.height;
     }
     (med_width / side_width, sum_h / (y1 - y0).max(1.0))
+}
+
+/// A leaf of codes or values: digits on every line and a large share of digits overall.
+fn is_code_leaf(lines: &[&ProjectedLine]) -> bool {
+    if !lines
+        .iter()
+        .all(|l| l.text.chars().any(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let (mut digits, mut alnum) = (0usize, 0usize);
+    for c in lines.iter().flat_map(|l| l.text.chars()) {
+        if c.is_alphanumeric() {
+            alnum += 1;
+            if c.is_ascii_digit() {
+                digits += 1;
+            }
+        }
+    }
+    digits as f32 >= CR_CODE_LEAF_MIN_DIGIT_FRAC * alnum as f32
 }
 
 fn side_looks_like_prose(side: &[&ProjectedLine], side_x0: f32, side_x1: f32) -> bool {
@@ -670,7 +695,7 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             // A side made of several leaves (two columns left of a third) is judged leaf by
             // leaf as well: lumped together its lines fill only part of the side's width. A
             // leaf holding one table column fills its own width too, so a prose leaf must also
-            // run to sentence-length lines.
+            // run to sentence-length lines of words, not codes.
             let leaf_is_prose = || {
                 set_leaves.len() > 2
                     && set_leaves.iter().any(|&k| {
@@ -682,6 +707,7 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
                                 .collect(),
                         );
                         chars >= CR_PROSE_LEAF_MIN_CHARS
+                            && !is_code_leaf(&ls)
                             && side_looks_like_prose(&ls, leaf.x0, leaf.x1)
                     })
             };
@@ -1013,6 +1039,42 @@ mod tests {
         assert!(header[1].text.contains("Year Two"));
         assert!(header[2].text.is_empty());
         assert!(header[3].text.contains("Total"));
+    }
+
+    /// A purchase-order description column ("CHUJP 347u8,4 O845AP") runs to sentence length
+    /// and fills its leaf, but its cells are codes: it must not veto the row merge (#701).
+    #[test]
+    fn long_code_column_does_not_read_as_prose() {
+        let columns = [
+            (40.0, ["17", "63", "20", "53"]),
+            (
+                120.0,
+                [
+                    "CHUJP 347u8,4 O845AP",
+                    "YGJHH 372d5,5 Q061AC",
+                    "CJECU 785e9,0 E801DQ",
+                    "DHAUF 836z8,0 B194AV",
+                ],
+            ),
+            (
+                270.0,
+                ["23241,3528", "08081,3017", "52230,9958", "28377,5207"],
+            ),
+            (350.0, ["13120,09", "19679,58", "54327,16", "48533,82"]),
+        ];
+        let mut lines = Vec::new();
+        for (column, (x, body)) in columns.iter().enumerate() {
+            for (row, text) in body.iter().enumerate() {
+                lines.push(at_region(
+                    line_with_spans(&[(text, *x)], 100.0 + row as f32 * 15.0, 8.0),
+                    &[column as u16, 0],
+                ));
+            }
+        }
+        let m = find_cross_region_table_merge(&lines).expect("code column should not veto");
+        assert!(m.merged[0].text.contains("17"));
+        assert!(m.merged[0].text.contains("CHUJP 347u8,4 O845AP"));
+        assert!(m.merged[0].text.contains("13120,09"));
     }
 
     #[test]
