@@ -775,10 +775,44 @@ fn refine_grid_axial(
         })
         .collect();
 
-    // Greedy strictly-rectangular merge (descending logit order).
-    // Trained with pos_weight=4.0 (Bayes shift +ln(4) ≈ +1.39); threshold 2.0 yields high-precision
-    // spans while `comp_occ` prevents chaining two distinct already-occupied cells together.
-    const MERGE_TH: f32 = 2.0;
+    let merge_r_th: f32 = std::env::var("LITEPARSE_AXIAL_MR_TH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3.0);
+    let merge_d_th: f32 = std::env::var("LITEPARSE_AXIAL_MD_TH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(99.0);
+    let body_merge: bool = std::env::var("LITEPARSE_AXIAL_BODY")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let hdr_mode = std::env::var("LITEPARSE_AXIAL_HDR").unwrap_or_else(|_| "keep".into());
+    let preserve_spans: bool = std::env::var("LITEPARSE_AXIAL_PRESERVE")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+
+    // Compute candidate header rows first so header-only gating can use them
+    let mut ax_head_rows = Vec::new();
+    for r in 0..n_rows {
+        let n_hdr = (0..n_cols).filter(|&c| hdr[r * n_cols + c] > 0.0).count();
+        if n_hdr * 2 >= n_cols {
+            ax_head_rows.push(r);
+        }
+    }
+    let head_rows: Vec<usize> = match hdr_mode.as_str() {
+        "keep" => grid.head_rows.clone(),
+        "union" => {
+            let mut u = grid.head_rows.clone();
+            for &r in &ax_head_rows {
+                if !u.contains(&r) { u.push(r); }
+            }
+            u.sort_unstable();
+            u
+        }
+        _ => ax_head_rows,
+    };
+    let max_hdr_row = head_rows.iter().copied().max();
+
     let mut owner: Vec<usize> = (0..total).collect();
     let mut comps: Vec<(usize, usize, usize, usize, usize)> = (0..total)
         .map(|idx| {
@@ -788,22 +822,71 @@ fn refine_grid_axial(
         })
         .collect();
     let mut comp_occ = vec![false; total];
-    for slot in cell_slots.iter().flatten() {
-        comp_occ[slot.0 * n_cols + slot.1] = true;
+    if preserve_spans {
+        // Seed comps from decode_grid existing spans (in body rows, or everywhere)
+        for (ci, slot) in cell_slots.iter().enumerate() {
+            let Some((sr, sc)) = slot else { continue; };
+            let cell = &grid.cells[ci];
+            let r0 = cell.r0.min(n_rows - 1);
+            let r1 = cell.r1.min(n_rows - 1).max(r0);
+            let c0 = cell.c0.min(n_cols - 1);
+            let c1 = cell.c1.min(n_cols - 1).max(c0);
+            if r0 == r1 && c0 == c1 {
+                comp_occ[sr * n_cols + sc] = true;
+                continue;
+            }
+            // Only preserve if all slots in rect are still singleton unowned
+            let mut ok = true;
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    let idx = r * n_cols + c;
+                    if owner[idx] != idx || comp_occ[idx] { ok = false; break; }
+                }
+                if !ok { break; }
+            }
+            if ok {
+                let root = r0 * n_cols + c0;
+                comps[root] = (r0, r1, c0, c1, (r1 - r0 + 1) * (c1 - c0 + 1));
+                comp_occ[root] = true;
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        let idx = r * n_cols + c;
+                        if idx != root {
+                            owner[idx] = root;
+                            comps[idx].4 = 0;
+                        }
+                    }
+                }
+            } else {
+                comp_occ[sr * n_cols + sc] = true;
+            }
+        }
+    } else {
+        for slot in cell_slots.iter().flatten() {
+            comp_occ[slot.0 * n_cols + slot.1] = true;
+        }
     }
+
+    let is_hdr_row = |r: usize| max_hdr_row.is_some_and(|m| r <= m);
     let mut edges: Vec<(f32, usize, usize)> = Vec::new();
     for r in 0..n_rows {
+        if !body_merge && !is_hdr_row(r) {
+            continue;
+        }
         for c in 0..(n_cols - 1) {
             let w = merge_r[r * (n_cols - 1) + c];
-            if w > MERGE_TH {
+            if w > merge_r_th {
                 edges.push((w, r * n_cols + c, r * n_cols + c + 1));
             }
         }
     }
     for r in 0..(n_rows - 1) {
+        if !body_merge && !(is_hdr_row(r) && is_hdr_row(r + 1)) {
+            continue;
+        }
         for c in 0..n_cols {
             let w = merge_d[r * n_cols + c];
-            if w > MERGE_TH {
+            if w > merge_d_th {
                 edges.push((w, r * n_cols + c, (r + 1) * n_cols + c));
             }
         }
@@ -893,13 +976,7 @@ fn refine_grid_axial(
     }
     cells.sort_by_key(|c| (c.r0, c.c0));
 
-    let mut head_rows = Vec::new();
-    for r in 0..n_rows {
-        let n_hdr = (0..n_cols).filter(|&c| hdr[r * n_cols + c] > 0.0).count();
-        if n_hdr * 2 >= n_cols {
-            head_rows.push(r);
-        }
-    }
+
     Some(decode::Grid {
         cells,
         head_rows,

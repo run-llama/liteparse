@@ -929,6 +929,11 @@ impl OnnxBackend {
             let (_, node) = out["node"].try_extract_tensor::<f32>().ok()?;
             let (pshape, pair) = out["pair"].try_extract_tensor::<f32>().ok()?;
             let (cshape, cls) = out["cls"].try_extract_tensor::<f32>().ok()?;
+            let x_vec = out
+                .get("x")
+                .and_then(|v| v.try_extract_tensor::<f32>().ok())
+                .map(|(_, s)| s.to_vec())
+                .unwrap_or_default();
             Some(Logits {
                 n,
                 node: node.to_vec(),
@@ -937,7 +942,7 @@ impl OnnxBackend {
                 n_cls: cshape[2] as usize,
                 n_pair: pshape[1] as usize,
                 order: Vec::new(),
-                x: Vec::new(),
+                x: x_vec,
             })
         })();
         if let Ok(mut idle) = self.idle.lock() {
@@ -1332,6 +1337,64 @@ impl TableNet {
         self.img.is_some() || self.cfg.img.is_some()
     }
 
+    fn load_axial_only(bytes: &[u8]) -> Result<Option<AxialGridHead>, String> {
+        if bytes.len() < 8 || &bytes[..4] != b"TNET" {
+            return Err("not a TNET axial file".into());
+        }
+        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let header: Header = serde_json::from_slice(&bytes[8..8 + hlen])
+            .map_err(|e| format!("axial header: {e}"))?;
+        let data = &bytes[8 + hlen..];
+        let mut t: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+        for tm in &header.tensors {
+            let n: usize = tm.shape.iter().product();
+            let raw = &data[tm.offset..tm.offset + n * 4];
+            let vals: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            t.insert(tm.name.clone(), (tm.shape.clone(), vals));
+        }
+        let mut t = Tensors(t);
+        if !t.0.contains_key("axial.cell_proj.weight") {
+            return Ok(None);
+        }
+        let cell_proj = t.linear("axial.cell_proj")?;
+        let d = cell_proj.n_out;
+        let mut blocks = Vec::new();
+        let mut b = 0;
+        while t.0.contains_key(&format!("axial.blocks.{b}.rn.weight")) {
+            let p = format!("axial.blocks.{b}");
+            let (ws, w) = t.take(&format!("{p}.ra.in_proj_weight"))?;
+            let (_, bi) = t.take(&format!("{p}.ra.in_proj_bias"))?;
+            let ra_in = Linear { w, b: bi, n_out: ws[0], n_in: ws[1] };
+            let (cws, cw) = t.take(&format!("{p}.ca.in_proj_weight"))?;
+            let (_, cbi) = t.take(&format!("{p}.ca.in_proj_bias"))?;
+            let ca_in = Linear { w: cw, b: cbi, n_out: cws[0], n_in: cws[1] };
+            blocks.push(AxialBlock {
+                rn: t.norm(&format!("{p}.rn"))?,
+                ra_in,
+                ra_out: t.linear(&format!("{p}.ra.out_proj"))?,
+                cn: t.norm(&format!("{p}.cn"))?,
+                ca_in,
+                ca_out: t.linear(&format!("{p}.ca.out_proj"))?,
+                fn_norm: t.norm(&format!("{p}.fn"))?,
+                ff0: t.linear(&format!("{p}.ff.0"))?,
+                ff2: t.linear(&format!("{p}.ff.2"))?,
+                heads: 4,
+            });
+            b += 1;
+        }
+        Ok(Some(AxialGridHead {
+            cell_proj,
+            blocks,
+            merge_r: t.linear("axial.merge_r")?,
+            merge_d: t.linear("axial.merge_d")?,
+            hdr: t.linear("axial.hdr")?,
+            d,
+        }))
+    }
+
     /// The model from its ONNX export alone (a package without `tablenet.bin`): the header comes from
     /// the ONNX metadata ([`ONNX_HEADER_KEY`]) and every page runs through ONNX Runtime, loaded from
     /// the package in `package_dir`. `None` when the runtime, the file or its header is missing.
@@ -1348,6 +1411,13 @@ impl TableNet {
         let header: Header = serde_json::from_str(&header).ok()?;
         // the export takes the page image; a model without the image branch ships as `.bin`
         header.cfg.img.as_ref()?;
+        let axial = model
+            .with_file_name("tablenet_axial.bin")
+            .exists()
+            .then(|| std::fs::read(model.with_file_name("tablenet_axial.bin")).ok())
+            .flatten()
+            .and_then(|bytes| Self::load_axial_only(&bytes).ok())
+            .flatten();
         Some(TableNet {
             cfg: header.cfg,
             feat_dim: header.feat_dim,
@@ -1362,7 +1432,7 @@ impl TableNet {
             ord_geo: None,
             attn_geo: None,
             pair_ref: None,
-            axial: None,
+            axial,
             img: None,
             onnx: Some(OnnxBackend {
                 path: model.to_path_buf(),
