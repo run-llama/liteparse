@@ -4964,6 +4964,10 @@ fn crosses_ocr_label_value_rows(
     }
     let spread = |a: f32, b: f32, c: f32| a.max(b).max(c) - a.min(b).min(c);
     let mut previous: [Option<Row>; 2] = [None, None];
+    let (mut left_bands, mut right_bands) = (0, 0);
+    let mut band = 0usize;
+    let mut last_matched_band = 0usize;
+    let mut supporting_bands = 0usize;
     let mut rest = sorted.as_slice();
     while let Some(&first) = rest.first() {
         let y = mid_y(first);
@@ -4977,6 +4981,9 @@ fn crosses_ocr_label_value_rows(
         let right = spans()
             .filter(|p| p.orig_x >= cut_x)
             .min_by(|a, b| a.orig_x.total_cmp(&b.orig_x));
+        band += 1;
+        left_bands += usize::from(left.is_some());
+        right_bands += usize::from(right.is_some());
         let Some((label, value)) = left.zip(right) else {
             previous = [None, None];
             continue;
@@ -5002,11 +5009,16 @@ fn crosses_ocr_label_value_rows(
             // edges. Varying starts distinguish a meaningful right alignment.
             && spread(a.value_x, b.value_x, current.value_x) > tol
         {
-            return true;
+            // Successive three-row matches can share one or two bands.
+            supporting_bands += (band - last_matched_band).min(3);
+            last_matched_band = band;
         }
         previous = [previous[1], Some(current)];
     }
-    false
+    // A genuine document column can contain a few coincidentally aligned
+    // short lines. Require the runs to cover most of the shorter column.
+    // The longer side of an invoice can extend above and below its totals.
+    supporting_bands * 2 > left_bands.min(right_bands)
 }
 
 fn xy_cut_rec(
@@ -6776,6 +6788,37 @@ mod tests {
         let order: Vec<_> = leaves.into_iter().flat_map(|(_, items)| items).collect();
         let first_event = order.iter().position(|&i| i % 2 == 1).unwrap();
         assert_eq!(first_event, 12, "all field notes precede the event log");
+    }
+
+    #[test]
+    fn short_ocr_rows_within_prose_preserve_column_reading_order() {
+        let expected: Vec<_> = ["left", "right"]
+            .into_iter()
+            .flat_map(|column| (0..12).map(move |row| format!("{column} line {row}")))
+            .collect();
+        for start in [0, 4, 9] {
+            let mut items = Vec::new();
+            for row in 0..12 {
+                let y = 53.0 + 18.0 * row as f32;
+                // Three short lines resemble left-aligned labels with
+                // right-aligned values inside an otherwise two-column page.
+                let (left_w, right_x, right_w) = if (start..start + 3).contains(&row) {
+                    let x = 334.0 + 3.0 * (row - start) as f32;
+                    (50.0, x, 384.0 - x)
+                } else {
+                    (220.0, 334.0, 220.0)
+                };
+                for (column, x, w) in [("left", 32.0, left_w), ("right", right_x, right_w)] {
+                    let mut span = item_at(&format!("{column} line {row}"), x, y, w, 8.0);
+                    span.item.font_name = Some("OCR".into());
+                    span.item.confidence = Some(0.99);
+                    items.push(span);
+                }
+            }
+            let (lines, _) = build_projected_lines(&items, 595.68, 841.92, &[]);
+            let order: Vec<_> = lines.into_iter().map(|line| line.text).collect();
+            assert_eq!(order, expected, "short run at row {start}");
+        }
     }
 
     fn two_column_body(items: &mut Vec<ProjectedTextItem>, y0: f32) {
