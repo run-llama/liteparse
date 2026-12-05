@@ -669,13 +669,14 @@ fn has_thin_h_graphics(graphics: &[GraphicPrimitive]) -> bool {
 
 /// Merge collinear touching/overlapping horizontal segments `(x0, x1, y)` within
 /// 1 pt vertically and 2 pt horizontally (handles Word redlines split into
-/// per-word or per-color pieces).
-fn merge_h_segs(mut segs: Vec<(f32, f32, f32)>) -> Vec<(f32, f32, f32)> {
+/// per-word or per-color pieces). The flag is whether any merged piece is
+/// visible on a white page (see [`is_visible_line`]).
+fn merge_h_segs(mut segs: Vec<(f32, f32, f32, bool)>) -> Vec<(f32, f32, f32, bool)> {
     if segs.len() <= 1 {
         return segs;
     }
     segs.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.total_cmp(&b.0)));
-    let mut merged: Vec<(f32, f32, f32)> = Vec::with_capacity(segs.len());
+    let mut merged: Vec<(f32, f32, f32, bool)> = Vec::with_capacity(segs.len());
     let mut i = 0;
     while i < segs.len() {
         let y0 = segs[i].2;
@@ -686,13 +687,14 @@ fn merge_h_segs(mut segs: Vec<(f32, f32, f32)>) -> Vec<(f32, f32, f32)> {
         let row = &mut segs[i..j];
         row.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut cur = row[0];
-        for &(x0, x1, y) in &row[1..] {
+        for &(x0, x1, y, visible) in &row[1..] {
             if x0 <= cur.1 + 2.0 {
                 cur.1 = cur.1.max(x1);
                 cur.2 = (cur.2 + y) * 0.5;
+                cur.3 |= visible;
             } else {
                 merged.push(cur);
-                cur = (x0, x1, y);
+                cur = (x0, x1, y, visible);
             }
         }
         merged.push(cur);
@@ -701,7 +703,25 @@ fn merge_h_segs(mut segs: Vec<(f32, f32, f32)>) -> Vec<(f32, f32, f32)> {
     merged
 }
 
-fn collect_strike_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)> {
+/// Whether a line in ARGB hex colour `color` shows on a white page: not fully
+/// transparent and not pure white. Unknown colours count as visible. PDF
+/// editors that replace text paint a white box over the old text, often with
+/// a white hairline border whose bottom edge runs along the new text's
+/// baseline (#717); such a line only decorates white text.
+fn is_visible_line(color: Option<&String>) -> bool {
+    match color.map(String::as_str) {
+        Some(c) if c.len() == 8 => !(c.starts_with("00") || c[2..].eq_ignore_ascii_case("ffffff")),
+        _ => true,
+    }
+}
+
+/// Whether a text item is drawn in white, so an invisible-on-white line can
+/// still decorate it (white text on a dark banner).
+fn item_is_white(item: &TextItem) -> bool {
+    !is_visible_line(item.fill_color.as_ref())
+}
+
+fn collect_strike_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32, bool)> {
     let mut segs = Vec::new();
     for g in graphics {
         match g {
@@ -711,17 +731,28 @@ fn collect_strike_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)> {
                 x2,
                 y2,
                 width,
+                color,
                 ..
             } => {
                 let dy = (y1 - y2).abs();
                 let dx = (x1 - x2).abs();
                 if dy <= STRIKE_MAX_THICKNESS_PT && *width <= STRIKE_MAX_THICKNESS_PT && dx > dy {
-                    segs.push((x1.min(*x2), x1.max(*x2), (y1 + y2) * 0.5));
+                    segs.push((
+                        x1.min(*x2),
+                        x1.max(*x2),
+                        (y1 + y2) * 0.5,
+                        is_visible_line(color.as_ref()),
+                    ));
                 }
             }
-            GraphicPrimitive::Rect { bbox, .. } => {
+            GraphicPrimitive::Rect { bbox, fill, .. } => {
                 if bbox.height <= STRIKE_MAX_THICKNESS_PT && bbox.width > bbox.height {
-                    segs.push((bbox.x, bbox.x + bbox.width, bbox.y + bbox.height * 0.5));
+                    segs.push((
+                        bbox.x,
+                        bbox.x + bbox.width,
+                        bbox.y + bbox.height * 0.5,
+                        is_visible_line(fill.as_ref()),
+                    ));
                 }
             }
         }
@@ -729,7 +760,7 @@ fn collect_strike_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)> {
     merge_h_segs(segs)
 }
 
-fn collect_underline_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)> {
+fn collect_underline_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32, bool)> {
     let mut segs = Vec::new();
     for g in graphics {
         match g {
@@ -739,6 +770,7 @@ fn collect_underline_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)>
                 x2,
                 y2,
                 width,
+                color,
                 ..
             } => {
                 let (dx, dy) = ((x1 - x2).abs(), (y1 - y2).abs());
@@ -746,13 +778,23 @@ fn collect_underline_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)>
                     && *width <= STRIKE_MAX_THICKNESS_PT
                     && dx > 4.0 * dy.max(0.1)
                 {
-                    segs.push((x1.min(*x2), x1.max(*x2), (y1 + y2) * 0.5));
+                    segs.push((
+                        x1.min(*x2),
+                        x1.max(*x2),
+                        (y1 + y2) * 0.5,
+                        is_visible_line(color.as_ref()),
+                    ));
                 }
             }
-            GraphicPrimitive::Rect { bbox, .. } => {
+            GraphicPrimitive::Rect { bbox, fill, .. } => {
                 if bbox.height <= STRIKE_MAX_THICKNESS_PT && bbox.width > 4.0 * bbox.height.max(0.1)
                 {
-                    segs.push((bbox.x, bbox.x + bbox.width, bbox.y + bbox.height * 0.5));
+                    segs.push((
+                        bbox.x,
+                        bbox.x + bbox.width,
+                        bbox.y + bbox.height * 0.5,
+                        is_visible_line(fill.as_ref()),
+                    ));
                 }
             }
         }
@@ -783,8 +825,14 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
         let band_top = item.y + item.height * 0.20;
         let band_bot = item.y + item.height * 0.65;
         let (ix0, ix1) = (item.x, item.x + item.width);
-        for &(sx0, sx1, sy) in &strike_segs {
-            if sy < band_top || sy > band_bot || sx1 <= ix0 || sx0 >= ix1 {
+        let white_item = item_is_white(item);
+        for &(sx0, sx1, sy, visible) in &strike_segs {
+            if !(visible || white_item)
+                || sy < band_top
+                || sy > band_bot
+                || sx1 <= ix0
+                || sx0 >= ix1
+            {
                 continue;
             }
             let overlap = (ix1.min(sx1) - ix0.max(sx0)).max(0.0);
@@ -808,7 +856,7 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
     }
 
     // 2. Underline (judged per line with the 70% coverage guard)
-    for &(sx0, sx1, sy) in &ul_segs {
+    for &(sx0, sx1, sy, visible) in &ul_segs {
         let len = sx1 - sx0;
         if len < 2.0 {
             continue;
@@ -818,6 +866,7 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
             .enumerate()
             .filter(|(_, it)| {
                 !it.math
+                    && (visible || item_is_white(it))
                     && it.width > 0.0
                     && it.height > 0.0
                     && it.rotation.rem_euclid(360.0) < 1.0
@@ -937,7 +986,7 @@ fn assign_strikethrough(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
         let band_top = item.y + item.height * 0.20;
         let band_bot = item.y + item.height * 0.65;
         let (ix0, ix1) = (item.x, item.x + item.width);
-        for &(sx0, sx1, sy) in &segs {
+        for &(sx0, sx1, sy, _) in &segs {
             if sy < band_top || sy > band_bot {
                 continue;
             }
@@ -5646,6 +5695,67 @@ mod tests {
         // Mid-band but only covers ~25% of the item width.
         assign_strikethrough(&mut items, &[h_stroke(100.0, 110.0, 105.0)]);
         assert!(!items[0].strike);
+    }
+
+    fn colored_h_stroke(x1: f32, x2: f32, y: f32, argb: &str) -> GraphicPrimitive {
+        GraphicPrimitive::Stroke {
+            x1,
+            y1: y,
+            x2,
+            y2: y,
+            color: Some(argb.to_string()),
+            width: 0.0,
+        }
+    }
+
+    #[test]
+    fn underline_dark_line_at_baseline_detected() {
+        let mut items = [strike_item()];
+        assign_text_decorations(
+            &mut items,
+            &[colored_h_stroke(98.0, 142.0, 109.4, "ff000000")],
+        );
+        assert!(items[0].underline);
+    }
+
+    #[test]
+    fn underline_white_box_border_not_detected() {
+        // #717: PDF editors replace text by painting a white box over it and drawing
+        // the new text on top; the box's white hairline border runs along the new
+        // text's baseline, but it is invisible on the page, so it is no underline.
+        let mut items = [strike_item()];
+        let edges = [
+            colored_h_stroke(98.0, 142.0, 109.4, "ffffffff"),
+            colored_h_stroke(98.0, 142.0, 102.5, "ffffffff"),
+        ];
+        assign_text_decorations(&mut items, &edges);
+        assert!(!items[0].underline);
+        // A fully transparent line draws nothing either.
+        assign_text_decorations(
+            &mut items,
+            &[colored_h_stroke(98.0, 142.0, 109.4, "00000000")],
+        );
+        assert!(!items[0].underline);
+        // Nor is a white midline a strikethrough of dark text.
+        assign_text_decorations(
+            &mut items,
+            &[colored_h_stroke(98.0, 142.0, 105.0, "ffffffff")],
+        );
+        assert!(!items[0].strike);
+    }
+
+    #[test]
+    fn underline_white_line_under_white_text_detected() {
+        // White text on a dark banner can still carry a white underline.
+        let mut items = [TextItem {
+            fill_color: Some("ffffffff".to_string()),
+            ..strike_item()
+        }];
+        assign_text_decorations(
+            &mut items,
+            &[colored_h_stroke(98.0, 142.0, 109.4, "ffffffff")],
+        );
+        assert!(items[0].underline);
     }
 
     fn ti(text: &str, x: f32, y: f32, w: f32, h: f32) -> TextItem {
