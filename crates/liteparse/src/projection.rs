@@ -4937,6 +4937,90 @@ fn xy_find_banner_cut(
     None
 }
 
+/// A run of left-aligned labels and right-aligned values can leave a wider
+/// gutter than ordinary columns. Keep these rows together for table detection.
+fn crosses_ocr_label_value_rows(
+    items: &[ProjectedTextItem],
+    idxs: &[usize],
+    cut_x: f32,
+    median_h: f32,
+) -> bool {
+    if idxs
+        .iter()
+        .any(|&i| items[i].item.font_name.as_deref() != Some("OCR"))
+    {
+        return false;
+    }
+    let mid_y = |i: usize| items[i].orig_y + items[i].orig_height * 0.5;
+    let tol = (median_h * 0.5).max(2.0);
+    let mut sorted = idxs.to_vec();
+    sorted.sort_by(|&a, &b| mid_y(a).total_cmp(&mid_y(b)));
+    #[derive(Clone, Copy)]
+    struct Row {
+        y: f32,
+        label_x: f32,
+        value_x: f32,
+        value_end: f32,
+    }
+    let spread = |a: f32, b: f32, c: f32| a.max(b).max(c) - a.min(b).min(c);
+    let mut previous: [Option<Row>; 2] = [None, None];
+    let (mut left_bands, mut right_bands) = (0, 0);
+    let mut band = 0usize;
+    let mut last_matched_band = 0usize;
+    let mut supporting_bands = 0usize;
+    let mut rest = sorted.as_slice();
+    while let Some(&first) = rest.first() {
+        let y = mid_y(first);
+        let end = 1 + rest[1..].partition_point(|&i| mid_y(i) <= y + tol);
+        let row = &rest[..end];
+        rest = &rest[end..];
+        let spans = || row.iter().map(|&i| &items[i]);
+        let left = spans()
+            .filter(|p| p.orig_x + p.orig_width <= cut_x)
+            .max_by(|a, b| (a.orig_x + a.orig_width).total_cmp(&(b.orig_x + b.orig_width)));
+        let right = spans()
+            .filter(|p| p.orig_x >= cut_x)
+            .min_by(|a, b| a.orig_x.total_cmp(&b.orig_x));
+        band += 1;
+        left_bands += usize::from(left.is_some());
+        right_bands += usize::from(right.is_some());
+        let Some((label, value)) = left.zip(right) else {
+            previous = [None, None];
+            continue;
+        };
+        let gap = value.orig_x - (label.orig_x + label.orig_width);
+        if gap <= label.orig_width.max(value.orig_width)
+            || spans().any(|p| p.orig_x < cut_x && p.orig_x + p.orig_width > cut_x)
+        {
+            previous = [None, None];
+            continue;
+        }
+        let current = Row {
+            y,
+            label_x: label.orig_x,
+            value_x: value.orig_x,
+            value_end: value.orig_x + value.orig_width,
+        };
+        if let [Some(a), Some(b)] = previous
+            && (current.y - b.y).max(b.y - a.y) <= 3.0 * median_h
+            && spread(a.label_x, b.label_x, current.label_x) <= tol
+            && spread(a.value_end, b.value_end, current.value_end) <= tol
+            // Equal-width cells in ordinary left-aligned columns share both
+            // edges. Varying starts distinguish a meaningful right alignment.
+            && spread(a.value_x, b.value_x, current.value_x) > tol
+        {
+            // Successive three-row matches can share one or two bands.
+            supporting_bands += (band - last_matched_band).min(3);
+            last_matched_band = band;
+        }
+        previous = [previous[1], Some(current)];
+    }
+    // A genuine document column can contain a few coincidentally aligned
+    // short lines. Require the runs to cover most of the shorter column.
+    // The longer side of an invoice can extend above and below its totals.
+    supporting_bands * 2 > left_bands.min(right_bands)
+}
+
 fn xy_cut_rec(
     items: &[ProjectedTextItem],
     idxs: Vec<usize>,
@@ -5246,6 +5330,11 @@ fn xy_cut_rec(
             }
         }
 
+        if cut.axis == CutAxis::Vertical
+            && crosses_ocr_label_value_rows(items, &idxs, cut.position, median_h)
+        {
+            continue;
+        }
         let child_inherited_tabular = effective_tabular && cut.axis == CutAxis::Horizontal;
         let left_region = xy_cut_rec(
             items,
@@ -6665,6 +6754,70 @@ mod tests {
                 *axis == CutAxis::Vertical || children.iter().any(has_vertical_split)
             }
             RegionKind::Leaf { .. } => false,
+        }
+    }
+
+    #[test]
+    fn xy_cut_preserves_independent_ocr_columns() {
+        let mut items = Vec::new();
+        for row in 0..12 {
+            let y = row as f32;
+            let mut left = item_at(
+                "Field notes from observer continue here",
+                32.0,
+                53.0 + 18.0 * y,
+                220.0,
+                8.0,
+            );
+            let mut right = item_at(
+                &format!("2026-11-{:02} 10:34:12 event", row + 1),
+                334.0,
+                55.0 + 19.0 * y,
+                220.0,
+                8.0,
+            );
+            for cell in [&mut left, &mut right] {
+                cell.item.confidence = Some(0.99);
+                cell.item.font_name = Some("OCR".into());
+            }
+            items.extend([left, right]);
+        }
+        let region = xy_cut(&items, 595.68, 841.92, &[]);
+        let mut leaves = Vec::new();
+        xy_walk_leaves(&region, &mut Vec::new(), &mut leaves);
+        let order: Vec<_> = leaves.into_iter().flat_map(|(_, items)| items).collect();
+        let first_event = order.iter().position(|&i| i % 2 == 1).unwrap();
+        assert_eq!(first_event, 12, "all field notes precede the event log");
+    }
+
+    #[test]
+    fn short_ocr_rows_within_prose_preserve_column_reading_order() {
+        let expected: Vec<_> = ["left", "right"]
+            .into_iter()
+            .flat_map(|column| (0..12).map(move |row| format!("{column} line {row}")))
+            .collect();
+        for start in [0, 4, 9] {
+            let mut items = Vec::new();
+            for row in 0..12 {
+                let y = 53.0 + 18.0 * row as f32;
+                // Three short lines resemble left-aligned labels with
+                // right-aligned values inside an otherwise two-column page.
+                let (left_w, right_x, right_w) = if (start..start + 3).contains(&row) {
+                    let x = 334.0 + 3.0 * (row - start) as f32;
+                    (50.0, x, 384.0 - x)
+                } else {
+                    (220.0, 334.0, 220.0)
+                };
+                for (column, x, w) in [("left", 32.0, left_w), ("right", right_x, right_w)] {
+                    let mut span = item_at(&format!("{column} line {row}"), x, y, w, 8.0);
+                    span.item.font_name = Some("OCR".into());
+                    span.item.confidence = Some(0.99);
+                    items.push(span);
+                }
+            }
+            let (lines, _) = build_projected_lines(&items, 595.68, 841.92, &[]);
+            let order: Vec<_> = lines.into_iter().map(|line| line.text).collect();
+            assert_eq!(order, expected, "short run at row {start}");
         }
     }
 
