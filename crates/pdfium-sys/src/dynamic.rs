@@ -170,6 +170,17 @@ pub struct PdfiumBindings {
     pub FPDFPageObj_HasTransparency: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BOOL>,
     pub FPDFPageObj_CountMarks:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT) -> std::os::raw::c_int>,
+    pub FPDFPageObj_GetMark:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, std::os::raw::c_ulong) -> FPDF_PAGEOBJECTMARK>,
+    pub FPDFPageObjMark_GetParamStringValue: Option<
+        unsafe extern "C" fn(
+            FPDF_PAGEOBJECTMARK,
+            FPDF_BYTESTRING,
+            *mut FPDF_WCHAR,
+            std::os::raw::c_ulong,
+            *mut std::os::raw::c_ulong,
+        ) -> FPDF_BOOL,
+    >,
     pub FPDFText_SetCharcodes:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, *const u32, usize) -> FPDF_BOOL>,
     pub FPDFText_SetPositions:
@@ -703,6 +714,11 @@ impl PdfiumBindings {
             FPDFPageObj_TransformClipPath: load_fn_opt!(lib, "FPDFPageObj_TransformClipPath"),
             FPDFPageObj_HasTransparency: load_fn_opt!(lib, "FPDFPageObj_HasTransparency"),
             FPDFPageObj_CountMarks: load_fn_opt!(lib, "FPDFPageObj_CountMarks"),
+            FPDFPageObj_GetMark: load_fn_opt!(lib, "FPDFPageObj_GetMark"),
+            FPDFPageObjMark_GetParamStringValue: load_fn_opt!(
+                lib,
+                "FPDFPageObjMark_GetParamStringValue"
+            ),
             FPDFText_SetCharcodes: load_fn_opt!(lib, "FPDFText_SetCharcodes"),
             FPDFText_SetPositions: load_fn_opt!(lib, "FPDFText_SetPositions"),
             FPDFPageObj_SetMatrix: load_fn_opt!(lib, "FPDFPageObj_SetMatrix"),
