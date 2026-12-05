@@ -204,6 +204,24 @@ pub fn extract(
     )
 }
 
+/// [`extract`] with an image cache shared across calls, for a parse that
+/// extracts its pages over several opened documents.
+pub(crate) fn extract_with_cache(
+    document: &Document,
+    request: &ExtractRequest<'_>,
+    image_cache: &mut extract::ImageCache,
+) -> Result<ExtractedPages, LiteParseError> {
+    extract::extract_pages_and_images_with_cache(
+        document,
+        request.target_pages,
+        request.max_pages,
+        request.extract_links,
+        request.glyph_resolver,
+        request.output,
+        image_cache,
+    )
+}
+
 // ── Complexity ─────────────────────────────────────────────────────────
 
 /// Score one extracted page: does it need OCR, and why. Reads page objects
