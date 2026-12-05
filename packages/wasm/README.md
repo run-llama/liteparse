@@ -248,7 +248,7 @@ Handle parse rejection without depending on an exact error string.
 
 ## Building from source
 
-Requires Rust + [`wasm-pack`](https://rustwasm.github.io/wasm-pack/):
+Requires Rust + [`wasm-pack`](https://drager.github.io/wasm-pack/):
 
 ```sh
 # from packages/wasm
