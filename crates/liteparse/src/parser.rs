@@ -1535,6 +1535,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deskewed_invoice_keeps_amounts_with_their_labels() {
+        use crate::ocr_merge::{PageOcrOutcome, merge_ocr_results};
+
+        let mut page = page_with_text_metadata();
+        page.text_items.clear();
+        (page.page_width, page.page_height) = (595.68, 841.92);
+        let mut pages = vec![page];
+        let outcome = PageOcrOutcome {
+            page_number: 1,
+            dpi: 150.0,
+            has_native_text: false,
+            image_rects: Vec::new(),
+            replace_native: false,
+            results: serde_json::from_str(include_str!(
+                "../tests/fixtures/skewed_invoice_ocr.json"
+            ))
+            .unwrap(),
+            error: None,
+        };
+        merge_ocr_results(&mut pages, vec![outcome], false, true).unwrap();
+        assert!(pages[0].ocr_deskew.is_some());
+        let parser = LiteParse::new(LiteParseConfig {
+            output_format: crate::config::OutputFormat::Markdown,
+            ..Default::default()
+        });
+        let result = parser.parse_from_pages(pages, vec![]);
+        for row in [
+            "| Industrieweg 40 | Due date: 15-11-2026 |",
+            "| 2700 AB Zoetermeer | Your purchase order: PO-20146 |",
+            "| The Netherlands | Delivery note: DN-5512 |",
+            "| VAT NL000000000B01 | Payment terms: Net 30 days |",
+            "| Net amount | 300,00 EUR |",
+            "| VAT 21% | 63,00 EUR |",
+            "| Total to pay | 363,00 EUR |",
+        ] {
+            assert!(
+                result.pages[0].markdown.contains(row),
+                "{}",
+                result.pages[0].markdown
+            );
+        }
+    }
+
     /// On a deskewed scan, measured word boxes without quads come back, after
     /// projection and the rotate-back, as the rects the OCR engine measured.
     #[test]

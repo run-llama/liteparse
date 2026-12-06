@@ -2488,6 +2488,31 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
                 let cell = &cells[0];
                 let c0_aligned = (cell.start_x - col0_x).abs() <= DESC_LIST_TRACK_TOL_PT;
                 let c1_aligned = (cell.start_x - col1_x).abs() <= DESC_LIST_TRACK_TOL_PT;
+                // Slightly different line spacing can put the two cells of an
+                // OCR form on consecutive projected lines. Extend an observed
+                // run of field/value pairs only while their ink bands overlap.
+                if real_two_cell_rows >= 2
+                    && c0_aligned
+                    && cell.end_x + DESC_LIST_MIN_COL_GAP_PT <= col1_x
+                    && is_label_like(&cell.text)
+                    && lines[j].dominant_font_name.as_deref() == Some("OCR")
+                    && rows
+                        .iter()
+                        .rev()
+                        .take(2)
+                        .all(|(_, _, right)| is_named_field(&right.text))
+                    && let Some(next) = lines.get(j + 1)
+                    && next.dominant_font_name.as_deref() == Some("OCR")
+                    && next.bbox.y >= lines[j].bbox.y
+                    && next.bbox.y < lines[j].bbox.y + lines[j].bbox.height
+                    && let [right] = split_cells(next).as_slice()
+                    && (right.start_x - col1_x).abs() <= DESC_LIST_TRACK_TOL_PT
+                    && is_named_field(&right.text)
+                {
+                    rows.push((j, located_cell(cell, &lines[j]), located_cell(right, next)));
+                    j += 2;
+                    continue;
+                }
                 if c1_aligned {
                     let tail = &mut rows.last_mut().unwrap().2;
                     if !tail.text.is_empty() {
@@ -2590,6 +2615,12 @@ fn try_detect_description_list(lines: &[ProjectedLine], start_idx: usize) -> Opt
         },
         interstitials: Vec::new(),
         item_indices: Vec::new(),
+    })
+}
+
+fn is_named_field(text: &str) -> bool {
+    text.split_once([':', '：']).is_some_and(|(label, value)| {
+        is_label_like(label) && !value.trim().is_empty() && !value.starts_with("//")
     })
 }
 
@@ -8773,6 +8804,34 @@ mod tests {
         // Genuine short labels stay labels.
         for l in ["Name:", "Term", "Rate", "Fee.", "AB.", "ab."] {
             assert!(!is_bullet_only(l), "{l:?} should not be a bullet marker");
+        }
+    }
+
+    #[test]
+    fn staggered_ocr_fields_require_an_overlapping_field_at_the_same_anchor() {
+        for (right_x, right_y, text) in [
+            (200.0, 144.0, "Ship to: Seattle"),
+            (240.0, 132.0, "Ship to: Seattle"),
+            (200.0, 132.0, "A separate paragraph"),
+        ] {
+            let mut lines = vec![
+                line_with_spans(
+                    &[("City", 50.0), ("Order date: November 30", 200.0)],
+                    100.0,
+                    10.0,
+                ),
+                line_with_spans(
+                    &[("State", 50.0), ("Due date: December 20", 200.0)],
+                    114.0,
+                    10.0,
+                ),
+                line_with_spans(&[("Address", 50.0)], 128.0, 10.0),
+                line_with_spans(&[(text, right_x)], right_y, 10.0),
+            ];
+            for line in &mut lines {
+                line.dominant_font_name = Some("OCR".into());
+            }
+            assert_eq!(try_detect_description_list(&lines, 0).unwrap().end, 2);
         }
     }
 
