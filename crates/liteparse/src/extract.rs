@@ -5058,6 +5058,59 @@ impl SegmentBuilder {
         if self.extract_text_metadata {
             self.char_codes.append(&mut self.pending_space_char_codes);
         }
+        // Visual-order RTL PDFs emit Hebrew/Arabic glyphs left-to-right (increasing x)
+        // within a word/run. Logical RTL always advances right-to-left (decreasing x).
+        // When every RTL letter pair in a pure-RTL segment strictly increases in x,
+        // reverse grapheme clusters (keeping combining marks attached to their base).
+        if self.dir_rtl == Some(true)
+            && self.rtl_spans.len() >= 2
+            && !self.text.chars().any(|c| c.is_alphabetic() && !is_rtl_char(c))
+        {
+            let mut ltr_steps = 0usize;
+            let mut rtl_steps = 0usize;
+            for w in self.rtl_spans.windows(2) {
+                let cx0 = 0.5 * (w[0].1 + w[0].2);
+                let cx1 = 0.5 * (w[1].1 + w[1].2);
+                if cx1 > cx0 + 0.5 {
+                    ltr_steps += 1;
+                } else if cx1 < cx0 - 0.5 {
+                    rtl_steps += 1;
+                }
+            }
+            if ltr_steps > 0 && rtl_steps == 0 {
+                let mut clusters: Vec<String> = Vec::new();
+                for ch in self.text.chars() {
+                    if is_combining_mark(ch) {
+                        if let Some(last) = clusters.last_mut() {
+                            last.push(ch);
+                        } else {
+                            clusters.push(ch.to_string());
+                        }
+                    } else {
+                        clusters.push(ch.to_string());
+                    }
+                }
+                clusters.reverse();
+                self.text = clusters.concat();
+                for wb in &mut self.words {
+                    let mut wcl: Vec<String> = Vec::new();
+                    for ch in wb.text.chars() {
+                        if is_combining_mark(ch) {
+                            if let Some(last) = wcl.last_mut() {
+                                last.push(ch);
+                            } else {
+                                wcl.push(ch.to_string());
+                            }
+                        } else {
+                            wcl.push(ch.to_string());
+                        }
+                    }
+                    wcl.reverse();
+                    wb.text = wcl.concat();
+                }
+                self.words.reverse();
+            }
+        }
         let trimmed = self.text.trim();
         if !trimmed.is_empty() {
             let (band_top, band_bottom) = self.host_band.unwrap_or((self.vp_top, self.vp_bottom));
