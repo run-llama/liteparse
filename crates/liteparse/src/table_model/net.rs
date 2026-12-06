@@ -52,6 +52,13 @@ pub struct ImgCfg {
     /// Multi-scale /8 FPN + H/V strip pooling backbone (LayoutNet v2 / tn15)
     #[serde(default)]
     pub fpn: bool,
+    /// Canvas side length (default 1024; 768 or 640 for faster CNN variants)
+    #[serde(default = "default_img_side")]
+    pub side: usize,
+}
+
+fn default_img_side() -> usize {
+    IMG_SIDE
 }
 
 fn default_img_c() -> usize {
@@ -62,9 +69,10 @@ fn default_img_c() -> usize {
 pub const IMG_SIDE: usize = 1024;
 
 /// One page's input to the image branch: the page as grey ink in [0, 1] (white = 0) on the
-/// IMG_SIDE x IMG_SIDE canvas, top-left aligned; unit boxes and the real image extent as
+/// square `side x side` canvas, top-left aligned; unit boxes and the real image extent as
 /// fractions of the canvas.
 pub struct ImgInput {
+    pub side: usize,
     pub canvas: Vec<f32>,
     pub boxes: Vec<[f32; 4]>,
     pub valid: (f32, f32),
@@ -915,7 +923,7 @@ impl OnnxBackend {
             "feats" => Tensor::from_array(([1usize, n, fd], feats.to_vec())).ok()?,
             "mask" => Tensor::from_array(([1usize, n], vec![true; n])).ok()?,
             "pairf" => Tensor::from_array(([1usize, n, n, 2], pairf.to_vec())).ok()?,
-            "image" => Tensor::from_array(([1usize, 1, IMG_SIDE, IMG_SIDE], img.canvas.clone())).ok()?,
+            "image" => Tensor::from_array(([1usize, 1, img.side, img.side], img.canvas.clone())).ok()?,
             "boxes" => Tensor::from_array(([1usize, n, 4], img.boxes.iter().flatten().copied().collect::<Vec<f32>>())).ok()?,
             "valid" => Tensor::from_array(([1usize, 2], vec![img.valid.0, img.valid.1])).ok()?,
         ];
@@ -1898,6 +1906,11 @@ impl TableNet {
             order,
             x: x_out,
         }
+    }
+
+    /// Canvas side length expected by this model's image branch (default 1024).
+    pub fn img_side(&self) -> usize {
+        self.cfg.img.as_ref().map(|c| c.side).unwrap_or(IMG_SIDE)
     }
 
     /// Whether the loaded model carries the embedded 2D axial grid head (`tn14_axial`).

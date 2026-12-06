@@ -748,22 +748,40 @@ pub struct PageImage {
 impl PageImage {
     /// The model's input: ink on the square canvas, unit boxes (`pbox`, points) as fractions.
     pub fn input(&self, pboxes: &[[f32; 4]]) -> super::net::ImgInput {
-        let side = super::net::IMG_SIDE;
+        self.input_with_side(pboxes, super::net::IMG_SIDE)
+    }
+
+    /// Same as `input`, resized to an arbitrary square canvas `side` (e.g. 768 or 640).
+    pub fn input_with_side(&self, pboxes: &[[f32; 4]], side: usize) -> super::net::ImgInput {
+        let (tw, th, px_owned);
+        let (px, k_eff): (&[u8], f32) =
+            if side == super::net::IMG_SIDE || self.w.max(self.h) == side {
+                tw = self.w;
+                th = self.h;
+                (&self.px, self.k)
+            } else {
+                let s = side as f32 / self.w.max(self.h) as f32;
+                tw = ((self.w as f32 * s).round() as usize).max(8).min(side);
+                th = ((self.h as f32 * s).round() as usize).max(8).min(side);
+                px_owned = resample_area(&self.px, self.w, self.h, tw, th);
+                (&px_owned, self.k * s)
+            };
         let mut canvas = vec![0f32; side * side];
-        for y in 0..self.h.min(side) {
-            for x in 0..self.w.min(side) {
-                canvas[y * side + x] = (255.0 - self.px[y * self.w + x] as f32) / 255.0;
+        for y in 0..th.min(side) {
+            for x in 0..tw.min(side) {
+                canvas[y * side + x] = (255.0 - px[y * tw + x] as f32) / 255.0;
             }
         }
-        let f = self.k / side as f32;
+        let f = k_eff / side as f32;
         let boxes = pboxes
             .iter()
             .map(|b| [b[0] * f, b[1] * f, b[2] * f, b[3] * f].map(|v| v.clamp(0.0, 1.0)))
             .collect();
         super::net::ImgInput {
+            side,
             canvas,
             boxes,
-            valid: (self.w as f32 / side as f32, self.h as f32 / side as f32),
+            valid: (tw as f32 / side as f32, th as f32 / side as f32),
         }
     }
 }

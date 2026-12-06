@@ -1037,7 +1037,7 @@ fn run_page_framed(
     };
     let img = page_img
         .filter(|_| net.has_img() || layout_net.is_some_and(|l| l.has_img()))
-        .map(|im| im.input(&fu.iter().map(|u| u.pbox).collect::<Vec<_>>()));
+        .map(|im| im.input_with_side(&fu.iter().map(|u| u.pbox).collect::<Vec<_>>(), net.img_side()));
     let mut logits = net.forward(&feats, &pairf, n, img.as_ref());
     let minor: Vec<bool> = units.iter().map(|u| u.minor).collect();
     mask_minor(&mut logits, &minor);
