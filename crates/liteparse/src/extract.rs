@@ -2231,6 +2231,21 @@ fn extract_page_text_items_pass(
         let (c, ligature_tail): (char, &str) = if let Some(s) = decoded {
             let mut it = s.chars();
             (it.next().unwrap(), it.as_str())
+        } else if unicode >= 0x20
+            && !is_generated
+            && cv.has_unicode_map_error()
+            && obj_meta
+                .meta_for(&ch, cv.text_object())
+                .font
+                .as_ref()
+                .is_some_and(|f| is_composite_font(f.font_type()))
+        {
+            // A composite (CID) font glyph with no Unicode mapping: PDFium passes
+            // the raw CID through as the code point, which reads as a real letter
+            // of whatever script that number lands in (Identity-H subscripts come
+            // out as Oriya/Tamil, #727). Emit U+FFFD instead so the loss stays
+            // visible, as other extractors do.
+            ('\u{FFFD}', "")
         } else {
             match unicode {
                 0x01 => (' ', ""), // SOH → space: buggy subset fonts (e.g. some
@@ -3444,6 +3459,15 @@ fn median_f32(values: &[f32]) -> Option<f32> {
 }
 
 /// Check if a font is "buggy" based on its name and type.
+/// Type0 fonts and their CID descendants: their character codes are CIDs
+/// (glyph ids under Identity-H), which carry no Unicode meaning on their own.
+fn is_composite_font(font_type: FontType) -> bool {
+    matches!(
+        font_type,
+        FontType::Type0 | FontType::CidType0 | FontType::CidType2
+    )
+}
+
 pub(crate) fn is_buggy_font(font_name: &str, font_type: FontType) -> bool {
     // TrueType subset fonts: name starts with "TT" or contains "+TT"
     if font_name.starts_with("TT") || font_name.contains("+TT") {
