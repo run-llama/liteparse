@@ -2256,9 +2256,10 @@ const GUTTER_TABLE_MIN_GAP_PT: f32 = 6.0;
 ///
 /// Rows join while every piece falls in its own column; a row whose piece
 /// bridges two columns or sits in a gutter (a note under the item, the totals
-/// below) ends the table. The header must read as labels and the body must
-/// carry a number. Runs in `two_row_second_pass` only, so it never competes
-/// with a table the other detectors found, and ends by `end`.
+/// below) ends the table. The header must read as labels and each body row
+/// must carry numbers in at least half its cells. Runs in `two_row_second_pass`
+/// only, so it never competes with a table the other detectors found, and ends
+/// by `end`.
 fn try_detect_gutter_table(
     lines: &[ProjectedLine],
     pieces: &[Vec<SpanPiece<'_>>],
@@ -2329,12 +2330,16 @@ fn try_detect_gutter_table(
             && !t.ends_with([',', ';'])
             && is_alpha_dominant(t)
     });
-    let has_digit = |k: &usize| {
-        pieces[*k]
+    // Item rows are mostly codes, quantities and amounts; a stacked header's
+    // lower lines carry the odd "12 pt" among words.
+    let numeric_row = |k: &usize| {
+        let digits = pieces[*k]
             .iter()
-            .any(|p| p.text.chars().any(|c| c.is_ascii_digit()))
+            .filter(|p| p.text.chars().any(|c| c.is_ascii_digit()))
+            .count();
+        digits * 2 >= pieces[*k].len()
     };
-    if !header_ok || !rows[1..].iter().all(has_digit) {
+    if !header_ok || !rows[1..].iter().all(numeric_row) {
         return None;
     }
     let cells_of = |k: usize| -> Vec<Cell> {

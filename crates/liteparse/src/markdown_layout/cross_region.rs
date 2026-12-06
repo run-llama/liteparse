@@ -79,6 +79,10 @@ const CR_TWO_COL_MIN_ROWS: usize = 3;
 /// this multiple of line height of the previous label line's bottom.
 const CR_LABEL_WRAP_GAP_FACTOR: f32 = 1.5;
 
+/// Band retry: a line with this many words (tokens more letters than digits)
+/// inside the band is a sentence, not a row of labels and cells.
+const CR_BAND_MAX_LINE_WORDS: usize = 10;
+
 /// A validated cross-region merge: replace `lines[start..end]` with `before`,
 /// `merged` (all sharing one synthetic region path) and `after`, and hand
 /// `runs` (indices local to `merged`) to the region classifier so the table
@@ -281,6 +285,21 @@ fn band_trim<'a>(
         } else if is_left == tall_is_left && mid > hi {
             trim.after.push(l);
         } else {
+            // A table band holds row labels and cells: a sentence on either
+            // side is a footnote or body text set beside a table, which the
+            // band must not fuse into the table's rows.
+            let words = l
+                .text
+                .split_whitespace()
+                .filter(|w| {
+                    let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+                    letters > w.chars().filter(char::is_ascii_digit).count()
+                })
+                .count();
+            let sentence = words >= CR_BAND_MAX_LINE_WORDS;
+            if sentence {
+                return None;
+            }
             trim.band.push((l, is_left));
         }
     }
@@ -818,6 +837,12 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
                         }
                         continue;
                     };
+                    if debug {
+                        for (l, is_left) in &trim.band {
+                            let side = if *is_left { "L" } else { "R" };
+                            eprintln!("[cross-region] band {side} {:.60}", l.text);
+                        }
+                    }
                     let clusters = cluster_rows(&trim.band, tol);
                     let aligned = clusters
                         .iter()
@@ -951,6 +976,54 @@ mod tests {
         assert_eq!(m.merged.len(), 5);
         assert!(m.merged[4].text.contains("Total to pay"));
         assert!(m.merged[4].text.contains("363,00 EUR"));
+    }
+
+    #[test]
+    fn band_retry_leaves_sentences_beside_a_table_alone() {
+        let body = |text: &str, y: f32| at_region(line_with_spans(&[(text, 50.0)], y, 10.0), &[0]);
+        let values =
+            |cells: &[(&str, f32)], y: f32| at_region(line_with_spans(cells, y, 10.0), &[1]);
+        // Enough body above and below that only the band retry could fuse it.
+        let mut lines: Vec<ProjectedLine> = ["Energy", "Scope 1 and 2", "Water", "Waste"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| body(t, 100.0 + i as f32 * 16.0))
+            .collect();
+        for (i, note) in [
+            "1 Information is collected and reported to CDP annually for every site we run",
+            "2 Data assumptions and calculations are consistent with the Greenhouse Gas Protocol",
+            "3 Energy consumption is in megawatt hours and is revised from prior disclosures",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(body(note, 200.0 + i as f32 * 16.0));
+        }
+        for (i, t) in [
+            "Energy breakdown by source",
+            "Electricity",
+            "Natural gas",
+            "Diesel",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(body(t, 300.0 + i as f32 * 16.0));
+        }
+        for (i, (year, a, b)) in [
+            ("FY24", "0.2", "11.8"),
+            ("CY23", "0.2", "11.4"),
+            ("CY22", "0.2", "10.9"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(values(
+                &[(year, 480.0), (a, 520.0), (b, 560.0)],
+                200.0 + i as f32 * 16.0,
+            ));
+        }
+        assert!(find_cross_region_table_merge(&lines).is_none());
     }
 
     fn interleaved_three_column_table(wide_top_prose: bool) -> Vec<ProjectedLine> {
