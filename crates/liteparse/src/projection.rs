@@ -2125,12 +2125,11 @@ fn project_to_grid(
     });
 
     if dot_count > 100 && (dot_count as f64) > (projection_boxes.len() as f64) * 0.05 {
+        // A lone `•` is a list bullet, not leader residue: leader-heavy forms
+        // (IRS 1040) otherwise lose every bullet along with the leaders.
         projection_boxes.retain(|item| {
-            !item
-                .item
-                .text
-                .chars()
-                .all(|c| c == '.' || c == '·' || c == '•')
+            let t = item.item.text.as_str();
+            t == "•" || !t.chars().all(|c| c == '.' || c == '·' || c == '•')
         });
     }
 
