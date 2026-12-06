@@ -1498,6 +1498,49 @@ mod tests {
     use super::*;
     use crate::types::{Page, TextItem};
 
+    /// The skewed invoice scan of issue #719, replayed from its OCR detections:
+    /// deskewed, the amounts line up with their labels and nothing crosses the
+    /// gap left of them, which must not split them off as a column.
+    #[test]
+    fn skewed_invoice_keeps_amounts_in_their_tables() {
+        use crate::ocr_merge::{PageOcrOutcome, merge_ocr_results};
+
+        let mut page = page_with_text_metadata();
+        page.text_items.clear();
+        (page.page_width, page.page_height) = (595.68, 841.92);
+        let mut pages = vec![page];
+        let outcome = PageOcrOutcome {
+            page_number: 1,
+            dpi: 150.0,
+            has_native_text: false,
+            image_rects: Vec::new(),
+            replace_native: false,
+            results: serde_json::from_str(include_str!(
+                "../tests/fixtures/skewed_invoice_ocr.json"
+            ))
+            .unwrap(),
+            error: None,
+        };
+        merge_ocr_results(&mut pages, vec![outcome], false, true).unwrap();
+        assert!(pages[0].ocr_deskew.is_some());
+        let parser = LiteParse::new(LiteParseConfig {
+            output_format: crate::config::OutputFormat::Markdown,
+            ..Default::default()
+        });
+        let md = parser.parse_from_pages(pages, vec![]).pages[0]
+            .markdown
+            .clone();
+        for row in [
+            "| Pos | Our item code | Description | Qty Unit | Unit price | Amount |",
+            "| 10 | NW-DESK-120 | Office desk 120x80, flat packed | 3 pcs | 100,00 | 300,00 |",
+            "| Net amount | 300,00 EUR |",
+            "| VAT 21% | 63,00 EUR |",
+            "| Total to pay | 363,00 EUR |",
+        ] {
+            assert!(md.contains(row), "missing {row:?} in\n{md}");
+        }
+    }
+
     fn page_with_text_metadata() -> Page {
         Page {
             ocr_deskew: None,
