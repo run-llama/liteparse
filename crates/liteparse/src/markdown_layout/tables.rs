@@ -2269,6 +2269,15 @@ fn try_detect_gutter_table(
     if !multi(start_idx) {
         return None;
     }
+    // A multi-cell line right above is more header: the first row here would
+    // be only the last of a stacked header, so leave the table to the passes
+    // that absorb header layers.
+    if start_idx > 0
+        && pieces[start_idx - 1].len() >= 2
+        && table_rows_adjacent(&lines[start_idx - 1], &lines[start_idx])
+    {
+        return None;
+    }
     // Column intervals of `rows`, merged where they overlap or nearly touch.
     let columns = |rows: &[usize]| -> Vec<(f32, f32)> {
         let mut spans: Vec<(f32, f32)> = rows
@@ -6741,6 +6750,22 @@ mod tests {
         lines.swap(0, 1);
         let pieces = compute_line_pieces(&lines);
         assert!(try_detect_gutter_table(&lines, &pieces, 0, lines.len()).is_none());
+    }
+
+    #[test]
+    fn gutter_table_leaves_stacked_headers_alone() {
+        // "Unit" over "price" in the header: starting at the lower header line
+        // would strand the upper one.
+        let mut lines = invoice_lines(70.0);
+        for l in &mut lines {
+            l.bbox.y += 14.0;
+        }
+        lines.insert(
+            0,
+            line_with_spans(&[("Item", 70.0), ("Unit", 490.0)], 100.0, 10.0),
+        );
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 1, lines.len()).is_none());
     }
 
     /// A ruled row PDFium hands over as one item: cut at the spaces the rules pass through, and
