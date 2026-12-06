@@ -4830,6 +4830,67 @@ fn xy_find_crossing_line_cut(
     Some(between(last_opening))
 }
 
+/// A vertical cut whose right side is only a column of right-aligned amounts,
+/// each set on the row of a label to its left: the amounts and prices of an
+/// invoice or statement. Nothing crosses the gap between labels and amounts,
+/// so it reads as a gutter, but cutting there moves every amount away from its
+/// label. Prose columns are left-aligned and mostly words, so they don't match.
+fn xy_strands_value_column(
+    items: &[ProjectedTextItem],
+    left: &[usize],
+    right: &[usize],
+    median_h: f32,
+) -> bool {
+    if right.len() < 3 {
+        return false;
+    }
+    let numeric = |t: &str| {
+        let digits = t.chars().filter(char::is_ascii_digit).count();
+        digits > 0 && digits >= t.chars().filter(|c| c.is_alphabetic()).count()
+    };
+    if right
+        .iter()
+        .filter(|&&i| numeric(&items[i].item.text))
+        .count()
+        * 3
+        < right.len() * 2
+    {
+        return false;
+    }
+    // Items sharing an edge with another item on the right side, by left
+    // or by right edge (single-link clusters of size 2 or more).
+    let tol = (median_h * 0.3).max(2.0);
+    let aligned = |edge: &dyn Fn(&TextItem) -> f32| {
+        let mut xs: Vec<f32> = right.iter().map(|&i| edge(&items[i].item)).collect();
+        xs.sort_by(f32::total_cmp);
+        let mut n = 0;
+        let mut run = 1;
+        for k in 1..=xs.len() {
+            if k < xs.len() && xs[k] - xs[k - 1] <= tol {
+                run += 1;
+            } else {
+                if run >= 2 {
+                    n += run;
+                }
+                run = 1;
+            }
+        }
+        n
+    };
+    let right_aligned = aligned(&|it| it.x + it.width);
+    if right_aligned * 3 < right.len() * 2 || right_aligned <= aligned(&|it| it.x) {
+        return false;
+    }
+    // Each amount sits on the row of something to its left.
+    let mid = |it: &TextItem| it.y + it.height * 0.5;
+    let band = (median_h * 0.5).max(2.0);
+    right.iter().all(|&r| {
+        let m = mid(&items[r].item);
+        left.iter()
+            .any(|&l| (mid(&items[l].item) - m).abs() <= band)
+    })
+}
+
 fn xy_find_banner_cut(
     items: &[ProjectedTextItem],
     idxs: &[usize],
@@ -5244,6 +5305,10 @@ fn xy_cut_rec(
             if lc < XY_MIN_LINES_PER_H_SIDE || rc < XY_MIN_LINES_PER_H_SIDE {
                 continue;
             }
+        }
+        if cut.axis == CutAxis::Vertical && xy_strands_value_column(items, &left, &right, median_h)
+        {
+            continue;
         }
 
         let child_inherited_tabular = effective_tabular && cut.axis == CutAxis::Horizontal;
@@ -6681,6 +6746,81 @@ mod tests {
                 12.0,
             ));
         }
+    }
+
+    /// Label rows with right-aligned amounts, under and over full prose lines
+    /// that stop short of the amounts' column.
+    fn statement_items(amount_x: impl Fn(usize, f32) -> f32) -> Vec<ProjectedTextItem> {
+        let mut items = Vec::new();
+        for row in 0..4 {
+            let y = 100.0 + row as f32 * 14.0;
+            items.push(item_at(
+                "prose line above the statement",
+                50.0,
+                y,
+                300.0,
+                10.0,
+            ));
+        }
+        for (row, (label, amount)) in [
+            ("Net amount", "1.300,00"),
+            ("VAT 21%", "273,00"),
+            ("Shipping", "15,00"),
+            ("Total to pay", "1.588,00"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 170.0 + row as f32 * 14.0;
+            let w = amount.chars().count() as f32 * 5.0;
+            items.push(item_at(label, 50.0, y, 60.0, 10.0));
+            items.push(item_at(amount, amount_x(row, w), y, w, 10.0));
+        }
+        for row in 0..4 {
+            let y = 240.0 + row as f32 * 14.0;
+            items.push(item_at(
+                "prose line below the statement",
+                50.0,
+                y,
+                300.0,
+                10.0,
+            ));
+        }
+        items
+    }
+
+    #[test]
+    fn right_aligned_amounts_stay_on_their_label_rows() {
+        let items = statement_items(|_, w| 500.0 - w);
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(!has_vertical_split(&region));
+    }
+
+    #[test]
+    fn left_aligned_numeric_column_still_splits() {
+        // Prose beside a log of timestamps: mostly digits, but set flush left
+        // with ragged right edges, so it is a column of its own.
+        let mut items = Vec::new();
+        for row in 0..12 {
+            let y = 53.0 + 18.0 * row as f32;
+            items.push(item_at(
+                "field notes from the observer go here",
+                32.0,
+                y,
+                220.0,
+                8.0,
+            ));
+            let w = 150.0 + 7.0 * (row % 4) as f32;
+            items.push(item_at(
+                &format!("2026-11-{:02} 10:34:{:02}", row + 1, row),
+                334.0,
+                y,
+                w,
+                8.0,
+            ));
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(has_vertical_split(&region));
     }
 
     #[test]
