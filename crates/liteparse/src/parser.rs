@@ -1563,6 +1563,10 @@ mod tests {
         });
         let result = parser.parse_from_pages(pages, vec![]);
         for row in [
+            "| Industrieweg 40 | Due date: 15-11-2026 |",
+            "| 2700 AB Zoetermeer | Your purchase order: PO-20146 |",
+            "| The Netherlands | Delivery note: DN-5512 |",
+            "| VAT NL000000000B01 | Payment terms: Net 30 days |",
             "| Net amount | 300,00 EUR |",
             "| VAT 21% | 63,00 EUR |",
             "| Total to pay | 363,00 EUR |",
