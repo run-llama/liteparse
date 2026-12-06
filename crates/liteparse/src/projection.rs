@@ -3789,6 +3789,39 @@ fn is_formula_fragment(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
+/// A piece of inline math that never starts a column line: a math span, a
+/// sub/superscript glyph, or an operator-led fragment ("- φ", "= k", ")").
+/// Math splits a prose line into such pieces with wide gaps between them, and
+/// sub/superscripts sit off the baseline in a y-band of their own, so as
+/// column-start votes they stack into a phantom column inside the prose
+/// (issue #728). Signed numbers ("-3.1%", "+1,204") still vote: they start
+/// value columns.
+fn is_inline_math_piece(it: &TextItem, median_h: f32) -> bool {
+    if it.math {
+        return true;
+    }
+    let t = it.text.trim();
+    if t.chars().count() <= 3 && it.height > 0.0 && it.height < median_h * 0.8 {
+        return true;
+    }
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(
+        first,
+        ')' | ']' | '}' | '=' | '+' | '-' | '−' | '×' | '·' | '÷' | '±' | '<' | '>' | '≤' | '≥'
+    ) {
+        return false;
+    }
+    let signed_number = matches!(first, '+' | '-' | '−' | '±')
+        && chars
+            .clone()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.');
+    !signed_number && is_formula_fragment(t)
+}
+
 /// A peak whose band count is below this fraction of the most-banded column's
 /// is treated as a figure-scatter "phantom" (axis tick labels, a point cloud
 /// spread across x) rather than a real column. Real table columns have one
@@ -4270,7 +4303,7 @@ fn xy_find_column_cut(
         let mut prev_right = f32::NEG_INFINITY;
         for &idx in &band_items {
             let it = &items[idx].item;
-            if it.x.is_finite() {
+            if it.x.is_finite() && !is_inline_math_piece(it, median_h) {
                 let gap = it.x - prev_right;
                 if gap > gutter_gap {
                     line_starts.push(it.x);
@@ -6280,6 +6313,59 @@ mod tests {
             }
             _ => panic!("expected a vertical split, got {:?}", region.kind),
         }
+    }
+
+    #[test]
+    fn xy_cut_keeps_prose_broken_by_inline_math_in_one_column() {
+        // Issue #728: one prose column whose lines are interrupted by inline
+        // math. Operator fragments ("- φ") and off-baseline subscripts ("F")
+        // follow wide gaps at scattered x's; counted as column starts they
+        // merged into a phantom peak and a V-cut tore words out of sentences.
+        let mut items = Vec::new();
+        for row in 0..18 {
+            let y = 100.0 + row as f32 * 11.5;
+            let x = 190.0 + ((row * 23) % 100) as f32;
+            items.push(item_at("prose before the formula", 48.0, y, x - 60.0, 9.0));
+            if row % 2 == 0 {
+                items.push(item_at("- φ", x, y, 12.0, 9.0));
+            } else {
+                items.push(item_at("F", x, y + 5.5, 4.5, 6.0));
+            }
+            if x + 20.0 < 290.0 {
+                items.push(item_at("prose", x + 16.0, y, 294.0 - x - 16.0, 9.0));
+            }
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            matches!(region.kind, RegionKind::Leaf { .. }),
+            "inline math must not split the column: {:?}",
+            region.kind
+        );
+    }
+
+    #[test]
+    fn xy_cut_still_splits_a_column_of_signed_numbers() {
+        // Signed numbers start their lines with '-' / '+' like an operator
+        // fragment, but they are a real (value) column and still vote.
+        let mut items = Vec::new();
+        for row in 0..10 {
+            let y = 100.0 + row as f32 * 14.0;
+            items.push(item_at("a label for this row", 50.0, y, 200.0, 10.0));
+            let v = if row % 2 == 0 { "-3.1%" } else { "+12.5%" };
+            items.push(item_at(v, 350.0, y, 30.0, 10.0));
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            matches!(
+                region.kind,
+                RegionKind::Split {
+                    axis: CutAxis::Vertical,
+                    ..
+                }
+            ),
+            "expected a vertical split, got {:?}",
+            region.kind
+        );
     }
 
     #[test]
