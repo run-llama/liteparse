@@ -107,7 +107,7 @@ pub(crate) fn extract_pages_from_document(
 /// Serializable so the whole result can cross a stage boundary (see
 /// `stages`); image payloads (`ExtractedImage::bytes`) are the one thing
 /// that does not, and travel separately keyed by image id.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtractedPages {
     pub pages: Vec<LitePage>,
     pub page_errors: Vec<PageError>,
@@ -126,6 +126,19 @@ pub struct ExtractedPages {
     pub flattened_page_numbers: Vec<u32>,
 }
 
+impl ExtractedPages {
+    /// Append the result of extracting later pages.
+    pub(crate) fn append(&mut self, other: ExtractedPages) {
+        self.pages.extend(other.pages);
+        self.page_errors.extend(other.page_errors);
+        self.images.extend(other.images);
+        self.image_error_count += other.image_error_count;
+        self.flattened_form_widgets |= other.flattened_form_widgets;
+        self.flattened_page_numbers
+            .extend(other.flattened_page_numbers);
+    }
+}
+
 /// Same as `extract_pages_from_document` but optionally also renders every
 /// raster image object to bytes (when `output_options.extract_images` is true). Returned
 /// `ExtractedImage`s carry the same ids the markdown emitter will reference,
@@ -138,11 +151,32 @@ pub fn extract_pages_and_images(
     glyph_resolver: Option<&dyn crate::GlyphResolver>,
     output_options: ExtractionOutputOptions,
 ) -> Result<ExtractedPages, LiteParseError> {
+    extract_pages_and_images_with_cache(
+        document,
+        target_pages,
+        max_pages,
+        extract_links,
+        glyph_resolver,
+        output_options,
+        &mut ImageCache::default(),
+    )
+}
+
+/// [`extract_pages_and_images`] with a caller-owned image cache, so image
+/// dedup spans several calls (one per reopened document).
+pub(crate) fn extract_pages_and_images_with_cache(
+    document: &Document,
+    target_pages: Option<&[u32]>,
+    max_pages: usize,
+    extract_links: bool,
+    glyph_resolver: Option<&dyn crate::GlyphResolver>,
+    output_options: ExtractionOutputOptions,
+    image_cache: &mut ImageCache,
+) -> Result<ExtractedPages, LiteParseError> {
     let page_count = document.page_count();
     let mut pages = Vec::new();
     let mut page_errors = Vec::new();
     let mut images: Vec<ExtractedImage> = Vec::new();
-    let mut image_cache = ImageCache::default();
     let mut image_error_count = 0u32;
     let mut flattened_form_widgets = false;
     let mut flattened_page_numbers: Vec<u32> = Vec::new();
@@ -172,7 +206,7 @@ pub fn extract_pages_and_images(
             glyph_resolver,
             &output_options,
             form_environment.as_ref(),
-            &mut image_cache,
+            image_cache,
         );
 
         match resolve_page_result(
