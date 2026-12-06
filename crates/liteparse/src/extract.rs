@@ -2176,6 +2176,8 @@ fn extract_page_text_items_pass(
     );
 
     let (tracking_spaces, tracking) = tracking_generated_spaces(text_page, char_count);
+    // Built on the first unmapped composite-font glyph; most pages never need it.
+    let mut unicode_coded_fonts: Option<std::collections::HashSet<usize>> = None;
     for i in 0..char_count {
         let ch = text_page.char_at_unchecked(i);
         let cv = CharView {
@@ -2238,13 +2240,21 @@ fn extract_page_text_items_pass(
                 .meta_for(&ch, cv.text_object())
                 .font
                 .as_ref()
-                .is_some_and(|f| is_composite_font(f.font_type()))
+                .is_some_and(|f| {
+                    is_composite_font(f.font_type())
+                        && !unicode_coded_fonts
+                            .get_or_insert_with(|| {
+                                unicode_coded_composite_fonts(text_page, char_count)
+                            })
+                            .contains(&(f.handle() as usize))
+                })
         {
             // A composite (CID) font glyph with no Unicode mapping: PDFium passes
             // the raw CID through as the code point, which reads as a real letter
             // of whatever script that number lands in (Identity-H subscripts come
             // out as Oriya/Tamil, #727). Emit U+FFFD instead so the loss stays
-            // visible, as other extractors do.
+            // visible, as other extractors do. Fonts whose codes are Unicode
+            // (Tesseract's GlyphLessFont) keep the raw code: it is the right text.
             ('\u{FFFD}', "")
         } else {
             match unicode {
@@ -3458,7 +3468,6 @@ fn median_f32(values: &[f32]) -> Option<f32> {
     }
 }
 
-/// Check if a font is "buggy" based on its name and type.
 /// Type0 fonts and their CID descendants: their character codes are CIDs
 /// (glyph ids under Identity-H), which carry no Unicode meaning on their own.
 fn is_composite_font(font_type: FontType) -> bool {
@@ -3468,6 +3477,51 @@ fn is_composite_font(font_type: FontType) -> bool {
     )
 }
 
+/// Composite fonts on the page (by `FPDF_FONT` handle) whose character codes
+/// are Unicode: nearly every glyph PDFium did map has `unicode == char_code`.
+/// Tesseract's GlyphLessFont (the invisible text layer of OCR'd scans) is the
+/// common case: its identity ToUnicode range still leaves some glyphs (curly
+/// quotes, dashes, minus) flagged as unmapped, yet their raw codes are correct.
+fn unicode_coded_composite_fonts(
+    text_page: &TextPage,
+    char_count: i32,
+) -> std::collections::HashSet<usize> {
+    // font handle -> (mapped glyphs, mapped glyphs with unicode == char_code)
+    let mut tally: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut last_obj = None;
+    let mut last_font = None;
+    for i in 0..char_count {
+        let ch = text_page.char_at_unchecked(i);
+        if ch.is_generated() || ch.has_unicode_map_error() {
+            continue;
+        }
+        let unicode = ch.unicode();
+        if unicode <= 0x20 {
+            continue;
+        }
+        let obj = ch.text_object();
+        if obj != last_obj {
+            last_obj = obj;
+            last_font = obj
+                .and_then(|o| unsafe { Font::from_text_object(o) })
+                .filter(|f| is_composite_font(f.font_type()))
+                .map(|f| f.handle() as usize);
+        }
+        if let Some(font) = last_font {
+            let (mapped, same) = tally.entry(font).or_default();
+            *mapped += 1;
+            *same += (unicode == ch.char_code()) as usize;
+        }
+    }
+    tally
+        .into_iter()
+        .filter(|&(_, (mapped, same))| mapped >= 3 && same * 10 >= mapped * 9)
+        .map(|(font, _)| font)
+        .collect()
+}
+
+/// Check if a font is "buggy" based on its name and type.
 pub(crate) fn is_buggy_font(font_name: &str, font_type: FontType) -> bool {
     // TrueType subset fonts: name starts with "TT" or contains "+TT"
     if font_name.starts_with("TT") || font_name.contains("+TT") {
