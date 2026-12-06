@@ -929,6 +929,11 @@ impl OnnxBackend {
             let (_, node) = out["node"].try_extract_tensor::<f32>().ok()?;
             let (pshape, pair) = out["pair"].try_extract_tensor::<f32>().ok()?;
             let (cshape, cls) = out["cls"].try_extract_tensor::<f32>().ok()?;
+            let order_vec = out
+                .get("order")
+                .and_then(|v| v.try_extract_tensor::<f32>().ok())
+                .map(|(_, s)| s.to_vec())
+                .unwrap_or_default();
             let x_vec = out
                 .get("x")
                 .and_then(|v| v.try_extract_tensor::<f32>().ok())
@@ -941,7 +946,7 @@ impl OnnxBackend {
                 cls: cls.to_vec(),
                 n_cls: cshape[2] as usize,
                 n_pair: pshape[1] as usize,
-                order: Vec::new(),
+                order: order_vec,
                 x: x_vec,
             })
         })();
