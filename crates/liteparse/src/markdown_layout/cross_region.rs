@@ -79,13 +79,17 @@ const CR_TWO_COL_MIN_ROWS: usize = 3;
 /// this multiple of line height of the previous label line's bottom.
 const CR_LABEL_WRAP_GAP_FACTOR: f32 = 1.5;
 
-/// A validated cross-region merge: replace `lines[start..end]` with `merged`
-/// (all sharing one synthetic region path) and hand `runs` (indices local to
-/// `merged`) to the region classifier so the table emission is guaranteed.
+/// A validated cross-region merge: replace `lines[start..end]` with `before`,
+/// `merged` (all sharing one synthetic region path) and `after`, and hand
+/// `runs` (indices local to `merged`) to the region classifier so the table
+/// emission is guaranteed. `before` and `after` are lines of a tall side above
+/// and below the table band (see `band_trim`), kept in their own regions.
 pub(super) struct CrossRegionMerge {
     pub(super) start: usize,
     pub(super) end: usize,
+    pub(super) before: Vec<ProjectedLine>,
     pub(super) merged: Vec<ProjectedLine>,
+    pub(super) after: Vec<ProjectedLine>,
     pub(super) runs: Vec<TableRun>,
 }
 
@@ -234,6 +238,55 @@ impl<'a> Cluster<'a> {
 
 /// Cluster the set's lines into baseline rows: lines whose y-centers fall
 /// within `tol` of the cluster seed share a row.
+/// A pair's lines split by the y-band of its shorter side: the tall side's
+/// lines above the band, the lines in it (both sides), and the tall side's
+/// lines below it.
+struct BandTrim<'a> {
+    before: Vec<&'a ProjectedLine>,
+    band: Vec<(&'a ProjectedLine, bool)>,
+    after: Vec<&'a ProjectedLine>,
+}
+
+/// When one side runs well above or below the other (a page-body leaf beside
+/// a short column of amounts), only the band the shorter side spans can be a
+/// table. `None` when the tall side has no lines outside that band.
+fn band_trim<'a>(
+    set: &[(&'a ProjectedLine, bool)],
+    left: &[&ProjectedLine],
+    right: &[&ProjectedLine],
+    tol: f32,
+) -> Option<BandTrim<'a>> {
+    let extent = |side: &[&ProjectedLine]| {
+        side.iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(y0, y1), l| {
+                (y0.min(l.bbox.y), y1.max(l.bbox.y + l.bbox.height))
+            })
+    };
+    let ((ly0, ly1), (ry0, ry1)) = (extent(left), extent(right));
+    let (short, tall_is_left) = if ly1 - ly0 > ry1 - ry0 {
+        ((ry0, ry1), true)
+    } else {
+        ((ly0, ly1), false)
+    };
+    let (lo, hi) = (short.0 - tol, short.1 + tol);
+    let mut trim = BandTrim {
+        before: Vec::new(),
+        band: Vec::new(),
+        after: Vec::new(),
+    };
+    for &(l, is_left) in set {
+        let mid = l.bbox.y + l.bbox.height * 0.5;
+        if is_left == tall_is_left && mid < lo {
+            trim.before.push(l);
+        } else if is_left == tall_is_left && mid > hi {
+            trim.after.push(l);
+        } else {
+            trim.band.push((l, is_left));
+        }
+    }
+    (!trim.before.is_empty() || !trim.after.is_empty()).then_some(trim)
+}
+
 fn cluster_rows<'a>(set: &[(&'a ProjectedLine, bool)], tol: f32) -> Vec<Cluster<'a>> {
     let mut sorted: Vec<&(&ProjectedLine, bool)> = set.iter().collect();
     sorted.sort_by(|a, b| {
@@ -747,27 +800,61 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             let merged: Vec<ProjectedLine> =
                 clusters.iter().map(|c| fuse_cluster(c, &path)).collect();
 
-            let runs = validate_via_detectors(&merged)
-                .or_else(|| try_two_col_direct(&clusters, merged.len(), tol));
-            let Some(runs) = runs else {
-                if debug {
-                    eprintln!(
-                        "[cross-region] reject cut@{cut_x:.1}: fused zone failed table validation"
-                    );
+            let validate = |clusters: &[Cluster], merged: &[ProjectedLine]| {
+                validate_via_detectors(merged)
+                    .or_else(|| try_two_col_direct(clusters, merged.len(), tol))
+            };
+            let (before, merged, after, runs) = match validate(&clusters, &merged) {
+                Some(runs) => (Vec::new(), merged, Vec::new(), runs),
+                None => {
+                    // The fused zone may be mostly one tall side's lines above
+                    // and below the band the other side's slice holds (a body
+                    // leaf beside a column of amounts). Retry on that band.
+                    let Some(trim) = band_trim(&set, &left_lines, &right_lines, tol) else {
+                        if debug {
+                            eprintln!(
+                                "[cross-region] reject cut@{cut_x:.1}: fused zone failed table validation"
+                            );
+                        }
+                        continue;
+                    };
+                    let clusters = cluster_rows(&trim.band, tol);
+                    let aligned = clusters
+                        .iter()
+                        .filter(|c| !c.left.is_empty() && !c.right.is_empty())
+                        .count();
+                    let merged: Vec<ProjectedLine> =
+                        clusters.iter().map(|c| fuse_cluster(c, &path)).collect();
+                    let runs = (aligned >= CR_MIN_ALIGNED_ROWS)
+                        .then(|| validate(&clusters, &merged))
+                        .flatten();
+                    let Some(runs) = runs else {
+                        if debug {
+                            eprintln!(
+                                "[cross-region] reject cut@{cut_x:.1}: fused zone and its band failed table validation"
+                            );
+                        }
+                        continue;
+                    };
+                    let owned = |ls: Vec<&ProjectedLine>| ls.into_iter().cloned().collect();
+                    (owned(trim.before), merged, owned(trim.after), runs)
                 }
-                continue;
             };
             if debug {
                 eprintln!(
-                    "[cross-region] MERGE cut@{cut_x:.1}: lines [{lo},{hi}) -> {} fused rows, {} run(s)",
+                    "[cross-region] MERGE cut@{cut_x:.1}: lines [{lo},{hi}) -> {} + {} fused rows + {}, {} run(s)",
+                    before.len(),
                     merged.len(),
+                    after.len(),
                     runs.len()
                 );
             }
             return Some(CrossRegionMerge {
                 start: lo,
                 end: hi,
+                before,
                 merged,
+                after,
                 runs,
             });
         }
@@ -826,6 +913,44 @@ mod tests {
         assert!(m.merged[0].text.contains("MANILA"));
         assert!(m.merged[0].text.contains("2454"));
         assert!(m.merged[0].text.contains("6125"));
+    }
+
+    /// A body leaf runs the height of the page beside a short leaf of prices
+    /// and amounts set against its item and total rows: the table is the band
+    /// the amounts span, and the body lines above and below it stay out of the
+    /// fused rows.
+    #[test]
+    fn amounts_beside_a_tall_body_leaf_fuse_within_their_band() {
+        let body = |text: &str, y: f32| at_region(line_with_spans(&[(text, 50.0)], y, 10.0), &[0]);
+        let amounts =
+            |cells: &[(&str, f32)], y: f32| at_region(line_with_spans(cells, y, 10.0), &[1]);
+        let mut lines = vec![
+            body("Invoice to Contoso Trading", 100.0),
+            body("Industrieweg 40", 114.0),
+            body("2700 AB Zoetermeer", 128.0),
+            body("Qty Unit", 200.0),
+            body("3 pcs", 216.0),
+            body("Net amount", 232.0),
+            body("VAT 21%", 248.0),
+            body("Total to pay", 264.0),
+            body("Please pay to NL00 BANK", 300.0),
+            body("Payment terms: Net 30 days", 314.0),
+        ];
+        lines.extend([
+            amounts(&[("Unit price", 380.0), ("Amount", 450.0)], 200.0),
+            amounts(&[("100,00", 390.0), ("300,00", 450.0)], 216.0),
+            amounts(&[("300,00 EUR", 420.0)], 232.0),
+            amounts(&[("63,00 EUR", 425.0)], 248.0),
+            amounts(&[("363,00 EUR", 420.0)], 264.0),
+        ]);
+        let m = find_cross_region_table_merge(&lines).expect("should merge");
+        assert_eq!((m.start, m.end), (0, 15));
+        let texts = |ls: &[ProjectedLine]| ls.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&m.before), texts(&lines[0..3]));
+        assert_eq!(texts(&m.after), texts(&lines[8..10]));
+        assert_eq!(m.merged.len(), 5);
+        assert!(m.merged[4].text.contains("Total to pay"));
+        assert!(m.merged[4].text.contains("363,00 EUR"));
     }
 
     fn interleaved_three_column_table(wide_top_prose: bool) -> Vec<ProjectedLine> {

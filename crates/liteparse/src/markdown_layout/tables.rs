@@ -2220,15 +2220,18 @@ fn two_row_second_pass(
         // back into the preceding table run.
         let mut floor = gs;
         while i < ge {
-            match try_detect_table_inferred(lines, pieces, i, floor, true, false) {
+            let run = try_detect_table_inferred(lines, pieces, i, floor, true, false)
+                .filter(|run| run.end <= ge && run.start >= gs)
+                .or_else(|| try_detect_gutter_table(lines, pieces, i, ge));
+            match run {
                 // A run that reaches past the gap is exactly the theft case the
                 // gap restriction exists to prevent.
-                Some(run) if run.end <= ge && run.start >= gs => {
+                Some(run) => {
                     floor = run.end;
                     i = run.end;
                     extra.push(run);
                 }
-                _ => i += 1,
+                None => i += 1,
             }
         }
     }
@@ -2239,6 +2242,142 @@ fn two_row_second_pass(
     all.extend(extra);
     all.sort_by_key(|r| r.start);
     all
+}
+
+/// Fewest columns, and narrowest gutter between them, of a gutter table.
+const GUTTER_TABLE_MIN_COLUMNS: usize = 4;
+const GUTTER_TABLE_MIN_GAP_PT: f32 = 6.0;
+
+/// A header row over short data rows whose columns are found by overlap: a
+/// column is the x-range its cells cover, so a right-aligned column, whose
+/// cells start at different x's but share a right edge, is one column. The
+/// start-x tracks of the other detectors split it in two, which is the line
+/// items of an invoice with one or two items (header, item row, totals).
+///
+/// Rows join while every piece falls in its own column; a row whose piece
+/// bridges two columns or sits in a gutter (a note under the item, the totals
+/// below) ends the table. The header must read as labels and the body must
+/// carry a number. Runs in `two_row_second_pass` only, so it never competes
+/// with a table the other detectors found, and ends by `end`.
+fn try_detect_gutter_table(
+    lines: &[ProjectedLine],
+    pieces: &[Vec<SpanPiece<'_>>],
+    start_idx: usize,
+    end: usize,
+) -> Option<TableRun> {
+    let multi = |k: usize| pieces[k].len() >= TABLE_MIN_COLUMNS;
+    if !multi(start_idx) {
+        return None;
+    }
+    // A multi-cell line right above is more header: the first row here would
+    // be only the last of a stacked header, so leave the table to the passes
+    // that absorb header layers.
+    if start_idx > 0
+        && pieces[start_idx - 1].len() >= 2
+        && table_rows_adjacent(&lines[start_idx - 1], &lines[start_idx])
+    {
+        return None;
+    }
+    // Column intervals of `rows`, merged where they overlap or nearly touch.
+    let columns = |rows: &[usize]| -> Vec<(f32, f32)> {
+        let mut spans: Vec<(f32, f32)> = rows
+            .iter()
+            .flat_map(|&k| pieces[k].iter().map(|p| (p.x, p.end_x.max(p.x))))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<(f32, f32)> = Vec::new();
+        for (x0, x1) in spans {
+            match out.last_mut() {
+                Some(last) if x0 < last.1 + GUTTER_TABLE_MIN_GAP_PT => last.1 = last.1.max(x1),
+                _ => out.push((x0, x1)),
+            }
+        }
+        out
+    };
+    // Every row holds at most one piece per column.
+    let fits = |rows: &[usize], cols: &[(f32, f32)]| {
+        rows.iter().all(|&k| {
+            let mut used = vec![false; cols.len()];
+            pieces[k].iter().all(|p| {
+                let Some(c) = cols.iter().position(|c| p.x >= c.0 && p.x <= c.1) else {
+                    return false;
+                };
+                !std::mem::replace(&mut used[c], true)
+            })
+        })
+    };
+    let mut rows = vec![start_idx];
+    let mut k = start_idx + 1;
+    while k < end && multi(k) && table_rows_adjacent(&lines[k - 1], &lines[k]) {
+        rows.push(k);
+        if !fits(&rows, &columns(&rows)) {
+            rows.pop();
+            break;
+        }
+        k += 1;
+    }
+    if rows.len() < TABLE_MIN_ROWS {
+        return None;
+    }
+    let cols = columns(&rows);
+    if cols.len() < GUTTER_TABLE_MIN_COLUMNS || !fits(&rows, &cols) {
+        return None;
+    }
+    let header_ok = pieces[start_idx].iter().all(|p| {
+        let t = p.text.trim();
+        t.chars().next().is_some_and(char::is_uppercase)
+            && !t.ends_with([',', ';'])
+            && is_alpha_dominant(t)
+    });
+    let has_digit = |k: &usize| {
+        pieces[*k]
+            .iter()
+            .any(|p| p.text.chars().any(|c| c.is_ascii_digit()))
+    };
+    if !header_ok || !rows[1..].iter().all(has_digit) {
+        return None;
+    }
+    let cells_of = |k: usize| -> Vec<Cell> {
+        let mut cells: Vec<TableCell> = cols
+            .iter()
+            .map(|&(x0, x1)| TableCell {
+                start_x: x0,
+                end_x: x1,
+                text: String::new(),
+                bold: false,
+                text_item_indices: Vec::new(),
+                item_x_ranges: Vec::new(),
+            })
+            .collect();
+        for p in &pieces[k] {
+            let c = &mut cells[cols.iter().position(|c| p.x >= c.0 && p.x <= c.1).unwrap()];
+            (c.start_x, c.end_x) = (p.x, p.end_x);
+            c.text = collapse_whitespace(p.text.trim());
+            c.bold = is_bold_item(p.span);
+            c.text_item_indices.extend(p.item_index);
+        }
+        cells.iter().map(|c| located_cell(c, &lines[k])).collect()
+    };
+    let run_end = rows.last().unwrap() + 1;
+    if *super::flags::DEBUG_TABLE {
+        eprintln!(
+            "[tbl-gutter @{start_idx}..{run_end}] cols={} rows={}",
+            cols.len(),
+            rows.len()
+        );
+    }
+    Some(TableRun {
+        start: start_idx,
+        end: run_end,
+        body_start: start_idx + 1,
+        bbox: lines_bbox(lines, start_idx, run_end),
+        block: Block::Table {
+            header: Some(cells_of(start_idx)),
+            rows: rows[1..].iter().map(|&k| cells_of(k)).collect(),
+        },
+        interstitials: Vec::new(),
+        item_indices: Vec::new(),
+    })
 }
 
 // ── Description-list 2-column table detector ──────────────────────────────
@@ -6496,6 +6635,138 @@ pub(super) fn escape_table_cell(s: &str) -> String {
 mod tests {
     use super::super::test_helpers::{line, line_with_spans, page, rect_borders, stroke};
     use super::*;
+
+    /// Invoice line items: a header and one item row whose last two columns
+    /// are right-aligned, then a note and the totals tight below.
+    fn invoice_lines(note_x: f32) -> Vec<ProjectedLine> {
+        // Right-aligned at `right`: x of a `text` cell at size 10.
+        let ra = |text: &str, right: f32| right - text.chars().count() as f32 * 5.0;
+        vec![
+            line_with_spans(
+                &[
+                    ("Pos", 40.0),
+                    ("Item code", 70.0),
+                    ("Description", 160.0),
+                    ("Qty", 400.0),
+                    ("Unit price", ra("Unit price", 520.0)),
+                    ("Amount", ra("Amount", 580.0)),
+                ],
+                100.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[
+                    ("10", 40.0),
+                    ("NW-1", 70.0),
+                    ("Office desk", 160.0),
+                    ("3 pcs", 400.0),
+                    ("100,00", ra("100,00", 520.0)),
+                    ("300,00", ra("300,00", 580.0)),
+                ],
+                114.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("Order line 10, delivery note DN-5512", note_x)],
+                128.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[
+                    ("Net amount", 330.0),
+                    ("300,00 EUR", ra("300,00 EUR", 550.0)),
+                ],
+                142.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("VAT 21%", 330.0), ("63,00 EUR", ra("63,00 EUR", 550.0))],
+                156.0,
+                10.0,
+            ),
+        ]
+    }
+
+    #[test]
+    fn gutter_table_reads_right_aligned_columns_and_stops_at_the_note() {
+        let lines = invoice_lines(70.0);
+        let pieces = compute_line_pieces(&lines);
+        let run = try_detect_gutter_table(&lines, &pieces, 0, lines.len()).unwrap();
+        assert_eq!((run.start, run.end), (0, 2));
+        let Block::Table {
+            header: Some(header),
+            rows,
+        } = &run.block
+        else {
+            panic!("{:?}", run.block);
+        };
+        let texts = |cells: &[Cell]| cells.iter().map(|c| c.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            texts(header),
+            [
+                "Pos",
+                "Item code",
+                "Description",
+                "Qty",
+                "Unit price",
+                "Amount"
+            ]
+        );
+        assert_eq!(
+            texts(&rows[0]),
+            ["10", "NW-1", "Office desk", "3 pcs", "100,00", "300,00"]
+        );
+    }
+
+    #[test]
+    fn gutter_table_stops_at_rows_that_bridge_its_columns() {
+        // Without the note, the totals come next: their amounts bridge the
+        // gutter between the two price columns, so they stay out of the table.
+        let mut lines = invoice_lines(70.0);
+        lines.remove(2);
+        let pieces = compute_line_pieces(&lines);
+        let run = try_detect_gutter_table(&lines, &pieces, 0, lines.len()).unwrap();
+        assert_eq!(run.end, 2);
+    }
+
+    #[test]
+    fn gutter_table_needs_label_header_and_numeric_body() {
+        let words = |y: f32| {
+            line_with_spans(
+                &[
+                    ("Alpha", 40.0),
+                    ("Beta", 120.0),
+                    ("Gamma", 200.0),
+                    ("Delta", 280.0),
+                ],
+                y,
+                10.0,
+            )
+        };
+        let lines = vec![words(100.0), words(114.0)];
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 0, lines.len()).is_none());
+        let mut lines = invoice_lines(70.0);
+        lines.swap(0, 1);
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 0, lines.len()).is_none());
+    }
+
+    #[test]
+    fn gutter_table_leaves_stacked_headers_alone() {
+        // "Unit" over "price" in the header: starting at the lower header line
+        // would strand the upper one.
+        let mut lines = invoice_lines(70.0);
+        for l in &mut lines {
+            l.bbox.y += 14.0;
+        }
+        lines.insert(
+            0,
+            line_with_spans(&[("Item", 70.0), ("Unit", 490.0)], 100.0, 10.0),
+        );
+        let pieces = compute_line_pieces(&lines);
+        assert!(try_detect_gutter_table(&lines, &pieces, 1, lines.len()).is_none());
+    }
 
     /// A ruled row PDFium hands over as one item: cut at the spaces the rules pass through, and
     /// leave a span with no space near a rule (a real straddle) whole.
