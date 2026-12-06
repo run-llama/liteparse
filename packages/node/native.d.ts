@@ -410,6 +410,13 @@ export interface JsLayoutCell {
   text: string
   bbox?: JsAnnotationRect
   /**
+   * Merge spans, present only on `merged_table` cells (and only when > 1).
+   * A cell absorbed by a neighbour's span is absent from its row entirely,
+   * matching HTML's occupancy model.
+   */
+  colspan?: number
+  rowspan?: number
+  /**
    * Indices into the page's `textItems` of the items the cell was read
    * from, in reading order. Empty for padding cells.
    */
@@ -423,7 +430,7 @@ export interface JsLayoutCell {
 export interface JsLayoutBlock {
   /**
    * One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-   * `grid_fallback`, `rule`, `figure`.
+   * `merged_table`, `grid_fallback`, `rule`, `figure`.
    */
   kind: string
   /**
@@ -452,8 +459,14 @@ export interface JsLayoutBlock {
   lang?: string
   /** `table`: the header row, when one was detected. */
   header?: Array<JsLayoutCell>
-  /** `table`: the body rows. */
+  /**
+   * `table`: the body rows. `merged_table`: all rows (header rows lead,
+   * counted by `headerRows`); rows are ragged — cells covered by a
+   * neighbour's span are absent.
+   */
   rows?: Array<Array<JsLayoutCell>>
+  /** `merged_table`: how many leading rows of `rows` are header rows. */
+  headerRows?: number
   /**
    * `figure`: the image's page-scoped id and encoded format, matching the
    * `img_{id}.{format}` target the markdown renderer emits.
