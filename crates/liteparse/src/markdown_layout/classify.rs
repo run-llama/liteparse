@@ -600,22 +600,26 @@ pub fn classify_page_with_filters(
         };
         let mut next: Vec<ProjectedLine> = Vec::with_capacity(cur.len());
         next.extend_from_slice(&cur[..m.start]);
-        let merged_end = m.start + m.merged.len();
+        let merged_start = m.start + m.before.len();
+        let merged_end = merged_start + m.merged.len();
+        let spliced_end = merged_end + m.after.len();
+        next.extend(m.before);
         next.extend(m.merged);
+        next.extend(m.after);
         next.extend_from_slice(&cur[m.end..]);
         cross_region_runs.retain_mut(|(range, _)| {
             if range.end <= m.start {
                 true
             } else if range.start >= m.end {
-                range.start = merged_end + (range.start - m.end);
-                range.end = merged_end + (range.end - m.end);
+                range.start = spliced_end + (range.start - m.end);
+                range.end = spliced_end + (range.end - m.end);
                 true
             } else {
                 // A later merge consumed these rows; its runs replace theirs.
                 false
             }
         });
-        cross_region_runs.push((m.start..merged_end, m.runs));
+        cross_region_runs.push((merged_start..merged_end, m.runs));
         cross_merged_owned = Some(next);
     }
     let lines: &[ProjectedLine] = cross_merged_owned.as_deref().unwrap_or(lines);
