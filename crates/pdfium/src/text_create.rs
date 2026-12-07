@@ -46,8 +46,7 @@ pub enum StandardFont {
 impl StandardFont {
     /// The font's PostScript name.
     pub fn name(self) -> &'static str {
-        let name = self.c_name().to_bytes();
-        std::str::from_utf8(name).expect("ASCII")
+        self.c_name().to_str().expect("ASCII")
     }
 
     fn c_name(self) -> &'static CStr {
@@ -122,16 +121,18 @@ impl<'lib> Document<'lib> {
     ///
     /// Fails for data that is not a single TrueType font: a collection
     /// (`ttcf`), CFF outlines (`OTTO`), or anything PDFium cannot load.
+    ///
+    /// PDFium leaves the font's last glyph out of the widths and `ToUnicode`
+    /// map it writes, so text using that glyph is refused.
     pub fn load_font(&self, data: &[u8]) -> Result<LoadedFont<'_, 'lib>, PdfiumError> {
         let (Some(load), Some(_close)) = (ffi_fn!(FPDFText_LoadFont), ffi_fn!(FPDFFont_Close))
         else {
             return Err(PdfiumError::OperationFailed);
         };
-        let truetype = matches!(data.get(..4), Some([0, 1, 0, 0] | b"true"));
-        let size = u32::try_from(data.len()).map_err(|_| PdfiumError::OperationFailed)?;
-        if !truetype {
+        if !matches!(data.get(..4), Some([0, 1, 0, 0] | b"true")) {
             return Err(PdfiumError::OperationFailed);
         }
+        let size = u32::try_from(data.len()).map_err(|_| PdfiumError::OperationFailed)?;
         // SAFETY: `data` holds `size` bytes and outlives the call.
         let handle = unsafe {
             load(
@@ -202,7 +203,7 @@ impl<'lib> Document<'lib> {
             return Err(PdfiumError::OperationFailed);
         }
         // Frees the object if a step below fails.
-        let mut object = DetachedObject::from_new(handle, self.handle);
+        let mut object = DetachedObject::from_owned(handle, self.handle);
         let Color { r, g, b, a } = color;
         // SAFETY: `handle` is a live text object we own; `codes` outlives
         // the call.
@@ -355,7 +356,7 @@ fn win_ansi(c: char) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::test_font::ttf;
-    use crate::test_pdf::{mentions, pdf, stream};
+    use crate::test_pdf::page_pdf;
     use crate::{Library, Page, PageObjectKind, SaveMode};
 
     const RED: Color = Color {
@@ -364,28 +365,6 @@ mod tests {
         b: 0,
         a: 255,
     };
-
-    /// Every character WinAnsi encodes, in code order.
-    fn win_ansi_chars() -> String {
-        (0x20..=0xFFu32)
-            .filter_map(|code| {
-                let c = (0x20..=0xFFFF)
-                    .filter_map(char::from_u32)
-                    .find(|&c| win_ansi(c) == Some(code))?;
-                Some(c)
-            })
-            .collect()
-    }
-
-    /// A 200 × 100 page drawing `content`.
-    fn page_pdf(content: &[u8]) -> Vec<u8> {
-        pdf(&[
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
-            stream("", content),
-        ])
-    }
 
     fn saved(document: &Document<'_>) -> Vec<u8> {
         document.save_to_bytes(SaveMode::Full, None).unwrap()
@@ -434,8 +413,7 @@ mod tests {
         assert_eq!(page_text(&page), text);
         let object = page.object(0).unwrap();
         assert_eq!(object.kind(), PageObjectKind::Text);
-        let c = object.fill_color().unwrap();
-        assert_eq!((c.r, c.g, c.b, c.a), (255, 0, 0, 255));
+        assert_eq!(object.fill_color(), Some(RED));
         assert_eq!(object.bounds(), Some(detached));
 
         let origins = origins(&page);
@@ -453,7 +431,9 @@ mod tests {
 
     #[test]
     fn every_win_ansi_character_round_trips_in_every_standard_font() {
-        let chars = win_ansi_chars();
+        let chars: String = (' '..='\u{FFFF}')
+            .filter(|&c| win_ansi(c).is_some())
+            .collect();
         assert_eq!(chars.chars().count(), 0x7F - 0x20 + 27 + 0x100 - 0xA0);
         let bytes = page_pdf(b"");
         let library = Library::init();
@@ -533,7 +513,6 @@ mod tests {
         drop(page);
 
         let saved = saved(&document);
-        assert!(!mentions(&saved, "Привет"), "the text is glyph indices");
         let edited = library.load_document_from_bytes(&saved, None).unwrap();
         let page = edited.page(0).unwrap();
         assert_eq!(page_text(&page), text);

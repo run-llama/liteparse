@@ -1,15 +1,15 @@
-//! A hand-built TrueType font for this crate's unit tests, so tests that
-//! embed a font need no font file.
+//! A TrueType font built in code, so tests that embed a font need no font
+//! file. It holds only the tables FreeType and PDFium need: `cmap`, `glyf`,
+//! `head`, `hhea`, `hmtx`, `loca` and `maxp`.
 
-/// Units per em of [`ttf`] fonts.
-pub(crate) const UNITS_PER_EM: u16 = 1000;
+const UNITS_PER_EM: u16 = 1000;
 
-/// A TrueType font mapping each of `chars` (in the Basic Multilingual Plane)
-/// to its own glyph: a filled box `advance` units wide, from the baseline to
-/// 700 units up, inset by 50 units on each side. Advances are
-/// `advance(index)` for the char at `index`. Glyph 0 is an empty `.notdef`,
-/// and a last glyph is mapped by no char: PDFium leaves a font's last glyph
-/// out of the widths and `ToUnicode` map it writes for a CID font.
+/// A font mapping each of `chars` (in the Basic Multilingual Plane) to its
+/// own glyph, in order: a filled box `advance(index)` units wide (of 1000
+/// per em), from the baseline to 700 units up, inset by 50 units on each
+/// side. Glyph 0 is an empty `.notdef`. The last glyph is mapped by no char,
+/// because PDFium leaves a font's last glyph out of the widths and
+/// `ToUnicode` map it writes for an embedded font.
 pub(crate) fn ttf(chars: &[char], advance: impl Fn(usize) -> u16) -> Vec<u8> {
     let mut sorted: Vec<(u16, u16)> = chars
         .iter()
@@ -127,26 +127,6 @@ pub(crate) fn ttf(chars: &[char], advance: impl Fn(usize) -> u16) -> Vec<u8> {
     push32(&mut cmap, 12);
     cmap.extend_from_slice(&format4);
 
-    // name: family and PostScript name, in UTF-16BE for (3, 1, 0x409).
-    let names = [(1u16, "Test"), (2, "Regular"), (4, "Test"), (6, "TestFont")];
-    let mut name = Vec::new();
-    push16(&mut name, 0);
-    push16(&mut name, names.len() as u16);
-    push16(&mut name, 6 + 12 * names.len() as u16);
-    let mut strings = Vec::new();
-    for (id, text) in names {
-        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
-        for v in [3u16, 1, 0x409, id, utf16.len() as u16, strings.len() as u16] {
-            push16(&mut name, v);
-        }
-        strings.extend_from_slice(&utf16);
-    }
-    name.extend_from_slice(&strings);
-
-    let mut post = Vec::new();
-    push32(&mut post, 0x0003_0000);
-    post.extend_from_slice(&[0; 28]);
-
     let mut loca_bytes = Vec::new();
     loca.iter()
         .for_each(|&offset| push32(&mut loca_bytes, offset));
@@ -159,8 +139,6 @@ pub(crate) fn ttf(chars: &[char], advance: impl Fn(usize) -> u16) -> Vec<u8> {
         (*b"hmtx", hmtx),
         (*b"loca", loca_bytes),
         (*b"maxp", maxp),
-        (*b"name", name),
-        (*b"post", post),
     ])
 }
 
