@@ -3,6 +3,7 @@ use std::sync::Once;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::bitmap::{Bitmap, BitmapFormat};
 use crate::document::Document;
 use crate::error::PdfiumError;
 use crate::ffi;
@@ -92,6 +93,37 @@ impl Library {
             INIT.call_once(|| unsafe { ffi!(FPDF_InitLibrary()) });
             Ok(Library { _private: () })
         }
+    }
+
+    /// A new `width` × `height` bitmap in `format`, filled with zeros
+    /// (transparent black for [`BitmapFormat::Bgra`]), for
+    /// [`Page::set_image_bitmap`]. Fails for a size that is not positive, or
+    /// [`BitmapFormat::Unknown`] or [`BitmapFormat::BgraPremul`], which
+    /// PDFium cannot create.
+    ///
+    /// [`Page::set_image_bitmap`]: crate::Page::set_image_bitmap
+    pub fn new_bitmap(
+        &self,
+        width: i32,
+        height: i32,
+        format: BitmapFormat,
+    ) -> Result<Bitmap<'_>, PdfiumError> {
+        let format = match format {
+            BitmapFormat::Gray => pdfium_sys::FPDFBitmap_Gray,
+            BitmapFormat::Bgr => pdfium_sys::FPDFBitmap_BGR,
+            BitmapFormat::Bgrx => pdfium_sys::FPDFBitmap_BGRx,
+            BitmapFormat::Bgra => pdfium_sys::FPDFBitmap_BGRA,
+            BitmapFormat::Unknown | BitmapFormat::BgraPremul => {
+                return Err(PdfiumError::OperationFailed);
+            }
+        };
+        if width <= 0 || height <= 0 {
+            return Err(PdfiumError::OperationFailed);
+        }
+        // SAFETY: `self` holds the lock for the bitmap's lifetime.
+        let mut bitmap = unsafe { Bitmap::new_with_format(width, height, format as i32)? };
+        bitmap.buffer_mut().fill(0);
+        Ok(bitmap)
     }
 
     pub fn load_document(

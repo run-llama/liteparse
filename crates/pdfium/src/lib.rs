@@ -7,6 +7,7 @@ mod library;
 mod object_create;
 mod page;
 mod page_edit;
+mod page_image;
 mod page_object;
 mod struct_tree;
 mod text_create;
