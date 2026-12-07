@@ -1347,12 +1347,20 @@ impl OcriaNano {
             if g == "latin" || scripts.iter().any(|s| s == g) {
                 names.push(format!("rec_{g}.onnx"));
                 names.push(format!("rec_{g}.charset.json"));
-                if g == "rtl" {
-                    names.push("rec_rtl.meta.json".into());
+                let meta = format!("rec_{g}.meta.json");
+                if liteparse::ocr::ocria::package::OCRIA_NANO_FILES
+                    .iter()
+                    .any(|f| f.name == meta)
+                {
+                    names.push(meta);
                 }
             }
         }
-        if layout {
+        if layout
+            && liteparse::ocr::ocria::package::OCRIA_NANO_FILES
+                .iter()
+                .any(|f| f.name == "tablenet.bin")
+        {
             names.push("tablenet.bin".into());
         }
         let fetched = futures_util::future::try_join_all(

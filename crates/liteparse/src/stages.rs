@@ -1364,6 +1364,7 @@ mod tests {
                     .position(|c| *c == "Text")
                     .expect("a Text class"),
                 text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
+                prec: Vec::new(),
             }],
             ..page_with(1, vec![])
         };
