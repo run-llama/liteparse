@@ -210,12 +210,22 @@ pub(crate) fn environment() -> Option<&'static ort::environment::Environment> {
 }
 
 /// Load ONNX Runtime once per process from `path` (`None`: `ORT_DYLIB_PATH`), with one
-/// intra-op thread pool that every session shares. The first call's `threads` wins.
+/// intra-op thread pool that every session shares. The first call's `threads` wins; when
+/// `threads == 0`, `ORT_INTRA_OP_NUM_THREADS` (if set to a positive integer) overrides `cores()`,
+/// which prevents thread oversubscription when running multiple LiteParse processes on one host.
 #[cfg(not(target_arch = "wasm32"))]
 fn init_runtime(path: Option<&Path>, threads: usize) -> Result<(), OcriaError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
-        let threads = if threads == 0 { cores() } else { threads };
+        let threads = if threads == 0 {
+            std::env::var("ORT_INTRA_OP_NUM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(cores)
+        } else {
+            threads
+        };
         // Microsoft's macOS/Linux ORT builds (1.29+) start a telemetry client (1DS) when the
         // library initialises, before any API call could turn it off. It uploads usage events
         // over HTTP, and its upload thread races static teardown at exit: ~15% of runs aborted

@@ -582,6 +582,8 @@ Options:
   -h, --help                   Print help
 ```
 
+> **Multi-process scaling (`ocria-nano`)**: When running multiple `lit` processes in parallel on one host/container, set `ORT_INTRA_OP_NUM_THREADS=1` (with `--num-workers 1`) to avoid ONNX Runtime thread oversubscription across processes. For a single `lit` process, leave it unset so ORT uses all cores.
+
 #### Screenshot Command
 
 ```
