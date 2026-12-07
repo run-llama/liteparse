@@ -212,6 +212,23 @@ pub struct PdfiumBindings {
     pub FPDFPageObj_SetStrokeWidth: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, f32) -> FPDF_BOOL>,
     pub FPDFPath_SetDrawMode:
         Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, std::os::raw::c_int, FPDF_BOOL) -> FPDF_BOOL>,
+    /// New text objects and the fonts they draw with (`Document::new_text`).
+    pub FPDFText_LoadStandardFont:
+        Option<unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_BYTESTRING) -> FPDF_FONT>,
+    pub FPDFText_LoadFont: Option<
+        unsafe extern "C" fn(
+            FPDF_DOCUMENT,
+            *const u8,
+            u32,
+            std::os::raw::c_int,
+            FPDF_BOOL,
+        ) -> FPDF_FONT,
+    >,
+    pub FPDFFont_Close: Option<unsafe extern "C" fn(FPDF_FONT)>,
+    pub FPDFPageObj_CreateTextObj:
+        Option<unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_FONT, f32) -> FPDF_PAGEOBJECT>,
+    pub FPDFText_SetText:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, FPDF_WIDESTRING) -> FPDF_BOOL>,
     /// `fpdf_save.h`: writing a document back out (see
     /// `Document::save_to_bytes`). Optional: a trimmed build without them
     /// cannot save, which a read-only parse never needs.
@@ -737,6 +754,11 @@ impl PdfiumBindings {
             FPDFPageObj_SetStrokeColor: load_fn_opt!(lib, "FPDFPageObj_SetStrokeColor"),
             FPDFPageObj_SetStrokeWidth: load_fn_opt!(lib, "FPDFPageObj_SetStrokeWidth"),
             FPDFPath_SetDrawMode: load_fn_opt!(lib, "FPDFPath_SetDrawMode"),
+            FPDFText_LoadStandardFont: load_fn_opt!(lib, "FPDFText_LoadStandardFont"),
+            FPDFText_LoadFont: load_fn_opt!(lib, "FPDFText_LoadFont"),
+            FPDFFont_Close: load_fn_opt!(lib, "FPDFFont_Close"),
+            FPDFPageObj_CreateTextObj: load_fn_opt!(lib, "FPDFPageObj_CreateTextObj"),
+            FPDFText_SetText: load_fn_opt!(lib, "FPDFText_SetText"),
             FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
             FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),
