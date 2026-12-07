@@ -1,3 +1,4 @@
+mod annot_edit;
 mod bitmap;
 mod document;
 mod error;
@@ -19,6 +20,7 @@ mod test_font;
 #[cfg(test)]
 mod test_pdf;
 
+pub use annot_edit::AnnotationInfo;
 pub use bitmap::{Bitmap, BitmapFormat};
 pub use document::{
     Document, FormEnvironment, OutlineEntry, SaveMode, SignatureSummary, WRITABLE_VERSIONS,

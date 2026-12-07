@@ -529,6 +529,9 @@ pub struct PdfiumBindings {
     pub FPDFPage_GetAnnotCount: unsafe extern "C" fn(FPDF_PAGE) -> std::os::raw::c_int,
     pub FPDFPage_GetAnnot: unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> FPDF_ANNOTATION,
     pub FPDFPage_CloseAnnot: unsafe extern "C" fn(FPDF_ANNOTATION),
+    /// Optional: an edit (`Page::remove_annotation`) a parse never needs.
+    pub FPDFPage_RemoveAnnot:
+        Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> FPDF_BOOL>,
     pub FPDFAnnot_GetSubtype: unsafe extern "C" fn(FPDF_ANNOTATION) -> FPDF_ANNOTATION_SUBTYPE,
     pub FPDFAnnot_GetStringValue: unsafe extern "C" fn(
         FPDF_ANNOTATION,
@@ -857,6 +860,7 @@ impl PdfiumBindings {
             FPDFPage_GetAnnotCount: load_fn!(lib, "FPDFPage_GetAnnotCount"),
             FPDFPage_GetAnnot: load_fn!(lib, "FPDFPage_GetAnnot"),
             FPDFPage_CloseAnnot: load_fn!(lib, "FPDFPage_CloseAnnot"),
+            FPDFPage_RemoveAnnot: load_fn_opt!(lib, "FPDFPage_RemoveAnnot"),
             FPDFAnnot_GetSubtype: load_fn!(lib, "FPDFAnnot_GetSubtype"),
             FPDFAnnot_GetStringValue: load_fn!(lib, "FPDFAnnot_GetStringValue"),
             FPDFAnnot_HasKey: load_fn!(lib, "FPDFAnnot_HasKey"),
