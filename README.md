@@ -125,12 +125,14 @@ table/layout pipeline on CPU on pages that need it.
 
 | System (CPU) | OmniParseBench 1.7 | ParseBench-2 (13/13) | olmOCR-bench |
 |---|---:|---:|---:|
-| **LiteParse + OCRia-nano v1.5** | **79.43** | **62.64** | **64.1** |
-| Indra 1.2.0 | 78.74 | — | — |
+| **LiteParse + OCRia-nano v1.5** | **79.43** | **62.64** | 64.1* |
+| Indra 1.2.0 | 78.74 | 58.73 | **67.1** |
 | LiteParse + OCRia-nano v1.0 | 74.80 | 59.20 | 60.9 |
 | Indra 1.1.2 | 70.90 | 55.10 | 60.8 |
 | Marker 2.2.0 (fast) | 69.80 | 52.50 | 60.8 |
 | LiteParse (Tesseract, default) | 42.30 | 48.70 | 45.7 |
+
+*\*OCRia-nano v1.5 does not yet include a scanned-math LaTeX recognizer (`old_scans_math` = `0.0%` vs Indra 1.2.0 `29.0%`); across the other 7/8 olmOCR-bench categories, OCRia-nano v1.5 leads Indra 1.2.0 (`73.2%` vs `72.6%`).*
 
 ParseBench-2 with the official `parse-bench` scorer (`parse-bench run liteparse_ocria_nano`),
 OmniParseBench v1.7.0, and olmOCR-bench with their own harnesses. On Modal CPU (`exa_bench_500`,
