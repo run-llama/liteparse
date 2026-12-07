@@ -256,7 +256,7 @@ pub struct Page {
     /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
     /// page upright for extraction/layout. `stages::rotate_back_ocr_deskew`
     /// inverse-rotates output boxes back onto the original page frame.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub auto_upright_turns: u8,
     /// The document's `/PageLabels` entry for this page ("iv", "A-1"), when
     /// the PDF defines one. This is what a reader displays for the page and
@@ -576,8 +576,12 @@ pub struct ParsedPage {
     /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
     /// page upright for extraction/layout; `stages::rotate_back_ocr_deskew`
     /// inverse-rotates output block boxes back onto the original page frame.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub auto_upright_turns: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 /// One embedded raster image on a page. `id` is a stable, page-scoped slug
