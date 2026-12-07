@@ -743,16 +743,34 @@ fn render_pipe_table(head: Option<&[Cell]>, body: &[Vec<Cell>], out: &mut String
 
 /// Escape a cell for HTML `<td>` content. Markdown specials are deliberately
 /// left alone — inside an HTML block they are literal text, and escaping them
-/// would surface backslashes in the rendered output.
+/// would surface backslashes in the rendered output. Inline `<u>…</u>` tags and
+/// `~~…~~` strikethrough spans emitted by `decorate_table_cells` are rendered as
+/// HTML `<u>…</u>` and `<s>…</s>`.
 fn escape_html_cell(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '\n' => out.push(' '),
-            _ => out.push(c),
+    let mut rest = s;
+    let mut in_strike = false;
+    while !rest.is_empty() {
+        if rest.starts_with("<u>") {
+            out.push_str("<u>");
+            rest = &rest[3..];
+        } else if rest.starts_with("</u>") {
+            out.push_str("</u>");
+            rest = &rest[4..];
+        } else if rest.starts_with("~~") && (in_strike || rest[2..].contains("~~")) {
+            out.push_str(if in_strike { "</s>" } else { "<s>" });
+            in_strike = !in_strike;
+            rest = &rest[2..];
+        } else {
+            let c = rest.chars().next().unwrap();
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '\n' => out.push(' '),
+                _ => out.push(c),
+            }
         }
     }
     out

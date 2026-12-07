@@ -600,8 +600,8 @@ pub fn page_raster(
 /// parallel workers. Rendering stays serial (PDFium); everything after it is pure compute.
 #[derive(Clone)]
 pub struct RawRaster {
-    w: usize,
-    h: usize,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
     stride: usize,
     bpp: usize,
     buf: Vec<u8>,
@@ -610,7 +610,7 @@ pub struct RawRaster {
 impl RawRaster {
     /// The render in grey (row-major, `w * h`): OpenCV's integer RGB2GRAY weights on PDFium's
     /// BGR(x) channel order, as the training renders were made.
-    fn grey(&self) -> Vec<u8> {
+    pub(crate) fn grey(&self) -> Vec<u8> {
         let (w, bpp) = (self.w, self.bpp);
         let mut g = vec![0u8; w * self.h];
         for (y, dst) in g.chunks_exact_mut(w).enumerate() {

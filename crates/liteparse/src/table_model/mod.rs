@@ -67,6 +67,11 @@ impl PageInput {
         }
         self.raw = features::render_raw(page).map(|r| (r, with_rules, with_img));
     }
+
+    /// The raw 150 DPI grayscale page raster (width, height, row-major grey bytes) if rendered.
+    pub fn raw_grey(&self) -> Option<(usize, usize, Vec<u8>)> {
+        self.raw.as_ref().map(|(r, _, _)| (r.w, r.h, r.grey()))
+    }
 }
 
 /// Units and ruling lines of a page. A page without a usable text layer (under 20 characters)

@@ -512,10 +512,11 @@ pub fn extract_blocks(
 
 /// Render one page's markdown from its blocks. A page that classified to
 /// `None` renders its projection text inside a ```` ```text ```` fence so
-/// nothing is silently dropped.
+/// nothing is silently dropped; a blank page renders empty.
 pub fn render_page_markdown(page: &ParsedPage, blocks: Option<&[PositionedBlock]>) -> String {
     match blocks {
         Some(blocks) => resolve_soft_hyphens(&render_blocks(blocks)),
+        None if page.text.trim().is_empty() => String::new(),
         None => {
             let mut out = String::from("```text\n");
             out.push_str(&page.text);
@@ -1051,6 +1052,13 @@ mod tests {
         let out = render_document(&[p]);
         assert!(out.contains("```text"));
         assert!(out.contains("hello"));
+    }
+
+    #[test]
+    fn blank_page_renders_empty() {
+        let mut p = page_with(1, vec![]);
+        p.text = " \n\n".into();
+        assert_eq!(render_page_markdown(&p, None), "");
     }
 
     #[test]

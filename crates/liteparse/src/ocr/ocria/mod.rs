@@ -12,6 +12,7 @@
 
 mod det;
 mod img;
+pub mod math;
 pub mod package;
 mod page;
 pub(crate) mod pool;

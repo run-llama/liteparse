@@ -1166,7 +1166,7 @@ impl LiteParse {
                 #[cfg(target_arch = "wasm32")]
                 let models: Vec<crate::table_model::PageModel> =
                     table_inputs.iter().map(run).collect();
-                for ((page_number, _), pm) in table_inputs.iter().zip(models) {
+                for ((page_number, input), pm) in table_inputs.iter().zip(models) {
                     if let Some(pp) = parsed_pages
                         .iter_mut()
                         .find(|p| p.page_number == *page_number)
@@ -1176,6 +1176,15 @@ impl LiteParse {
                         pp.model_blocks = pm.blocks;
                         // split lines the projection ran across two of the model's blocks (narrow gutters)
                         crate::resegment::resegment_by_model_blocks(pp);
+                        #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+                        if input.ocr
+                            && let Some(dir) = self.config.effective_table_model().and_then(|p| {
+                                std::path::Path::new(&p).parent().map(|d| d.to_path_buf())
+                            })
+                            && let Some(mr) = crate::ocr::ocria::math::load_cached(&dir)
+                        {
+                            crate::ocr::ocria::math::apply_math_to_page(pp, input, mr);
+                        }
                     }
                 }
             }
