@@ -5,6 +5,7 @@ mod font;
 mod library;
 mod page;
 mod page_edit;
+mod page_image;
 mod page_object;
 mod struct_tree;
 mod text_edit;

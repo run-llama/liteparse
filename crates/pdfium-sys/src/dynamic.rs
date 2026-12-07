@@ -225,6 +225,21 @@ pub struct PdfiumBindings {
     pub FPDFImageObj_GetRenderedBitmap:
         unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BITMAP,
     pub FPDFImageObj_GetBitmap: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BITMAP,
+    /// Replacing an image's pixels (`Page::set_image_bitmap`). Optional: an
+    /// edit a parse never needs.
+    pub FPDFPageObj_NewImageObj: Option<unsafe extern "C" fn(FPDF_DOCUMENT) -> FPDF_PAGEOBJECT>,
+    pub FPDFImageObj_SetBitmap: Option<
+        unsafe extern "C" fn(
+            *mut FPDF_PAGE,
+            std::os::raw::c_int,
+            FPDF_PAGEOBJECT,
+            FPDF_BITMAP,
+        ) -> FPDF_BOOL,
+    >,
+    pub FPDFPageObj_GetMark:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, std::os::raw::c_ulong) -> FPDF_PAGEOBJECTMARK>,
+    pub FPDFPageObj_AddExistingMark:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, FPDF_PAGEOBJECTMARK) -> FPDF_BOOL>,
     pub FPDFImageObj_GetImageDataDecoded: unsafe extern "C" fn(
         FPDF_PAGEOBJECT,
         *mut std::os::raw::c_void,
@@ -718,6 +733,10 @@ impl PdfiumBindings {
             FPDFPageObj_GetMarkedContentID: load_fn!(lib, "FPDFPageObj_GetMarkedContentID"),
             FPDFImageObj_GetRenderedBitmap: load_fn!(lib, "FPDFImageObj_GetRenderedBitmap"),
             FPDFImageObj_GetBitmap: load_fn!(lib, "FPDFImageObj_GetBitmap"),
+            FPDFPageObj_NewImageObj: load_fn_opt!(lib, "FPDFPageObj_NewImageObj"),
+            FPDFImageObj_SetBitmap: load_fn_opt!(lib, "FPDFImageObj_SetBitmap"),
+            FPDFPageObj_GetMark: load_fn_opt!(lib, "FPDFPageObj_GetMark"),
+            FPDFPageObj_AddExistingMark: load_fn_opt!(lib, "FPDFPageObj_AddExistingMark"),
             FPDFImageObj_GetImageDataDecoded: load_fn!(lib, "FPDFImageObj_GetImageDataDecoded"),
             FPDFImageObj_GetImageDataRaw: load_fn!(lib, "FPDFImageObj_GetImageDataRaw"),
             FPDFImageObj_GetImageFilterCount: load_fn!(lib, "FPDFImageObj_GetImageFilterCount"),
