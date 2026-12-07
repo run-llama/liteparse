@@ -39,7 +39,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path, help="Directory containing ocria-nano artifacts")
     parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 1.5.0)")
-    parser.add_argument("--repo", default="llamaindex/ocria-nano", help="HuggingFace repo id")
+    parser.add_argument("--repo", default="llamaindex/OCRia-nano", help="HuggingFace repo id")
     args = parser.parse_args()
 
     version = args.version.lstrip("v")

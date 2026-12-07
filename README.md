@@ -659,7 +659,7 @@ model covering ~17 more scripts) and a multimodal LayoutNet (`HGNetV2-b0` + toke
 grid head). Everything runs in-process on CPU through ONNX Runtime, which is downloaded with the models.
 It is opt-in, the models are not bundled and are licensed separately from LiteParse. See the
 [OCRia-nano guide](https://developers.llamaindex.ai/liteparse/guides/ocria-nano/?utm_source=github&utm_medium=liteparse)
-in the docs, the [model card on Hugging Face](https://huggingface.co/llamaindex/ocria-nano), and the
+in the docs, the [model card on Hugging Face](https://huggingface.co/llamaindex/OCRia-nano), and the
 [Modal CPU serving example](examples/modal_service/README.md).
 
 ```bash
