@@ -143,7 +143,7 @@ same detector, script router and recognizers as the native CLI, executed in
 WebAssembly (no server, no ONNX Runtime). Optionally it also runs LayoutNet,
 LiteParse's learned table and layout model. The models are downloaded on first
 use; load them once and share the handle. See the [OCRia-nano-1 guide](https://developers.llamaindex.ai/liteparse/guides/ocria-nano/) and the
-[model card](https://huggingface.co/llamaindex/OCRia-nano-1).
+[model card](https://huggingface.co/llamaindex/OCRia-nano).
 
 ```ts
 import init, { LiteParse, OcriaNano } from "@llamaindex/liteparse-wasm";

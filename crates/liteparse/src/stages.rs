@@ -557,6 +557,8 @@ pub fn run_layout_model(
             pp.model_blocks = pm.blocks;
             // split lines the projection ran across two of the model's blocks (narrow gutters)
             crate::resegment::resegment_by_model_blocks(pp);
+            // reorder blocks when the model ships a reading-order head (no-op otherwise)
+            crate::resegment::reorder_by_model_order(pp);
         }
     }
 }
@@ -841,9 +843,55 @@ fn dedupe_rules(blocks: &mut Vec<PositionedBlock>) {
 /// without a deskew are untouched.
 pub fn rotate_back_ocr_deskew(pages: &mut [ParsedPage]) {
     for page in pages {
+        if page.auto_upright_turns != 0 {
+            let turns = std::mem::take(&mut page.auto_upright_turns);
+            rotate_back_auto_upright(page, turns);
+        }
         if let Some(deg) = page.ocr_deskew.take() {
             rotate_back_page(page, deg);
         }
+    }
+}
+
+/// Inverse-rotate a page that was automatically turned `turns` CW quarter-turns
+/// (1 = 90° CW, 2 = 180°, 3 = 270° CW) to extract/layout upright, mapping
+/// output boxes back onto the original page coordinate frame.
+fn rotate_back_auto_upright(page: &mut ParsedPage, turns: u8) {
+    let (wu, hu) = (page.page_width, page.page_height);
+    let back = |x: f32, y: f32, w: f32, h: f32| -> (f32, f32, f32, f32) {
+        match turns {
+            1 => (y, wu - (x + w), h, w),
+            2 => (wu - (x + w), hu - (y + h), w, h),
+            3 => (hu - (y + h), x, h, w),
+            _ => (x, y, w, h),
+        }
+    };
+    let rect = |r: &mut Rect| {
+        (r.x, r.y, r.width, r.height) = back(r.x, r.y, r.width, r.height);
+    };
+    for item in &mut page.text_items {
+        (item.x, item.y, item.width, item.height) = back(item.x, item.y, item.width, item.height);
+        for w in &mut item.words {
+            (w.x, w.y, w.width, w.height) = back(w.x, w.y, w.width, w.height);
+        }
+    }
+    for block in page.blocks.iter_mut().flatten() {
+        if let Some(r) = block.bbox.as_mut() {
+            rect(r);
+        }
+        for cell in block
+            .header
+            .iter_mut()
+            .flatten()
+            .chain(block.rows.iter_mut().flatten().flatten())
+        {
+            if let Some(r) = cell.bbox.as_mut() {
+                rect(r);
+            }
+        }
+    }
+    if turns == 1 || turns == 3 {
+        (page.page_width, page.page_height) = (hu, wu);
     }
 }
 
@@ -1004,6 +1052,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }
     }
 
@@ -1072,6 +1121,7 @@ mod tests {
         let page = crate::types::Page {
             page_number: 1,
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_label: None,
             page_width: 612.0,
             page_height: 792.0,
@@ -1185,6 +1235,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         };
         let pages = project(vec![page]);
         let signals = document_signals(&pages, false);
@@ -1246,6 +1297,7 @@ mod tests {
                     .position(|c| *c == "Text")
                     .expect("a Text class"),
                 text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
+                prec: Vec::new(),
             }],
             ..page_with(1, vec![])
         };

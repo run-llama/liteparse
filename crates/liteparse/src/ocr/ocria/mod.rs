@@ -58,8 +58,9 @@ pub const DETECTOR_FILE: &str = "det.onnx";
 pub const ROUTER_FILE: &str = "router.onnx";
 /// The detector's recommended thresholds, `{"thresh": .., "merge": ..}` (optional).
 pub const DETECTOR_META_FILE: &str = "det.meta.json";
-/// `(text, confidence)` per box, whether the page was read upside down, the page's script group.
-type PageReads = (Vec<rec::Read>, bool, usize);
+/// `(text, confidence)` per box, whether the page was read upside down, the page's script group,
+/// and the router's 4-way orientation shares `[0°, 90°, 180°, 270°]`.
+type PageReads = (Vec<rec::Read>, bool, usize, [f64; 4]);
 
 /// A faint candidate ([`det::Faint`]) is kept only at this confidence. Rule fragments and
 /// specks read as "|", "l" or a letter pair at 0.5-0.7; the lone "1"s of issue #615 read at 0.97+.
@@ -207,12 +208,22 @@ pub(crate) fn environment() -> Option<&'static ort::environment::Environment> {
 }
 
 /// Load ONNX Runtime once per process from `path` (`None`: `ORT_DYLIB_PATH`), with one
-/// intra-op thread pool that every session shares. The first call's `threads` wins.
+/// intra-op thread pool that every session shares. The first call's `threads` wins; when
+/// `threads == 0`, `ORT_INTRA_OP_NUM_THREADS` (if set to a positive integer) overrides `cores()`,
+/// which prevents thread oversubscription when running multiple LiteParse processes on one host.
 #[cfg(not(target_arch = "wasm32"))]
 fn init_runtime(path: Option<&Path>, threads: usize) -> Result<(), OcriaError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| {
-        let threads = if threads == 0 { cores() } else { threads };
+        let threads = if threads == 0 {
+            std::env::var("ORT_INTRA_OP_NUM_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(cores)
+        } else {
+            threads
+        };
         // Microsoft's macOS/Linux ORT builds (1.29+) start a telemetry client (1DS) when the
         // library initialises, before any API call could turn it off. It uploads usage events
         // over HTTP, and its upload thread races static teardown at exit: ~15% of runs aborted
@@ -286,12 +297,23 @@ fn recognizer(dir: &Path, group: &str) -> Result<Recognizer, OcriaError> {
     )
     .map_err(|e| OcriaError::Model(format!("{}: {e}", charset.display())))?;
     let meta = dir.join(format!("rec_{group}.meta.json"));
-    let visual_rtl = std::fs::read(&meta)
+    let meta_json = std::fs::read(&meta)
         .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let visual_rtl = meta_json
+        .as_ref()
         .and_then(|v| v.get("visual_rtl").and_then(|x| x.as_bool()))
         .unwrap_or(false);
-    Recognizer::new(pool(model)?, chars, visual_rtl)
+    let input_h = meta_json
+        .as_ref()
+        .and_then(|v| v.get("input_h").and_then(|x| x.as_u64()))
+        .map(|h| h as usize)
+        .unwrap_or(rec::H);
+    let xscale = meta_json
+        .as_ref()
+        .and_then(|v| v.get("xscale").and_then(|x| x.as_f64()))
+        .unwrap_or(1.0);
+    Recognizer::with_config(pool(model)?, chars, visual_rtl, input_h, xscale)
 }
 
 impl OcriaEngine {
@@ -545,7 +567,7 @@ impl OcriaEngine {
         mut out: Vec<OcrResult>,
         large: &[Quad],
     ) -> Result<Vec<OcrResult>, OcriaError> {
-        let (reads, flip, _) = self.read(img, large, None)?;
+        let (reads, flip, _, _) = self.read(img, large, None)?;
         if flip {
             // the tiles read upright: a page-scale vote for upside down is not to be trusted here
             return Ok(out);
@@ -646,30 +668,31 @@ impl OcriaEngine {
         if self.opts.gutter {
             boxes = page::split_gutters(img, &boxes);
         }
-        let (mut reads, mut flip, mut dom) = if boxes.is_empty() {
-            (Vec::new(), false, 0)
+        let (mut reads, mut flip, mut dom, orient_share) = if boxes.is_empty() {
+            (Vec::new(), false, 0, [1.0, 0.0, 0.0, 0.0])
         } else {
             self.read(img, &boxes, flip_hint)?
         };
         // Dense small print on its side can merge into a few wide blobs that pass for lines,
         // so the box shapes above never suggest a turn; the read then comes out as garbage
-        // with low confidence and few long lines. Only then, try the quarter turn: a coarse
-        // detection first (it must find far more long lines), then the full detection and a
-        // sample read, which must read clearly better than the page just did.
-        if self.opts.orient
-            && !tile
-            && !sideways
-            && boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
+        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°.
+        let router_sideways = orient_share[1] + orient_share[3] > 0.55;
+        let low_conf_sideways = boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
             && read_conf(&reads) < SIDEWAYS_RETRY_MAX_CONF
             && (page::long_lines(&boxes) as f32)
-                <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32
-        {
+                <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
+        if self.opts.orient && !tile && !sideways && (router_sideways || low_conf_sideways) {
             let t = img0.rot90(1);
             let coarse = self.det.detect_coarse(&t)?;
-            if page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
+            if router_sideways || page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
                 let tboxes = self.det.detect(&t)?;
                 let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
-                if conf_t > read_conf(&reads) + SIDEWAYS_RETRY_MARGIN {
+                let margin = if router_sideways {
+                    0.08
+                } else {
+                    SIDEWAYS_RETRY_MARGIN
+                };
+                if conf_t > read_conf(&reads) + margin {
                     let t = turned.insert(t);
                     boxes = if self.opts.gutter {
                         page::split_gutters(t, &tboxes)
@@ -678,7 +701,7 @@ impl OcriaEngine {
                     };
                     faint.clear();
                     sideways = true;
-                    (reads, flip, dom) = self.read(t, &boxes, Some(flip_t))?;
+                    (reads, flip, dom, _) = self.read(t, &boxes, Some(flip_t))?;
                 }
             }
         }
@@ -808,7 +831,7 @@ impl OcriaEngine {
         if sample.is_empty() {
             return Ok((0.0, false));
         }
-        let (reads, flip, _) = self.read(img, &sample, None)?;
+        let (reads, flip, _, _) = self.read(img, &sample, None)?;
         let (mut num, mut den) = (0f32, 0f32);
         for (t, c, _) in &reads {
             let n = t.trim().chars().count().max(1) as f32;
@@ -827,7 +850,7 @@ impl OcriaEngine {
         flip_hint: Option<bool>,
     ) -> Result<PageReads, OcriaError> {
         let mut crops: Vec<Img> = boxes.iter().map(|b| page::crop(img, b)).collect();
-        let (mut groups, flip, share) = self.router.route(&crops)?;
+        let (mut groups, flip, share, orient_share) = self.router.route(&crops)?;
         let flip = flip_hint.unwrap_or(flip);
         if flip {
             crops = crops.iter().map(|c| c.rot90(2)).collect();
@@ -940,7 +963,7 @@ impl OcriaEngine {
         for o in out.iter_mut() {
             o.0 = page::clean_latin(&o.0);
         }
-        Ok((out, flip, dom))
+        Ok((out, flip, dom, orient_share))
     }
 }
 

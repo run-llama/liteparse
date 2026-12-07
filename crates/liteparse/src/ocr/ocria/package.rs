@@ -4,9 +4,9 @@
 
 pub const OCRIA_NANO: &str = "ocria-nano";
 /// The ocria-nano release this build of lit installs.
-pub const OCRIA_NANO_VERSION: &str = "1.0.1";
+pub const OCRIA_NANO_VERSION: &str = "1.5.0";
 /// Where released model files are fetched from (`<base>/<file>`).
-pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano-1/resolve/v1.0.1";
+pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.0";
 
 pub struct PinnedFile {
     pub name: &'static str,
@@ -17,8 +17,8 @@ pub struct PinnedFile {
 pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     PinnedFile {
         name: "det.onnx",
-        size: 347580,
-        sha256: "70ea641d74c4d7d3acb734002cc1507350d8350ad44aeedc6f8ac6017dbcff7a",
+        size: 1841590,
+        sha256: "1b02389ed66947eedf208dbf8547491d8c03a929b4e17b9529a9b601a21f7f83",
     },
     PinnedFile {
         name: "det.meta.json",
@@ -32,23 +32,28 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "rec_latin.onnx",
-        size: 943530,
-        sha256: "7ac8f6815b4b127f244c14f86c51f65224c82e022c1ee71f867f2be955be4da4",
+        size: 4923509,
+        sha256: "5e97fcd6a2ce80dc0dbf7f5765d1536344dd6f89bb83444861b6d9432940db10",
     },
     PinnedFile {
         name: "rec_latin.u8.onnx",
-        size: 943530,
-        sha256: "3aae063e2b9cb4190f74073144d6854b3b8e1f59eeaf51694947756adf283844",
+        size: 4923509,
+        sha256: "30cae919d054ab25a4cd161d268b3c8b54001d5a360fccb5a7c7385be3874508",
     },
     PinnedFile {
         name: "rec_latin.charset.json",
-        size: 4933,
-        sha256: "d386eea5691a4f3d9e40f48a3979cf859caf626c3ec43214c7911a713e1f4ed0",
+        size: 5106,
+        sha256: "28750343723775058ac5f5455bca5d23bd31a9f93d887ae70260e3ac029988d0",
+    },
+    PinnedFile {
+        name: "rec_latin.meta.json",
+        size: 36,
+        sha256: "955ab1af09fed77c7da9449693e4a1aab79ca50c9fb258a4c431e9acec0e21dd",
     },
     PinnedFile {
         name: "rec_cjk.onnx",
-        size: 5077778,
-        sha256: "ad7154b54a549dbfead48dd49142bcc76ee168cb0cd874f6efacab543f0b9262",
+        size: 5549085,
+        sha256: "369272ef08815c473f99c54f7835ccb9efe3c30f44ae0ee140cd30cf04bfd266",
     },
     PinnedFile {
         name: "rec_cjk.charset.json",
@@ -56,9 +61,14 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
         sha256: "0e48eca81c1c0afa5a3e081fdf5fcbdc669e746e7e0a7f264e85ac76c496035b",
     },
     PinnedFile {
+        name: "rec_cjk.meta.json",
+        size: 36,
+        sha256: "955ab1af09fed77c7da9449693e4a1aab79ca50c9fb258a4c431e9acec0e21dd",
+    },
+    PinnedFile {
         name: "rec_rtl.onnx",
-        size: 2842451,
-        sha256: "9ccee36bb07b81ef310c6b50e707adabe8c6b92caea61105213686ea8977f4cf",
+        size: 4725018,
+        sha256: "672586fdadcd5666887eafa9b58809644ec2e6d966884b3fcb16f2dfe6ed1637",
     },
     PinnedFile {
         name: "rec_rtl.charset.json",
@@ -67,13 +77,13 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "rec_rtl.meta.json",
-        size: 20,
-        sha256: "31fd2893cc4d48ec50b4b21a1f113f527ae9a4ac1b3ea395b0cc5969f56d46b5",
+        size: 35,
+        sha256: "1094046ecf470064c93cf757f569691e81f664fb62fbd1cbca0cc8421dd8c488",
     },
     PinnedFile {
         name: "rec_world.onnx",
-        size: 3913987,
-        sha256: "c57d01a945d741886d356bdedc636f0572d0810c6a7c2f26dbb9ce0466b92220",
+        size: 11045186,
+        sha256: "48ecf28f1643f8a606e9fb15a523ef5480bc69d552a6fff70062262286ad588a",
     },
     PinnedFile {
         name: "rec_world.charset.json",
@@ -81,16 +91,19 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
         sha256: "ebfd39142cec3f267eda2b81b42966ac9b0f73841a52285770f4db40a016d689",
     },
     PinnedFile {
-        name: "tablenet.bin",
-        size: 17084482,
-        sha256: "27b5f3ff2d6842d397a21954026b1e6411e8b35085b0b32c616e67e33852d1b4",
+        name: "rec_world.meta.json",
+        size: 36,
+        sha256: "955ab1af09fed77c7da9449693e4a1aab79ca50c9fb258a4c431e9acec0e21dd",
     },
-    // the same LayoutNet weights exported to ONNX, run through ONNX Runtime where it is faster
-    // (one of the two is installed, see `wanted`)
     PinnedFile {
         name: "tablenet.onnx",
-        size: 17182635,
-        sha256: "3b913866067d6e43f73a4e4c9c1eace955b7959447043cc39ea1d30e4c552a95",
+        size: 25319221,
+        sha256: "29835cbe0fb30eef1594b255fa474d2bffc261c01439dd6a6c4b8bb38aedfeba",
+    },
+    PinnedFile {
+        name: "tablenet_axial.bin",
+        size: 1731674,
+        sha256: "de72d28d308d8fac68c7d7277312abab36ba35a2c53fd71c79bdf6f149727921",
     },
 ];
 

@@ -6865,6 +6865,7 @@ mod tests {
                 page_width: 612.0,
                 page_height: 792.0,
                 ocr_deskew: None,
+                auto_upright_turns: 0,
                 page_label: None,
                 content_bounds: None,
                 text_items: Vec::new(),
