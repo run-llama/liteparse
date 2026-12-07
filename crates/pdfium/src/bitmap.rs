@@ -142,20 +142,20 @@ impl<'lib> Bitmap<'lib> {
         }
     }
 
-    /// Get the raw pixel buffer as a byte slice.
-    /// Format is BGRA, row-major, with `stride()` bytes per row.
+    /// The raw pixels: `stride()` bytes per row, top row first, each pixel
+    /// laid out as [`Self::format`] says.
     pub fn buffer(&self) -> &[u8] {
         let ptr = unsafe { ffi!(FPDFBitmap_GetBuffer(self.handle)) };
         let len = (self.stride() * self.height()) as usize;
         unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
     }
 
-    /// The pixel buffer for writing, laid out as [`Self::buffer`] describes.
+    /// [`Self::buffer`] for writing.
     pub fn buffer_mut(&mut self) -> &mut [u8] {
         let ptr = unsafe { ffi!(FPDFBitmap_GetBuffer(self.handle)) };
         let len = (self.stride() * self.height()) as usize;
-        // SAFETY: PDFium owns `len` bytes at `ptr` for the bitmap's life;
-        // `&mut self` makes this the only view of them.
+        // SAFETY: the bitmap owns `len` bytes at `ptr`; `&mut self` makes
+        // this the only view of them.
         unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, len) }
     }
 
