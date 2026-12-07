@@ -3,6 +3,7 @@ mod document;
 mod error;
 mod font;
 mod library;
+mod object_create;
 mod page;
 mod page_edit;
 mod page_object;
@@ -23,6 +24,7 @@ pub use document::{
 pub use error::PdfiumError;
 pub use font::{Font, FontType};
 pub use library::Library;
+pub use object_create::Stroke;
 pub use page::{
     FormPageGuard, ImageBounds, ImageObjectInfo, ImageObjects, Page, PathObject, PathSegment,
     PdfAnnotation, PdfFormField, PdfLink, SegmentKind, ViewportTransform,

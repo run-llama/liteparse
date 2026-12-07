@@ -23,6 +23,24 @@ pub struct DetachedObject<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> DetachedObject<'doc, 'lib> {
+    /// Takes ownership of `handle`, an object on no page that draws with
+    /// `document`'s resources. Callers check that `FPDFPageObj_Destroy`
+    /// exists first.
+    pub(crate) fn from_new(
+        handle: pdfium_sys::FPDF_PAGEOBJECT,
+        document: pdfium_sys::FPDF_DOCUMENT,
+    ) -> Self {
+        DetachedObject {
+            handle,
+            document,
+            _doc: PhantomData,
+        }
+    }
+
+    pub(crate) fn handle(&self) -> pdfium_sys::FPDF_PAGEOBJECT {
+        self.handle
+    }
+
     /// Read access; accessors that need the page return less.
     pub fn object(&self) -> PageObject<'_, 'lib> {
         PageObject::from_handle(self.handle, std::ptr::null_mut())

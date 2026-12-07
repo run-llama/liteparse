@@ -188,6 +188,30 @@ pub struct PdfiumBindings {
             *mut FPDF_GLYPH_LP,
         ) -> std::os::raw::c_int,
     >,
+    /// New path objects (`Document::new_rect`).
+    pub FPDFPageObj_CreateNewRect:
+        Option<unsafe extern "C" fn(f32, f32, f32, f32) -> FPDF_PAGEOBJECT>,
+    pub FPDFPageObj_SetFillColor: Option<
+        unsafe extern "C" fn(
+            FPDF_PAGEOBJECT,
+            std::os::raw::c_uint,
+            std::os::raw::c_uint,
+            std::os::raw::c_uint,
+            std::os::raw::c_uint,
+        ) -> FPDF_BOOL,
+    >,
+    pub FPDFPageObj_SetStrokeColor: Option<
+        unsafe extern "C" fn(
+            FPDF_PAGEOBJECT,
+            std::os::raw::c_uint,
+            std::os::raw::c_uint,
+            std::os::raw::c_uint,
+            std::os::raw::c_uint,
+        ) -> FPDF_BOOL,
+    >,
+    pub FPDFPageObj_SetStrokeWidth: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, f32) -> FPDF_BOOL>,
+    pub FPDFPath_SetDrawMode:
+        Option<unsafe extern "C" fn(FPDF_PAGEOBJECT, std::os::raw::c_int, FPDF_BOOL) -> FPDF_BOOL>,
     /// `fpdf_save.h`: writing a document back out (see
     /// `Document::save_to_bytes`). Optional: a trimmed build without them
     /// cannot save, which a read-only parse never needs.
@@ -708,6 +732,11 @@ impl PdfiumBindings {
             FPDFPageObj_SetMatrix: load_fn_opt!(lib, "FPDFPageObj_SetMatrix"),
             FPDFTextObj_CountGlyphs: load_fn_opt!(lib, "FPDFTextObj_CountGlyphs"),
             FPDFTextObj_GetGlyphs: load_fn_opt!(lib, "FPDFTextObj_GetGlyphs"),
+            FPDFPageObj_CreateNewRect: load_fn_opt!(lib, "FPDFPageObj_CreateNewRect"),
+            FPDFPageObj_SetFillColor: load_fn_opt!(lib, "FPDFPageObj_SetFillColor"),
+            FPDFPageObj_SetStrokeColor: load_fn_opt!(lib, "FPDFPageObj_SetStrokeColor"),
+            FPDFPageObj_SetStrokeWidth: load_fn_opt!(lib, "FPDFPageObj_SetStrokeWidth"),
+            FPDFPath_SetDrawMode: load_fn_opt!(lib, "FPDFPath_SetDrawMode"),
             FPDF_SaveAsCopy: load_fn_opt!(lib, "FPDF_SaveAsCopy"),
             FPDF_SaveWithVersion: load_fn_opt!(lib, "FPDF_SaveWithVersion"),
             FPDF_PageToDevice: load_fn!(lib, "FPDF_PageToDevice"),
