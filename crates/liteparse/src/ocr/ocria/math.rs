@@ -110,10 +110,8 @@ impl MathReader {
             for step in 0..(MAX_LEN - 1) {
                 let t_tok = Tensor::from_array(([1usize], vec![cur_tok])).ok()?;
                 let t_step = Tensor::from_array(([1usize], vec![step as i64])).ok()?;
-                let t_pk =
-                    Tensor::from_array(([DEC_LAYERS, HEADS, t_len, HEAD_DIM], pk)).ok()?;
-                let t_pv =
-                    Tensor::from_array(([DEC_LAYERS, HEADS, t_len, HEAD_DIM], pv)).ok()?;
+                let t_pk = Tensor::from_array(([DEC_LAYERS, HEADS, t_len, HEAD_DIM], pk)).ok()?;
+                let t_pv = Tensor::from_array(([DEC_LAYERS, HEADS, t_len, HEAD_DIM], pv)).ok()?;
                 let t_ck =
                     Tensor::from_array(([DEC_LAYERS, HEADS, s_len, HEAD_DIM], ck.clone())).ok()?;
                 let t_cv =
@@ -171,7 +169,11 @@ impl MathReader {
         let ids = dec_res?;
         let toks: Vec<&str> = ids
             .into_iter()
-            .filter_map(|i| (i > 3).then(|| self.vocab.get(i).map(|s| s.as_str())).flatten())
+            .filter_map(|i| {
+                (i > 3)
+                    .then(|| self.vocab.get(i).map(|s| s.as_str()))
+                    .flatten()
+            })
             .collect();
         let latex = detok(&toks);
         let trimmed = latex.trim();
@@ -259,9 +261,8 @@ pub(crate) fn detok(toks: &[&str]) -> String {
             out.push(' ');
         }
         out.push_str(t);
-        prev_cmd = t.len() >= 2
-            && t.starts_with('\\')
-            && t[1..].chars().all(|c| c.is_ascii_alphabetic());
+        prev_cmd =
+            t.len() >= 2 && t.starts_with('\\') && t[1..].chars().all(|c| c.is_ascii_alphabetic());
     }
     out
 }
@@ -273,8 +274,14 @@ mod tests {
     #[test]
     fn detok_inserts_space_after_command_before_letter() {
         assert_eq!(detok(&["\\alpha", "+", "\\beta", "x"]), "\\alpha+\\beta x");
-        assert_eq!(detok(&["\\frac", "{", "a", "}", "{", "b", "}"]), "\\frac{a}{b}");
-        assert_eq!(detok(&["\\sum", "_", "{", "i", "=", "1", "}"]), "\\sum_{i=1}");
+        assert_eq!(
+            detok(&["\\frac", "{", "a", "}", "{", "b", "}"]),
+            "\\frac{a}{b}"
+        );
+        assert_eq!(
+            detok(&["\\sum", "_", "{", "i", "=", "1", "}"]),
+            "\\sum_{i=1}"
+        );
     }
 
     #[test]

@@ -353,7 +353,9 @@ pub(super) fn fold_big_ops(all: &mut Vec<G>, mut live: Vec<usize>, h: f32) -> Ve
     let ops: Vec<usize> = live
         .iter()
         .copied()
-        .filter(|&g| is_big_op_glyph(&all[g]) && (all[g].role == Some(Role::Ex) || all[g].size >= 0.9 * body))
+        .filter(|&g| {
+            is_big_op_glyph(&all[g]) && (all[g].role == Some(Role::Ex) || all[g].size >= 0.9 * body)
+        })
         .collect();
     for op in ops {
         if !live.contains(&op) {

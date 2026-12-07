@@ -294,13 +294,7 @@ pub fn text_semantic_features(raw: &str, out: &mut [f32]) {
         "adjusted",
     ];
     const CAP_WORDS: &[&str] = &[
-        "table",
-        "exhibit",
-        "schedule",
-        "appendix",
-        "figure",
-        "chart",
-        "panel",
+        "table", "exhibit", "schedule", "appendix", "figure", "chart", "panel",
     ];
     const DASH_SET: &[&str] = &[
         "-", "—", "–", "−", "--", "---", "n/a", "na", "nil", "none", "n.a.",
@@ -361,9 +355,7 @@ pub fn text_semantic_features(raw: &str, out: &mut [f32]) {
         0.0
     };
     let mut s_chars = s.chars();
-    out[11] = if s_chars.next().is_some_and(char::is_uppercase)
-        && s_chars.any(char::is_lowercase)
-    {
+    out[11] = if s_chars.next().is_some_and(char::is_uppercase) && s_chars.any(char::is_lowercase) {
         1.0
     } else {
         0.0
@@ -911,8 +903,8 @@ impl RawRaster {
         let bpp = self.bpp;
         let mut g = vec![0u8; cw * ch];
         for y in 0..ch {
-            let src = &self.buf[(py0 + y) * self.stride + px0 * bpp
-                ..(py0 + y) * self.stride + (px0 + cw) * bpp];
+            let src = &self.buf
+                [(py0 + y) * self.stride + px0 * bpp..(py0 + y) * self.stride + (px0 + cw) * bpp];
             let dst = &mut g[y * cw..(y + 1) * cw];
             if bpp == 1 {
                 dst.copy_from_slice(src);

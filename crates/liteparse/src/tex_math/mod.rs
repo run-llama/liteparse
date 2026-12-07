@@ -338,7 +338,10 @@ fn is_opentype_math_fam(f: &str) -> bool {
 /// Fonts whose PDF ToUnicode CMap is routinely broken (e.g. `mathabx` + `cmap`
 /// T1 CMap) and must always be decoded directly from raw PDF char codes.
 pub(crate) fn always_use_char_code(font_name: &str) -> bool {
-    matches!(font_info(&family(font_name)).1, Some(Enc::Matha | Enc::Mathx))
+    matches!(
+        font_info(&family(font_name)).1,
+        Some(Enc::Matha | Enc::Mathx)
+    )
 }
 
 fn greek(t: &str) -> Option<&'static str> {
@@ -570,15 +573,65 @@ fn unicode_math_to_tex(ch: char) -> Option<String> {
         (base + offset as u8) as char
     };
     const GREEK_UP: [&str; 25] = [
-        "A", "B", r"\Gamma", r"\Delta", "E", "Z", "H", r"\Theta", "I", "K", r"\Lambda", "M", "N",
-        r"\Xi", "O", r"\Pi", "P", r"\Theta", r"\Sigma", "T", r"\Upsilon", r"\Phi", "X", r"\Psi",
+        "A",
+        "B",
+        r"\Gamma",
+        r"\Delta",
+        "E",
+        "Z",
+        "H",
+        r"\Theta",
+        "I",
+        "K",
+        r"\Lambda",
+        "M",
+        "N",
+        r"\Xi",
+        "O",
+        r"\Pi",
+        "P",
+        r"\Theta",
+        r"\Sigma",
+        "T",
+        r"\Upsilon",
+        r"\Phi",
+        "X",
+        r"\Psi",
         r"\Omega",
     ];
     const GREEK_LO: [&str; 32] = [
-        r"\alpha", r"\beta", r"\gamma", r"\delta", r"\varepsilon", r"\zeta", r"\eta", r"\theta",
-        r"\iota", r"\kappa", r"\lambda", r"\mu", r"\nu", r"\xi", "o", r"\pi", r"\rho",
-        r"\varsigma", r"\sigma", r"\tau", r"\upsilon", r"\varphi", r"\chi", r"\psi", r"\omega",
-        r"\partial", r"\epsilon", r"\vartheta", r"\kappa", r"\phi", r"\varrho", r"\varpi",
+        r"\alpha",
+        r"\beta",
+        r"\gamma",
+        r"\delta",
+        r"\varepsilon",
+        r"\zeta",
+        r"\eta",
+        r"\theta",
+        r"\iota",
+        r"\kappa",
+        r"\lambda",
+        r"\mu",
+        r"\nu",
+        r"\xi",
+        "o",
+        r"\pi",
+        r"\rho",
+        r"\varsigma",
+        r"\sigma",
+        r"\tau",
+        r"\upsilon",
+        r"\varphi",
+        r"\chi",
+        r"\psi",
+        r"\omega",
+        r"\partial",
+        r"\epsilon",
+        r"\vartheta",
+        r"\kappa",
+        r"\phi",
+        r"\varrho",
+        r"\varpi",
     ];
     match u {
         // Letterlike math symbols
@@ -1695,10 +1748,7 @@ mod tests {
             glyph("x", None, "CMBX", 10.0, 100.0, 10.0, 16.0),
             glyph(")", None, "CMR", 10.0, 100.0, 16.0, 19.5),
         ];
-        assert_eq!(
-            spans_in_line(&all2, &[0, 1, 2, 3]),
-            vec![vec![0, 1, 2, 3]]
-        );
+        assert_eq!(spans_in_line(&all2, &[0, 1, 2, 3]), vec![vec![0, 1, 2, 3]]);
     }
 
     #[test]
@@ -1763,9 +1813,6 @@ mod tests {
             glyph("∈", Some(Role::Sy), "CMSY", 10.0, 100.0, 11.0, 17.0),
             glyph("B", None, "NIMBUSROMNO9L-REGUITAL", 10.0, 100.0, 19.5, 26.0),
         ];
-        assert_eq!(
-            spans_in_line(&all2, &[0, 1, 2, 3]),
-            vec![vec![0, 1, 2, 3]]
-        );
+        assert_eq!(spans_in_line(&all2, &[0, 1, 2, 3]), vec![vec![0, 1, 2, 3]]);
     }
 }

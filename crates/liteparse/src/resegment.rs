@@ -459,9 +459,7 @@ pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
         .projected_lines
         .iter()
         .map(|l| {
-            let r = block_idx(l)
-                .map(|b| grank[b] as f32)
-                .unwrap_or(carry + 0.5);
+            let r = block_idx(l).map(|b| grank[b] as f32).unwrap_or(carry + 0.5);
             carry = r;
             r
         })
@@ -540,13 +538,23 @@ mod tests {
     #[test]
     fn order_head_noop_without_prec_and_below_tau() {
         let b0 = ModelBlock {
-            bbox: Rect { x: 0.0, y: 0.0, width: 100.0, height: 40.0 },
+            bbox: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 40.0,
+            },
             class: 0,
             text: "A".into(),
             prec: Vec::new(),
         };
         let b1 = ModelBlock {
-            bbox: Rect { x: 200.0, y: 0.0, width: 100.0, height: 40.0 },
+            bbox: Rect {
+                x: 200.0,
+                y: 0.0,
+                width: 100.0,
+                height: 40.0,
+            },
             class: 0,
             text: "B".into(),
             prec: Vec::new(),
@@ -570,13 +578,23 @@ mod tests {
     #[test]
     fn order_head_reorders_confident_blocks_and_keeps_footer_last() {
         let b0 = ModelBlock {
-            bbox: Rect { x: 0.0, y: 0.0, width: 100.0, height: 60.0 },
+            bbox: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 60.0,
+            },
             class: 0,
             text: "A".into(),
             prec: vec![0.0, -3.5],
         };
         let b1 = ModelBlock {
-            bbox: Rect { x: 200.0, y: 0.0, width: 100.0, height: 60.0 },
+            bbox: Rect {
+                x: 200.0,
+                y: 0.0,
+                width: 100.0,
+                height: 60.0,
+            },
             class: 0,
             text: "B".into(),
             prec: vec![3.5, 0.0],
@@ -586,7 +604,12 @@ mod tests {
                 mk_line("A1", 10.0, 10.0, vec![0]),
                 mk_line("A2", 10.0, 30.0, vec![0]),
                 mk_line("B1", 210.0, 10.0, vec![1]),
-                mk_line("1", 250.0, 750.0, crate::projection::NUMERIC_FOOTER_PATH.to_vec()),
+                mk_line(
+                    "1",
+                    250.0,
+                    750.0,
+                    crate::projection::NUMERIC_FOOTER_PATH.to_vec(),
+                ),
             ],
             vec![b0, b1],
         );

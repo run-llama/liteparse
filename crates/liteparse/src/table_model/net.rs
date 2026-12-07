@@ -343,7 +343,12 @@ struct FpnBackbone {
 
 impl FpnBackbone {
     /// Returns `(f8_fused [c, h8, w8], h8, w8, f16 [96, h16, w16], h16, w16)`.
-    fn forward(&self, img: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize, Vec<f32>, usize, usize) {
+    fn forward(
+        &self,
+        img: &[f32],
+        h: usize,
+        w: usize,
+    ) -> (Vec<f32>, usize, usize, Vec<f32>, usize, usize) {
         let (x2, h2, w2) = self.s2.forward(img, h, w);
         let (x4, h4, w4) = self.s4.forward(&x2, h2, w2);
         let (x8a, h8, w8) = self.s8_0.forward(&x4, h4, w4);
@@ -730,7 +735,14 @@ struct AxialBlock {
 }
 
 impl AxialBlock {
-    fn mha_1d(in_proj: &Linear, out_proj: &Linear, heads: usize, x: &[f32], len: usize, d: usize) -> Vec<f32> {
+    fn mha_1d(
+        in_proj: &Linear,
+        out_proj: &Linear,
+        heads: usize,
+        x: &[f32],
+        len: usize,
+        d: usize,
+    ) -> Vec<f32> {
         let hd = d / heads;
         let qkv = in_proj.forward(x, len); // [len, 3d]
         let scale = 1.0 / (hd as f32).sqrt();
@@ -795,7 +807,14 @@ impl AxialBlock {
         let h = self.rn.forward(x, total);
         for r in 0..n_rows {
             let off = r * n_cols * d;
-            let out = Self::mha_1d(&self.ra_in, &self.ra_out, self.heads, &h[off..off + n_cols * d], n_cols, d);
+            let out = Self::mha_1d(
+                &self.ra_in,
+                &self.ra_out,
+                self.heads,
+                &h[off..off + n_cols * d],
+                n_cols,
+                d,
+            );
             for (xv, ov) in x[off..off + n_cols * d].iter_mut().zip(out) {
                 *xv += ov;
             }
@@ -840,7 +859,12 @@ struct AxialGridHead {
 
 impl AxialGridHead {
     /// `grid_feats`: [R * C, x_dim + 7]. Returns `(merge_r [R*(C-1)], merge_d [(R-1)*C], hdr [R*C])`.
-    fn forward(&self, grid_feats: &[f32], n_rows: usize, n_cols: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn forward(
+        &self,
+        grid_feats: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let total = n_rows * n_cols;
         let d = self.d;
         let mut h = self.cell_proj.forward(grid_feats, total);
@@ -1119,10 +1143,20 @@ impl TableNet {
                 let p = format!("axial.blocks.{b}");
                 let (ws, w) = t.take(&format!("{p}.ra.in_proj_weight"))?;
                 let (_, bi) = t.take(&format!("{p}.ra.in_proj_bias"))?;
-                let ra_in = Linear { w, b: bi, n_out: ws[0], n_in: ws[1] };
+                let ra_in = Linear {
+                    w,
+                    b: bi,
+                    n_out: ws[0],
+                    n_in: ws[1],
+                };
                 let (cws, cw) = t.take(&format!("{p}.ca.in_proj_weight"))?;
                 let (_, cbi) = t.take(&format!("{p}.ca.in_proj_bias"))?;
-                let ca_in = Linear { w: cw, b: cbi, n_out: cws[0], n_in: cws[1] };
+                let ca_in = Linear {
+                    w: cw,
+                    b: cbi,
+                    n_out: cws[0],
+                    n_in: cws[1],
+                };
                 blocks.push(AxialBlock {
                     rn: t.norm(&format!("{p}.rn"))?,
                     ra_in,
@@ -1380,10 +1414,20 @@ impl TableNet {
             let p = format!("axial.blocks.{b}");
             let (ws, w) = t.take(&format!("{p}.ra.in_proj_weight"))?;
             let (_, bi) = t.take(&format!("{p}.ra.in_proj_bias"))?;
-            let ra_in = Linear { w, b: bi, n_out: ws[0], n_in: ws[1] };
+            let ra_in = Linear {
+                w,
+                b: bi,
+                n_out: ws[0],
+                n_in: ws[1],
+            };
             let (cws, cw) = t.take(&format!("{p}.ca.in_proj_weight"))?;
             let (_, cbi) = t.take(&format!("{p}.ca.in_proj_bias"))?;
-            let ca_in = Linear { w: cw, b: cbi, n_out: cws[0], n_in: cws[1] };
+            let ca_in = Linear {
+                w: cw,
+                b: cbi,
+                n_out: cws[0],
+                n_in: cws[1],
+            };
             blocks.push(AxialBlock {
                 rn: t.norm(&format!("{p}.rn"))?,
                 ra_in,
@@ -1502,7 +1546,8 @@ impl TableNet {
             let (cw, ch0) = (crop(im.valid.0.max(bx1)), crop(im.valid.1.max(by1)));
             let mut fm = vec![0f32; ch0 * cw];
             for y in 0..ch0 {
-                fm[y * cw..(y + 1) * cw].copy_from_slice(&im.canvas[y * IMG_SIDE..y * IMG_SIDE + cw]);
+                fm[y * cw..(y + 1) * cw]
+                    .copy_from_slice(&im.canvas[y * IMG_SIDE..y * IMG_SIDE + cw]);
             }
             let (mut h, mut w) = (ch0, cw);
             for cv in &ib.convs {
@@ -1525,8 +1570,15 @@ impl TableNet {
                 for gw in 0..IMG_GW {
                     let fx = b[0] + (b[2] - b[0]) * (gw as f32 + 0.5) / IMG_GW as f32;
                     for ch in 0..c {
-                        s[i * per + ch * IMG_GH * IMG_GW + gh * IMG_GW + gw] =
-                            bilinear(&fm_unit[ch * plane..(ch + 1) * plane], uh, uw, u_full, u_full, fx, fy);
+                        s[i * per + ch * IMG_GH * IMG_GW + gh * IMG_GW + gw] = bilinear(
+                            &fm_unit[ch * plane..(ch + 1) * plane],
+                            uh,
+                            uw,
+                            u_full,
+                            u_full,
+                            fx,
+                            fy,
+                        );
                     }
                 }
             }
@@ -1561,9 +1613,11 @@ impl TableNet {
             let (y, x) = (2 * ty, 2 * tx);
             for ch in 0..t_c {
                 let m = &fm_tok[ch * t_plane..(ch + 1) * t_plane];
-                t[k * t_c + ch] =
-                    (m[y * tw + x] + m[y * tw + x + 1] + m[(y + 1) * tw + x] + m[(y + 1) * tw + x + 1])
-                        / 4.0;
+                t[k * t_c + ch] = (m[y * tw + x]
+                    + m[y * tw + x + 1]
+                    + m[(y + 1) * tw + x]
+                    + m[(y + 1) * tw + x + 1])
+                    / 4.0;
             }
         }
         let mut tok = tok_lin.forward(&t, nt);

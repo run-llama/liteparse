@@ -689,7 +689,11 @@ impl OcriaEngine {
             if router_sideways || page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
                 let tboxes = self.det.detect(&t)?;
                 let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
-                let margin = if router_sideways { 0.08 } else { SIDEWAYS_RETRY_MARGIN };
+                let margin = if router_sideways {
+                    0.08
+                } else {
+                    SIDEWAYS_RETRY_MARGIN
+                };
                 if conf_t > read_conf(&reads) + margin {
                     let t = turned.insert(t);
                     boxes = if self.opts.gutter {

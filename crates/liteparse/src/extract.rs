@@ -5150,7 +5150,10 @@ impl SegmentBuilder {
         // reverse grapheme clusters (keeping combining marks attached to their base).
         if self.dir_rtl == Some(true)
             && self.rtl_spans.len() >= 2
-            && !self.text.chars().any(|c| c.is_alphabetic() && !is_rtl_char(c))
+            && !self
+                .text
+                .chars()
+                .any(|c| c.is_alphabetic() && !is_rtl_char(c))
         {
             let mut ltr_steps = 0usize;
             let mut rtl_steps = 0usize;

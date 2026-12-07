@@ -261,7 +261,10 @@ impl Router {
 
     /// Page-level routing (`LineRouter.route`): (group index per crop, turn the page 180°?,
     /// each group's share of the line width, 4-way orientation share `[0°, 90°, 180°, 270°]`).
-    pub fn route(&self, crops: &[Img]) -> Result<(Vec<usize>, bool, [f64; 4], [f64; 4]), OcriaError> {
+    pub fn route(
+        &self,
+        crops: &[Img],
+    ) -> Result<(Vec<usize>, bool, [f64; 4], [f64; 4]), OcriaError> {
         const OVERRIDE: f32 = 0.9;
         const MIN_ASPECT: f64 = 4.0;
         const FLIP_MIN_LINES: usize = 3;

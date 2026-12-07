@@ -618,8 +618,12 @@ fn refine_grid_axial(
     if n_rows < 2 || n_cols < 2 || n_rows > 110 || n_cols > 48 || logits.x.len() < logits.n * d {
         return None;
     }
-    let (mut tx0, mut ty0, mut tx1, mut ty1) =
-        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let (mut tx0, mut ty0, mut tx1, mut ty1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
     for &i in group {
         let b = units[i].bx;
         tx0 = tx0.min(b[0]);
@@ -804,7 +808,9 @@ fn refine_grid_axial(
         "union" => {
             let mut u = grid.head_rows.clone();
             for &r in &ax_head_rows {
-                if !u.contains(&r) { u.push(r); }
+                if !u.contains(&r) {
+                    u.push(r);
+                }
             }
             u.sort_unstable();
             u
@@ -825,7 +831,9 @@ fn refine_grid_axial(
     if preserve_spans {
         // Seed comps from decode_grid existing spans (in body rows, or everywhere)
         for (ci, slot) in cell_slots.iter().enumerate() {
-            let Some((sr, sc)) = slot else { continue; };
+            let Some((sr, sc)) = slot else {
+                continue;
+            };
             let cell = &grid.cells[ci];
             let r0 = cell.r0.min(n_rows - 1);
             let r1 = cell.r1.min(n_rows - 1).max(r0);
@@ -840,9 +848,14 @@ fn refine_grid_axial(
             for r in r0..=r1 {
                 for c in c0..=c1 {
                     let idx = r * n_cols + c;
-                    if owner[idx] != idx || comp_occ[idx] { ok = false; break; }
+                    if owner[idx] != idx || comp_occ[idx] {
+                        ok = false;
+                        break;
+                    }
                 }
-                if !ok { break; }
+                if !ok {
+                    break;
+                }
             }
             if ok {
                 let root = r0 * n_cols + c0;
@@ -905,7 +918,13 @@ fn refine_grid_axial(
         if !same_rows && !same_cols {
             continue;
         }
-        comps[ca] = (ar0.min(br0), ar1.max(br1), ac0.min(bc0), ac1.max(bc1), an + bn);
+        comps[ca] = (
+            ar0.min(br0),
+            ar1.max(br1),
+            ac0.min(bc0),
+            ac1.max(bc1),
+            an + bn,
+        );
         comp_occ[ca] = comp_occ[ca] || comp_occ[cb];
         comps[cb].4 = 0;
         for r in br0..=br1 {
@@ -960,10 +979,20 @@ fn refine_grid_axial(
             .map(|k| grid.cells[cis[k]].text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let mut bx = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut bx = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
         for &i in &cis {
             let p = grid.cells[i].bx;
-            bx = [bx[0].min(p[0]), bx[1].min(p[1]), bx[2].max(p[2]), bx[3].max(p[3])];
+            bx = [
+                bx[0].min(p[0]),
+                bx[1].min(p[1]),
+                bx[2].max(p[2]),
+                bx[3].max(p[3]),
+            ];
         }
         cells.push(decode::GridCell {
             r0,
@@ -975,7 +1004,6 @@ fn refine_grid_axial(
         });
     }
     cells.sort_by_key(|c| (c.r0, c.c0));
-
 
     Some(decode::Grid {
         cells,
@@ -1037,7 +1065,12 @@ fn run_page_framed(
     };
     let img = page_img
         .filter(|_| net.has_img() || layout_net.is_some_and(|l| l.has_img()))
-        .map(|im| im.input_with_side(&fu.iter().map(|u| u.pbox).collect::<Vec<_>>(), net.img_side()));
+        .map(|im| {
+            im.input_with_side(
+                &fu.iter().map(|u| u.pbox).collect::<Vec<_>>(),
+                net.img_side(),
+            )
+        });
     let mut logits = net.forward(&feats, &pairf, n, img.as_ref());
     let minor: Vec<bool> = units.iter().map(|u| u.minor).collect();
     mask_minor(&mut logits, &minor);
