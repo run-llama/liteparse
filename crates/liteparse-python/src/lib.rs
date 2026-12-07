@@ -751,11 +751,26 @@ impl PyParsedPage {
 
 #[pyclass(frozen, from_py_object)]
 #[derive(Clone)]
+struct PyOutlineTarget {
+    #[pyo3(get)]
+    level: u8,
+    #[pyo3(get)]
+    title: String,
+    #[pyo3(get)]
+    page_index: i32,
+    #[pyo3(get)]
+    y_pdf: Option<f64>,
+}
+
+#[pyclass(frozen, from_py_object)]
+#[derive(Clone)]
 struct PyParseResult {
     #[pyo3(get)]
     total_pages: u32,
     #[pyo3(get)]
     pages: Vec<PyParsedPage>,
+    #[pyo3(get)]
+    outline: Vec<PyOutlineTarget>,
     #[pyo3(get)]
     text: String,
     #[pyo3(get)]
@@ -898,6 +913,16 @@ impl PyParseResult {
                 .pages
                 .into_iter()
                 .map(|page| PyParsedPage::from_rust(page, extract_text_metadata, word_boxes))
+                .collect(),
+            outline: result
+                .outline
+                .into_iter()
+                .map(|entry| PyOutlineTarget {
+                    level: entry.level,
+                    title: entry.title,
+                    page_index: entry.page_index,
+                    y_pdf: entry.y_pdf.map(f64::from),
+                })
                 .collect(),
             text: result.text,
             images: result
@@ -1288,6 +1313,8 @@ struct PyLiteParseConfig {
     table_model: Option<String>,
     keep_clipped_text: bool,
     #[pyo3(get)]
+    normalize_punctuation: bool,
+    #[pyo3(get)]
     extract_annotations: bool,
     #[pyo3(get)]
     extract_form_fields: bool,
@@ -1383,6 +1410,7 @@ impl PyLiteParseConfig {
             keep_headers_footers: cfg.keep_headers_footers,
             table_model: cfg.table_model.clone(),
             keep_clipped_text: cfg.keep_clipped_text,
+            normalize_punctuation: cfg.normalize_punctuation,
             extract_annotations: cfg.extract_annotations,
             extract_form_fields: cfg.extract_form_fields,
             extract_structure_tree: cfg.extract_structure_tree,
@@ -1531,6 +1559,7 @@ impl LiteParse {
         keep_headers_footers = None,
         table_model = None,
         keep_clipped_text = None,
+        normalize_punctuation = None,
         extract_annotations = None,
         extract_form_fields = None,
         extract_structure_tree = None,
@@ -1577,6 +1606,7 @@ impl LiteParse {
         keep_headers_footers: Option<bool>,
         table_model: Option<String>,
         keep_clipped_text: Option<bool>,
+        normalize_punctuation: Option<bool>,
         extract_annotations: Option<bool>,
         extract_form_fields: Option<bool>,
         extract_structure_tree: Option<bool>,
@@ -1676,6 +1706,9 @@ impl LiteParse {
         }
         if let Some(v) = keep_clipped_text {
             cfg.keep_clipped_text = v;
+        }
+        if let Some(v) = normalize_punctuation {
+            cfg.normalize_punctuation = v;
         }
         if let Some(v) = extract_annotations {
             cfg.extract_annotations = v;
@@ -2043,6 +2076,7 @@ fn _liteparse(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LiteParse>()?;
     m.add_class::<PyLiteParseConfig>()?;
     m.add_class::<PyParseResult>()?;
+    m.add_class::<PyOutlineTarget>()?;
     m.add_class::<PyPageError>()?;
     m.add_class::<PyParseBatch>()?;
     m.add_class::<PyParseSession>()?;
