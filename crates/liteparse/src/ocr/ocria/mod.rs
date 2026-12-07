@@ -12,8 +12,6 @@
 
 mod det;
 mod img;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod math;
 pub mod package;
 mod page;
 pub(crate) mod pool;
