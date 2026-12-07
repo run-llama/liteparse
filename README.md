@@ -123,14 +123,14 @@ flowchart LR
 With its optional models (`lit models pull ocria-nano`), LiteParse runs a full OCR and multimodal
 table/layout pipeline on CPU on pages that need it.
 
-| System (CPU) | OmniParseBench 1.7 | ParseBench-2 (13/13) | olmOCR-bench |
-|---|---:|---:|---:|
-| **LiteParse + OCRia-nano v1.5** | **79.43** | **62.64** | 64.1* |
-| Indra 1.2.0 | 78.74 | 58.73 | **67.1** |
-| LiteParse + OCRia-nano v1.0 | 74.80 | 59.20 | 60.9 |
-| Indra 1.1.2 | 70.90 | 55.10 | 60.8 |
-| Marker 2.2.0 (fast) | 69.80 | 52.50 | 60.8 |
-| LiteParse (Tesseract, default) | 42.30 | 48.70 | 45.7 |
+| System (CPU) | OmniParseBench 1.7 | ParseBench-2 (13/13) | ParseBench-1 | olmOCR-bench |
+|---|---:|---:|---:|---:|
+| **LiteParse + OCRia-nano v1.5** | **79.43** | **62.64** | **55.75** | 64.1* |
+| Indra 1.2.0 | 78.74 | 58.73 | 48.37 | **67.1** |
+| LiteParse + OCRia-nano v1.0 | 74.80 | 59.20 | 52.72 | 60.9 |
+| Indra 1.1.2 | 70.90 | 55.10 | 42.60 | 60.8 |
+| Marker 2.2.0 (fast) | 69.80 | 52.50 | 40.40 | 60.8 |
+| LiteParse (Tesseract, default) | 42.30 | 48.70 | 40.50 | 45.7 |
 
 *\*OCRia-nano v1.5 does not yet include a scanned-math LaTeX recognizer (`old_scans_math` = `0.0%` vs Indra 1.2.0 `29.0%`); across the other 7/8 olmOCR-bench categories, OCRia-nano v1.5 leads Indra 1.2.0 (`73.2%` vs `72.6%`).*
 
