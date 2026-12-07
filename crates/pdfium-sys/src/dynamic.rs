@@ -143,8 +143,8 @@ pub struct PdfiumBindings {
     pub FPDFPage_GetUserUnit: Option<unsafe extern "C" fn(FPDF_PAGE) -> f32>,
     pub FPDFPage_Flatten:
         Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> std::os::raw::c_int>,
-    /// Page-editing functions (object edits, widget-appearance copies).
-    /// Optional: a build without them still parses.
+    /// Page-editing functions (object and annotation edits,
+    /// widget-appearance copies). Optional: a build without them still parses.
     pub FPDF_CreateNewDocument: Option<unsafe extern "C" fn() -> FPDF_DOCUMENT>,
     pub FPDF_ImportPagesByIndex: Option<
         unsafe extern "C" fn(
@@ -157,6 +157,8 @@ pub struct PdfiumBindings {
     >,
     pub FPDFPage_RemoveObject:
         Option<unsafe extern "C" fn(FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPage_RemoveAnnot:
+        Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> FPDF_BOOL>,
     pub FPDFPageObj_Destroy: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT)>,
     pub FPDFPage_GenerateContent: Option<unsafe extern "C" fn(FPDF_PAGE) -> FPDF_BOOL>,
     pub FPDFPage_InsertObjectAtIndex:
@@ -488,9 +490,6 @@ pub struct PdfiumBindings {
     pub FPDFPage_GetAnnotCount: unsafe extern "C" fn(FPDF_PAGE) -> std::os::raw::c_int,
     pub FPDFPage_GetAnnot: unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> FPDF_ANNOTATION,
     pub FPDFPage_CloseAnnot: unsafe extern "C" fn(FPDF_ANNOTATION),
-    /// Optional: an edit (`Page::remove_annotation`) a parse never needs.
-    pub FPDFPage_RemoveAnnot:
-        Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> FPDF_BOOL>,
     pub FPDFAnnot_GetSubtype: unsafe extern "C" fn(FPDF_ANNOTATION) -> FPDF_ANNOTATION_SUBTYPE,
     pub FPDFAnnot_GetStringValue: unsafe extern "C" fn(
         FPDF_ANNOTATION,
@@ -698,6 +697,7 @@ impl PdfiumBindings {
             FPDF_CreateNewDocument: load_fn_opt!(lib, "FPDF_CreateNewDocument"),
             FPDF_ImportPagesByIndex: load_fn_opt!(lib, "FPDF_ImportPagesByIndex"),
             FPDFPage_RemoveObject: load_fn_opt!(lib, "FPDFPage_RemoveObject"),
+            FPDFPage_RemoveAnnot: load_fn_opt!(lib, "FPDFPage_RemoveAnnot"),
             FPDFPageObj_Destroy: load_fn_opt!(lib, "FPDFPageObj_Destroy"),
             FPDFPage_GenerateContent: load_fn_opt!(lib, "FPDFPage_GenerateContent"),
             FPDFPage_InsertObjectAtIndex: load_fn_opt!(lib, "FPDFPage_InsertObjectAtIndex"),
@@ -809,7 +809,6 @@ impl PdfiumBindings {
             FPDFPage_GetAnnotCount: load_fn!(lib, "FPDFPage_GetAnnotCount"),
             FPDFPage_GetAnnot: load_fn!(lib, "FPDFPage_GetAnnot"),
             FPDFPage_CloseAnnot: load_fn!(lib, "FPDFPage_CloseAnnot"),
-            FPDFPage_RemoveAnnot: load_fn_opt!(lib, "FPDFPage_RemoveAnnot"),
             FPDFAnnot_GetSubtype: load_fn!(lib, "FPDFAnnot_GetSubtype"),
             FPDFAnnot_GetStringValue: load_fn!(lib, "FPDFAnnot_GetStringValue"),
             FPDFAnnot_HasKey: load_fn!(lib, "FPDFAnnot_HasKey"),
