@@ -146,7 +146,7 @@ run locally with minimal dependencies.
 
 | Benchmark | Metric | LiteParse | + Tesseract OCR | + PaddleOCR | Best other model-free tool |
 |---|---|---|---:|---:|---:|
-| [ParseBench](https://github.com/run-llama/parse-bench) (2,049 docs) | Overall (mean of 5 categories) | 0.364 | 0.380 | **0.389** | pdf-inspector 0.283 |
+| [ParseBench](https://github.com/run-llama/ParseBench) (2,049 docs) | Overall (mean of 5 categories) | 0.364 | 0.380 | **0.389** | pdf-inspector 0.283 |
 | [opendataloader-bench](https://github.com/opendataloader-project/opendataloader-bench) (200 docs) | Overall (NID + TEDS + MHS) | 0.886 | 0.896 | **0.901** | opendataloader 0.842 |
 | [olmOCR-bench](https://github.com/allenai/olmocr/tree/main/olmocr/bench) (1,403 pages) | % tests passed | 39.6 | 41.1 | **42.2** | pdf-inspector 33.7 |
 
@@ -732,6 +732,14 @@ choco install libreoffice-fresh
 >
 > As of [v2.8.0](https://github.com/run-llama/liteparse/releases/tag/crates-v2.8.0), `imagemagick` is no longer required to convert images to PDF. Conversion is natively
 > handled by the rust code.
+
+## Preserving Native Punctuation
+
+Native PDF text normally folds typographic quotes and dashes to ASCII. Set
+`normalizePunctuation: false` in Node.js/WASM or `normalize_punctuation=False`
+in Python (`normalize_punctuation: false` in Rust) to retain those characters
+in text, text items, and word boxes. The default remains `true`. This option
+does not change OCR output or the filtering of decorative dot leaders/bullets.
 
 ## Environment Variables
 

@@ -2125,12 +2125,11 @@ fn project_to_grid(
     });
 
     if dot_count > 100 && (dot_count as f64) > (projection_boxes.len() as f64) * 0.05 {
+        // A lone `•` is a list bullet, not leader residue: leader-heavy forms
+        // (IRS 1040) otherwise lose every bullet along with the leaders.
         projection_boxes.retain(|item| {
-            !item
-                .item
-                .text
-                .chars()
-                .all(|c| c == '.' || c == '·' || c == '•')
+            let t = item.item.text.as_str();
+            t == "•" || !t.chars().all(|c| c == '.' || c == '·' || c == '•')
         });
     }
 
@@ -3789,6 +3788,84 @@ fn is_formula_fragment(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
+/// A piece of inline math that never starts a column line: a math span, a
+/// sub/superscript glyph, or an operator-led fragment ("- φ", "= k", ")").
+/// Math splits a prose line into such pieces with wide gaps between them, and
+/// sub/superscripts sit off the baseline in a y-band of their own, so as
+/// column-start votes they stack into a phantom column inside the prose
+/// (issue #728). A script is smaller than body text *and* hangs off a taller
+/// glyph it touches: short cells of a small-font table or a column of line
+/// numbers are small but have same-size neighbours, and a body-size glyph
+/// beside tall display math is not small.
+/// Signed numbers ("-3.1%", "+1,204") and a lone dash (an empty cell) still
+/// vote: they start value columns.
+///
+/// `by_y` is the region's items sorted by `y`.
+fn is_inline_math_piece(
+    items: &[ProjectedTextItem],
+    by_y: &[usize],
+    idx: usize,
+    median_h: f32,
+) -> bool {
+    let it = &items[idx].item;
+    if it.math {
+        return true;
+    }
+    let t = it.text.trim();
+    let n_chars = t.chars().count();
+    if n_chars <= 3
+        && it.height > 0.0
+        && it.height < median_h * 0.8
+        && touches_taller_glyph(items, by_y, idx)
+    {
+        return true;
+    }
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let closing = matches!(first, ')' | ']' | '}');
+    let operator = matches!(
+        first,
+        '=' | '+' | '-' | '−' | '×' | '·' | '÷' | '±' | '<' | '>' | '≤' | '≥'
+    );
+    if !(closing || operator && n_chars > 1) {
+        return false;
+    }
+    let signed_number = matches!(first, '+' | '-' | '−' | '±')
+        && chars
+            .clone()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.');
+    !signed_number && is_formula_fragment(t)
+}
+
+/// Whether a glyph at least 1.25× taller than `idx` overlaps it vertically and
+/// abuts or covers it horizontally (within 2pt): the base a sub/superscript
+/// hangs off.
+fn touches_taller_glyph(items: &[ProjectedTextItem], by_y: &[usize], idx: usize) -> bool {
+    let it = &items[idx].item;
+    let (top, bottom) = (it.y, it.y + it.height);
+    let (left, right) = (it.x - 2.0, it.x + it.width.max(0.0) + 2.0);
+    let min_h = it.height * 1.25;
+    // A taller base starts at most its own height above the script's bottom;
+    // bound the scan by the tallest plausible base.
+    let reach = min_h.max(it.height) * 4.0;
+    let from = by_y.partition_point(|&j| items[j].item.y < top - reach);
+    by_y[from..]
+        .iter()
+        .take_while(|&&j| items[j].item.y <= bottom)
+        .any(|&j| {
+            let o = &items[j].item;
+            j != idx
+                && o.height >= min_h
+                && o.y < bottom
+                && o.y + o.height > top
+                && o.x <= right
+                && o.x + o.width.max(0.0) >= left
+        })
+}
+
 /// A peak whose band count is below this fraction of the most-banded column's
 /// is treated as a figure-scatter "phantom" (axis tick labels, a point cloud
 /// spread across x) rather than a real column. Real table columns have one
@@ -4270,7 +4347,7 @@ fn xy_find_column_cut(
         let mut prev_right = f32::NEG_INFINITY;
         for &idx in &band_items {
             let it = &items[idx].item;
-            if it.x.is_finite() {
+            if it.x.is_finite() && !is_inline_math_piece(items, &sorted, idx, median_h) {
                 let gap = it.x - prev_right;
                 if gap > gutter_gap {
                     line_starts.push(it.x);
@@ -6280,6 +6357,95 @@ mod tests {
             }
             _ => panic!("expected a vertical split, got {:?}", region.kind),
         }
+    }
+
+    #[test]
+    fn xy_cut_keeps_prose_broken_by_inline_math_in_one_column() {
+        // Issue #728: one prose column whose lines are interrupted by inline
+        // math. Operator fragments ("- φ") and off-baseline subscripts ("F")
+        // follow wide gaps at scattered x's; counted as column starts they
+        // merged into a phantom peak and a V-cut tore words out of sentences.
+        let mut items = Vec::new();
+        for row in 0..18 {
+            let y = 100.0 + row as f32 * 11.5;
+            let x = 190.0 + ((row * 23) % 100) as f32;
+            items.push(item_at("prose before the formula", 48.0, y, x - 60.0, 9.0));
+            if row % 2 == 0 {
+                items.push(item_at("- φ", x, y, 12.0, 9.0));
+            } else {
+                // A subscript hangs off its base glyph, below the baseline.
+                items.push(item_at("(φml0", x - 10.0, y - 1.0, 20.0, 10.5));
+                items.push(item_at("F", x - 4.0, y + 5.5, 4.5, 6.0));
+            }
+            if x + 20.0 < 290.0 {
+                items.push(item_at("prose", x + 16.0, y, 294.0 - x - 16.0, 9.0));
+            }
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            matches!(region.kind, RegionKind::Leaf { .. }),
+            "inline math must not split the column: {:?}",
+            region.kind
+        );
+    }
+
+    #[test]
+    fn xy_cut_still_splits_a_column_of_signed_numbers() {
+        // Signed numbers start their lines with '-' / '+' like an operator
+        // fragment, but they are a real (value) column and still vote.
+        let mut items = Vec::new();
+        for row in 0..10 {
+            let y = 100.0 + row as f32 * 14.0;
+            items.push(item_at("a label for this row", 50.0, y, 200.0, 10.0));
+            let v = if row % 2 == 0 { "-3.1%" } else { "+12.5%" };
+            items.push(item_at(v, 350.0, y, 30.0, 10.0));
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            matches!(
+                region.kind,
+                RegionKind::Split {
+                    axis: CutAxis::Vertical,
+                    ..
+                }
+            ),
+            "expected a vertical split, got {:?}",
+            region.kind
+        );
+    }
+
+    #[test]
+    fn xy_cut_still_splits_a_small_font_column_of_short_cells() {
+        // Short cells in a font smaller than the page's body text are not
+        // sub/superscripts: nothing taller sits beside them, so they still vote.
+        let mut items = Vec::new();
+        for row in 0..30 {
+            items.push(item_at(
+                "body text of the page",
+                50.0,
+                60.0 + row as f32 * 12.0,
+                500.0,
+                10.0,
+            ));
+        }
+        for row in 0..10 {
+            let y = 450.0 + row as f32 * 9.0;
+            items.push(item_at("Sydney area", 50.0, y, 60.0, 6.5));
+            items.push(item_at("160", 330.0, y, 12.0, 6.5));
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        fn has_v_split(r: &Region) -> bool {
+            match &r.kind {
+                RegionKind::Split { axis, children } => {
+                    *axis == CutAxis::Vertical || children.iter().any(has_v_split)
+                }
+                RegionKind::Leaf { .. } => false,
+            }
+        }
+        assert!(
+            has_v_split(&region),
+            "expected the cell column to split: {region:?}"
+        );
     }
 
     #[test]
