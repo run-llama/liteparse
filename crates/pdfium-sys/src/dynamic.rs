@@ -225,8 +225,8 @@ pub struct PdfiumBindings {
     pub FPDFImageObj_GetRenderedBitmap:
         unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BITMAP,
     pub FPDFImageObj_GetBitmap: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> FPDF_BITMAP,
-    /// Replacing an image's pixels (`Page::set_image_bitmap`). Optional: an
-    /// edit a parse never needs.
+    /// Replacing an image's pixels. Optional: a build without them still
+    /// parses.
     pub FPDFPageObj_NewImageObj: Option<unsafe extern "C" fn(FPDF_DOCUMENT) -> FPDF_PAGEOBJECT>,
     pub FPDFImageObj_SetBitmap: Option<
         unsafe extern "C" fn(

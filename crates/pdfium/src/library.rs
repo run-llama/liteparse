@@ -96,12 +96,9 @@ impl Library {
     }
 
     /// A new `width` × `height` bitmap in `format`, filled with zeros
-    /// (transparent black for [`BitmapFormat::Bgra`]), for
-    /// [`Page::set_image_bitmap`]. Fails for a size that is not positive, or
-    /// [`BitmapFormat::Unknown`] or [`BitmapFormat::BgraPremul`], which
-    /// PDFium cannot create.
-    ///
-    /// [`Page::set_image_bitmap`]: crate::Page::set_image_bitmap
+    /// (transparent black for [`BitmapFormat::Bgra`]). Fails for a size that
+    /// is not positive, or for [`BitmapFormat::Unknown`] or
+    /// [`BitmapFormat::BgraPremul`].
     pub fn new_bitmap(
         &self,
         width: i32,
