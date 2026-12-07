@@ -2136,7 +2136,7 @@ checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
 
 [[package]]
 name = "liteparse"
-version = "2.21.5"
+version = "2.22.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "liteparse-napi"
-version = "2.21.5"
+version = "2.22.0"
 dependencies = [
  "image",
  "liteparse",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "liteparse-pdfium"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -2204,7 +2204,7 @@ dependencies = [
 
 [[package]]
 name = "liteparse-pdfium-sys"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "bindgen",
  "flate2",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "liteparse-python"
-version = "2.21.5"
+version = "2.22.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "liteparse-wasm"
-version = "2.21.5"
+version = "2.22.0"
 dependencies = [
  "console_error_panic_hook",
  "futures-util",
@@ -4022,9 +4022,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
