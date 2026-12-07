@@ -4787,7 +4787,7 @@ impl SegmentBuilder {
             let em_h = self
                 .last_char_loose_height
                 .max((self.vp_bottom - self.vp_top).abs());
-            if self.font_size > 0.0 && em_h > self.font_size * 1.5 {
+            if self.font_size > 0.0 && self.font_size <= 2.5 && em_h > self.font_size * 2.5 {
                 raw * (em_h / self.font_size)
             } else {
                 raw
