@@ -1,7 +1,8 @@
 //! Creating text objects, and loading the fonts they draw with.
 //!
 //! [`Document::new_text`] places one line of text in a font from
-//! [`Document::load_standard_font`] or [`Document::load_font`]. Like a
+//! [`Document::load_standard_font`], [`Document::load_font`] or
+//! [`Page::reuse_font`]. Like a
 //! rectangle from [`Document::new_rect`], the result is a [`DetachedObject`]
 //! for [`Page::insert_object`], placed in PDF user space.
 //!
@@ -12,12 +13,16 @@
 //!
 //! [`Page::insert_object`]: crate::Page::insert_object
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::CStr;
 use std::marker::PhantomData;
 
 use crate::document::Document;
 use crate::error::PdfiumError;
+use crate::page::Page;
 use crate::page_edit::DetachedObject;
+use crate::page_object::{PageObject, PageObjectKind};
 use crate::types::{Color, Matrix};
 use crate::{ffi, ffi_fn};
 
@@ -68,27 +73,34 @@ impl StandardFont {
 }
 
 /// How a [`LoadedFont`] maps characters to codes.
-#[derive(Clone, Copy)]
 enum Encoding {
     /// One byte per character (a standard font).
     WinAnsi,
     /// A glyph index per character, mapped by PDFium from the font's
     /// `cmap` (an embedded TrueType font).
     Identity,
+    /// The code a page already draws each character with (a page's font).
+    Known(HashMap<char, u32>),
 }
 
-/// A font loaded into a document for new text, closed on drop. A text
-/// object keeps the font it uses, so the font can be dropped as soon as its
-/// objects are created.
+/// A font for new text: loaded into a document, or borrowed from a page
+/// ([`Page::reuse_font`]). A text object keeps the font it uses, so the
+/// font can be dropped as soon as its objects are created.
 pub struct LoadedFont<'doc, 'lib: 'doc> {
     handle: pdfium_sys::FPDF_FONT,
     document: pdfium_sys::FPDF_DOCUMENT,
     encoding: Encoding,
+    /// Whether we hold a reference to close on drop (a loaded font), or
+    /// borrow one the page holds.
+    owned: bool,
     _doc: PhantomData<&'doc Document<'lib>>,
 }
 
 impl Drop for LoadedFont<'_, '_> {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         // Constructors check that `FPDFFont_Close` exists.
         if let Some(close) = ffi_fn!(FPDFFont_Close) {
             // SAFETY: we hold the reference PDFium gave us at load.
@@ -158,6 +170,7 @@ impl<'lib> Document<'lib> {
             handle,
             document: self.handle,
             encoding,
+            owned: true,
             _doc: PhantomData,
         })
     }
@@ -225,6 +238,89 @@ impl<'lib> Document<'lib> {
     }
 }
 
+impl<'doc, 'lib> Page<'doc, 'lib> {
+    /// The font `object`, a text object on this page, draws with, for
+    /// [`Document::new_text`], so new text matches the page's own. The new
+    /// text refers to the same font: nothing is copied or embedded.
+    ///
+    /// Only characters this page already draws in that font can be
+    /// written, each with the code the page draws it with: an embedded font
+    /// is often a subset holding only the glyphs the document uses, and
+    /// these codes are known to have a glyph and to extract as their
+    /// characters. [`LoadedFont::text_width`] and [`Document::new_text`]
+    /// refuse any other character, so check with `text_width` and fall back
+    /// to another font. A code the page reads as more than one character
+    /// (a ligature) or as different characters in different places is not
+    /// used, and a character the page draws with more than one code takes
+    /// the lowest.
+    ///
+    /// The font borrows the page, so drop it before editing the page. Text
+    /// objects made with it keep the font alive, even once the text that
+    /// drew it is removed.
+    ///
+    /// Fails for an object that is not a text object on this page, a Type 3
+    /// font (PDFium's content writer drops Type 3 text), or a font none of
+    /// whose characters this page reads.
+    pub fn reuse_font(
+        &self,
+        object: &PageObject<'_, 'lib>,
+    ) -> Result<LoadedFont<'_, 'lib>, PdfiumError> {
+        if object.page() != self.handle || object.kind() != PageObjectKind::Text {
+            return Err(PdfiumError::OperationFailed);
+        }
+        let font_of = |object: pdfium_sys::FPDF_PAGEOBJECT| {
+            // SAFETY: a text object of this page, which is loaded.
+            unsafe { ffi!(FPDFTextObj_GetFont(object)) }
+        };
+        let handle = font_of(object.handle());
+        // SAFETY: a font the loaded page holds.
+        let type3 = || unsafe { ffi!(FPDFFont_GetType(handle)) }
+            == pdfium_sys::FPDF_FONT_TYPE_FPDF_FONTTYPE_TYPE3;
+        if handle.is_null() || type3() {
+            return Err(PdfiumError::OperationFailed);
+        }
+        // Each code drawn in this font, and the one character it reads as
+        // (`None` if it reads as none, or as more than one).
+        let mut chars: HashMap<u32, Option<char>> = HashMap::new();
+        let text = self.text()?;
+        for ch in text.chars() {
+            let ours = ch.text_object().is_some_and(|o| font_of(o) == handle);
+            if !ours || ch.is_generated() {
+                continue;
+            }
+            let c = char::from_u32(ch.unicode())
+                .filter(|c| !c.is_control() && u32::from(*c) <= 0xFFFF)
+                .filter(|_| !ch.has_unicode_map_error());
+            match chars.entry(ch.char_code()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(c);
+                }
+                Entry::Occupied(mut entry) if *entry.get() != c => {
+                    entry.insert(None);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        let mut codes: HashMap<char, u32> = HashMap::new();
+        for (code, c) in chars {
+            if let Some(c) = c {
+                let lowest = codes.entry(c).or_insert(code);
+                *lowest = (*lowest).min(code);
+            }
+        }
+        if codes.is_empty() {
+            return Err(PdfiumError::OperationFailed);
+        }
+        Ok(LoadedFont {
+            handle,
+            document: self.doc_handle,
+            encoding: Encoding::Known(codes),
+            owned: false,
+            _doc: PhantomData,
+        })
+    }
+}
+
 impl LoadedFont<'_, '_> {
     /// The advance width of `text` at `size` points: how far its baseline
     /// runs, before any transform. Glyphs may ink a little past either end,
@@ -234,8 +330,9 @@ impl LoadedFont<'_, '_> {
     /// Fails, like [`Document::new_text`], for a size that is not finite
     /// and positive, or a character the font cannot draw: a control
     /// character, a character outside the Basic Multilingual Plane, one
-    /// WinAnsi lacks (for a [`StandardFont`]), or one the font's `cmap` does
-    /// not map (for a [`Document::load_font`] font).
+    /// WinAnsi lacks (for a [`StandardFont`]), one the font's `cmap` does
+    /// not map (for a [`Document::load_font`] font), or one the page does
+    /// not draw in the font (for a [`Page::reuse_font`] font).
     pub fn text_width(&self, text: &str, size: f32) -> Result<f32, PdfiumError> {
         if !size.is_finite() || size <= 0.0 {
             return Err(PdfiumError::OperationFailed);
@@ -269,13 +366,18 @@ impl LoadedFont<'_, '_> {
         {
             return Err(PdfiumError::OperationFailed);
         }
-        match self.encoding {
+        match &self.encoding {
             Encoding::WinAnsi => text
                 .chars()
                 .map(win_ansi)
                 .collect::<Option<Vec<u32>>>()
                 .ok_or(PdfiumError::OperationFailed),
             Encoding::Identity => self.glyph_indices(text),
+            Encoding::Known(codes) => text
+                .chars()
+                .map(|c| codes.get(&c).copied())
+                .collect::<Option<Vec<u32>>>()
+                .ok_or(PdfiumError::OperationFailed),
         }
     }
 
@@ -356,8 +458,8 @@ fn win_ansi(c: char) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::test_font::ttf;
-    use crate::test_pdf::page_pdf;
-    use crate::{Library, Page, PageObjectKind, SaveMode};
+    use crate::test_pdf::{page_pdf, pdf, stream};
+    use crate::{FontType, Library, Page, PageObjectKind, SaveMode};
 
     const RED: Color = Color {
         r: 255,
@@ -594,5 +696,267 @@ mod tests {
         ] {
             assert!(document.load_font(&data).is_err(), "{what}");
         }
+    }
+
+    /// A page drawing `text` at 10 points from (20, 50) in an embedded
+    /// subset TrueType font, `ABCDEF+Sub`, holding only those characters:
+    /// boxes 600 units wide.
+    fn subset_font_pdf(text: &str) -> Vec<u8> {
+        subset_font_pdf_mapped(text, None)
+    }
+
+    /// [`subset_font_pdf`], with a `ToUnicode` map of `bfchar` entries.
+    fn subset_font_pdf_mapped(text: &str, to_unicode: Option<&str>) -> Vec<u8> {
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.sort_unstable();
+        chars.dedup();
+        let font = ttf(&chars, |_| 600);
+        let widths = vec!["600"; 0x7F - 0x20].join(" ");
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+              /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            stream(
+                "",
+                format!("BT /F1 10 Tf 20 50 Td ({text}) Tj ET").as_bytes(),
+            ),
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Sub /FirstChar 32 \
+                 /LastChar 126 /Widths [{widths}] /Encoding /WinAnsiEncoding \
+                 /FontDescriptor 6 0 R {} >>",
+                if to_unicode.is_some() {
+                    "/ToUnicode 8 0 R"
+                } else {
+                    ""
+                }
+            )
+            .into_bytes(),
+            b"<< /Type /FontDescriptor /FontName /ABCDEF+Sub /Flags 32 \
+              /FontBBox [0 0 600 700] /ItalicAngle 0 /Ascent 700 /Descent 0 \
+              /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>"
+                .to_vec(),
+            stream(&format!("/Length1 {}", font.len()), &font),
+        ];
+        if let Some(entries) = to_unicode {
+            let cmap = format!(
+                "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+                 /CMapName /Test def 1 begincodespacerange <00> <FF> endcodespacerange \
+                 {entries} endcmap CMapName currentdict /CMap defineresource pop end end"
+            );
+            objects.push(stream("", cmap.as_bytes()));
+        }
+        pdf(&objects)
+    }
+
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    #[test]
+    fn a_reused_subset_font_draws_new_text_in_itself() {
+        let bytes = subset_font_pdf("Total 1250");
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+
+        let font = page.reuse_font(&page.object(0).unwrap()).unwrap();
+        assert_eq!(font.text_width("Total 5120", 10.0).unwrap(), 60.0);
+        let object = document
+            .new_text("Total 5120", &font, 10.0, RED, (20.0, 20.0))
+            .unwrap();
+        drop(font);
+        // The new object keeps the font once the text that drew it is gone.
+        drop(page.remove_object(0).unwrap());
+        page.insert_object(0, object).unwrap();
+        page.generate_content().unwrap();
+        drop(page);
+
+        let saved = saved(&document);
+        assert_eq!(count(&saved, b"/FontFile2"), 1, "the font is not copied");
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
+        let page = edited.page(0).unwrap();
+        assert_eq!(page_text(&page), "Total 5120");
+        let object = page.object(0).unwrap();
+        // SAFETY: a text object on a loaded page.
+        let font = unsafe { crate::Font::from_text_object(object.handle()) }.unwrap();
+        // PDFium strips the subset tag.
+        assert_eq!(font.base_name().as_deref(), Some("Sub"));
+        // Named once in the font and once in its descriptor: no new font.
+        assert_eq!(count(&saved, b"ABCDEF+Sub"), 2);
+        assert!(font.is_embedded());
+        assert_eq!(font.font_type(), FontType::TrueType);
+        let origins = origins(&page);
+        for (index, origin) in origins.iter().enumerate() {
+            let x = 20.0 + 6.0 * index as f64;
+            assert!(close(origin.0, x) && close(origin.1, 20.0), "{index}");
+        }
+        // The first glyph is a red box from x 20.5 to 25.5, y 20 to 27.
+        let rgb = page.render(72.0).unwrap().to_rgb();
+        let pixel = |x: usize, y: usize| {
+            let at = ((100 - 1 - y) * 200 + x) * 3;
+            (rgb[at], rgb[at + 1], rgb[at + 2])
+        };
+        assert_eq!(pixel(23, 23), (255, 0, 0));
+        assert_eq!(pixel(23, 30), (255, 255, 255));
+    }
+
+    #[test]
+    fn a_reused_font_writes_only_characters_the_page_draws_in_it() {
+        let bytes = subset_font_pdf("Total 1250");
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let page = document.page(0).unwrap();
+        let font = page.reuse_font(&page.object(0).unwrap()).unwrap();
+
+        for (what, text) in [
+            ("a digit the page lacks", "1259"),
+            ("a letter the page lacks", "Totals"),
+            ("another case", "TOTAL"),
+            ("a WinAnsi letter the subset lacks", "é"),
+            ("a line break", "1\n2"),
+        ] {
+            assert!(font.text_width(text, 10.0).is_err(), "{what}");
+            assert!(
+                document
+                    .new_text(text, &font, 10.0, RED, (0.0, 0.0))
+                    .is_err(),
+                "{what}"
+            );
+        }
+        assert!(font.text_width("a lot 0521", 10.0).is_ok());
+    }
+
+    #[test]
+    fn a_ligature_or_ambiguous_code_is_not_reused() {
+        // `f` is drawn as a ligature read as "fi", and `x` and `y` both
+        // read as `z`.
+        let bytes = subset_font_pdf_mapped(
+            "fixy",
+            Some("3 beginbfchar <66> <00660069> <78> <007A> <79> <007A> endbfchar"),
+        );
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        assert_eq!(page_text(&page), "fiizz");
+        let font = page.reuse_font(&page.object(0).unwrap()).unwrap();
+
+        assert!(font.text_width("f", 10.0).is_err(), "half a ligature");
+        assert!(font.text_width("x", 10.0).is_err(), "reads as z");
+        // `i` has a code of its own; `z`, drawn with two, takes the lower.
+        let object = document
+            .new_text("iz", &font, 10.0, RED, (20.0, 20.0))
+            .unwrap();
+        drop(font);
+        page.insert_object(0, object).unwrap();
+        page.generate_content().unwrap();
+        drop(page);
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
+        let page = edited.page(0).unwrap();
+        let text = page.text().unwrap();
+        let object = page.object(0).unwrap();
+        let codes: Vec<(char, u32)> = text
+            .chars()
+            .filter(|ch| ch.text_object() == Some(object.handle()))
+            .map(|ch| (char::from_u32(ch.unicode()).unwrap(), ch.char_code()))
+            .collect();
+        assert_eq!(codes, [('i', 0x69), ('z', 0x78)]);
+    }
+
+    #[test]
+    fn a_reused_embedded_composite_font_round_trips() {
+        // A page drawing text in a Type0 font with a `ToUnicode` map, as
+        // `load_font` writes one.
+        let bytes = page_pdf(b"");
+        let library = Library::init();
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        let font = document
+            .load_font(&ttf(&['П', 'р', 'и', 'в', 'е', 'т', '7'], |_| 500))
+            .unwrap();
+        // The font has no space, so the words are drawn apart.
+        for (text, x) in [("Привет", 10.0), ("7", 50.0)] {
+            let object = document
+                .new_text(text, &font, 10.0, RED, (x, 60.0))
+                .unwrap();
+            page.insert_object(page.object_count(), object).unwrap();
+        }
+        drop(font);
+        page.generate_content().unwrap();
+        drop(page);
+        let source = saved(&document);
+
+        let document = library.load_document_from_bytes(&source, None).unwrap();
+        let mut page = document.page(0).unwrap();
+        let font = page.reuse_font(&page.object(0).unwrap()).unwrap();
+        assert!(
+            font.text_width("П", 10.0).is_ok(),
+            "drawn by another object"
+        );
+        let new_text = |text| document.new_text(text, &font, 10.0, RED, (10.0, 20.0));
+        assert!(new_text("тигр7").is_err(), "no `г` on the page");
+        let object = new_text("ветер7").unwrap();
+        drop(font);
+        page.insert_object(page.object_count(), object).unwrap();
+        page.generate_content().unwrap();
+        drop(page);
+
+        let saved = saved(&document);
+        let edited = library.load_document_from_bytes(&saved, None).unwrap();
+        let page = edited.page(0).unwrap();
+        let text = page.text().unwrap();
+        let object = page.object(2).unwrap();
+        let got: String = text
+            .chars()
+            .filter(|ch| ch.text_object() == Some(object.handle()))
+            .filter_map(|ch| char::from_u32(ch.unicode()))
+            .collect();
+        assert_eq!(got, "ветер7");
+        // SAFETY: a text object on a loaded page.
+        let font = unsafe { crate::Font::from_text_object(object.handle()) }.unwrap();
+        assert_eq!(font.font_type(), FontType::CidType2);
+        assert_eq!(count(&saved, b"/FontFile2"), 1, "the font is not copied");
+    }
+
+    #[test]
+    fn only_a_text_object_on_the_page_lends_its_font() {
+        let library = Library::init();
+        let bytes = subset_font_pdf("ab");
+        let document = library.load_document_from_bytes(&bytes, None).unwrap();
+        let other = library.load_document_from_bytes(&bytes, None).unwrap();
+        let page = document.page(0).unwrap();
+        let other_page = other.page(0).unwrap();
+        assert!(page.reuse_font(&page.object(0).unwrap()).is_ok());
+        assert!(page.reuse_font(&other_page.object(0).unwrap()).is_err());
+
+        let path = page_pdf(b"0 0 10 10 re f");
+        let document = library.load_document_from_bytes(&path, None).unwrap();
+        let page = document.page(0).unwrap();
+        assert!(page.reuse_font(&page.object(0).unwrap()).is_err(), "a path");
+
+        // A Type 3 font, whose text PDFium's content writer drops.
+        let type3 = pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+              /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_vec(),
+            stream("", b"BT /F1 10 Tf 20 50 Td (a) Tj ET"),
+            b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+              /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 6 0 R >> \
+              /Encoding << /Type /Encoding /Differences [97 /a] >> \
+              /FirstChar 97 /LastChar 97 /Widths [1000] >>"
+                .to_vec(),
+            stream("", b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"),
+        ]);
+        let document = library.load_document_from_bytes(&type3, None).unwrap();
+        let page = document.page(0).unwrap();
+        assert_eq!(page.object(0).unwrap().kind(), PageObjectKind::Text);
+        assert!(page.reuse_font(&page.object(0).unwrap()).is_err(), "Type 3");
     }
 }

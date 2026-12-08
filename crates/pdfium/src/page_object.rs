@@ -146,6 +146,11 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
         self.handle
     }
 
+    /// The page the object is on (null for an object on no page).
+    pub(crate) fn page(&self) -> pdfium_sys::FPDF_PAGE {
+        self.page
+    }
+
     /// An identity for this object that is stable while the page is loaded, so a
     /// caller can tell "the same form" apart from "a different form" across two
     /// visits without holding the object.
