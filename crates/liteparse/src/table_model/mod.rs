@@ -1523,33 +1523,54 @@ pub fn load_bytes(bytes: &[u8]) -> Result<&'static net::TableNet, String> {
     Ok(Box::leak(Box::new(net::TableNet::from_bytes(bytes)?)))
 }
 
-/// The model, loaded once from its path on first use.
+/// The model, loaded and cached per path on first use.
+///
+/// Invalid or unreadable paths return `None` without caching or poisoning
+/// subsequent calls with a valid model path.
 pub fn load(path: &std::path::Path) -> Option<&'static net::TableNet> {
-    static NET: std::sync::OnceLock<Option<net::TableNet>> = std::sync::OnceLock::new();
-    NET.get_or_init(|| {
-        // a package that ships LayoutNet as ONNX only (see models::installed_table_model); an
-        // older package's ONNX export has no header, but the `.bin` beside it does
-        let mut path = path.to_path_buf();
-        if path.extension().is_some_and(|e| e == "onnx") {
-            #[cfg(feature = "ocria-nano")]
-            if let Some(net) = net::TableNet::from_onnx(&path, path.parent()?) {
-                return Some(net);
-            }
-            path.set_extension("bin");
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, &'static net::TableNet>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(&net) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Some(net);
+    }
+
+    let net = load_from_path(path)?;
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let leaked = *guard.entry(key).or_insert_with(|| Box::leak(Box::new(net)));
+    Some(leaked)
+}
+
+fn load_from_path(path: &std::path::Path) -> Option<net::TableNet> {
+    // a package that ships LayoutNet as ONNX only (see models::installed_table_model); an
+    // older package's ONNX export has no header, but the `.bin` beside it does
+    let mut path = path.to_path_buf();
+    if path.extension().is_some_and(|e| e == "onnx") {
+        #[cfg(feature = "ocria-nano")]
+        if let Some(net) = net::TableNet::from_onnx(&path, path.parent()?) {
+            return Some(net);
         }
-        let bytes = std::fs::read(&path).ok()?;
-        #[allow(unused_mut)]
-        let mut net = net::TableNet::from_bytes(&bytes).ok()?;
-        // The ONNX export of the same model, shipped next to it in the model package, runs through
-        // ONNX Runtime: 1.4-2x faster than the Rust kernels on x86 Linux. Not on macOS, where the
-        // Rust path's matrix products go through Accelerate and beat ONNX Runtime (~1.6x).
-        #[cfg(all(feature = "ocria-nano", not(target_os = "macos")))]
-        if let Some(dir) = path.parent() {
-            net.attach_onnx(&path.with_extension("onnx"), dir);
-        }
-        Some(net)
-    })
-    .as_ref()
+        path.set_extension("bin");
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    #[allow(unused_mut)]
+    let mut net = net::TableNet::from_bytes(&bytes).ok()?;
+    // The ONNX export of the same model, shipped next to it in the model package, runs through
+    // ONNX Runtime: 1.4-2x faster than the Rust kernels on x86 Linux. Not on macOS, where the
+    // Rust path's matrix products go through Accelerate and beat ONNX Runtime (~1.6x).
+    #[cfg(all(feature = "ocria-nano", not(target_os = "macos")))]
+    if let Some(dir) = path.parent() {
+        net.attach_onnx(&path.with_extension("onnx"), dir);
+    }
+    Some(net)
 }
 
 #[cfg(test)]
@@ -1560,5 +1581,100 @@ mod faint_mask_tests {
     fn masked_token_keeps_its_length_and_reads_as_a_word() {
         assert_eq!(faint_mask("1"), "x");
         assert_eq!(faint_mask("€1"), "xx");
+    }
+}
+
+#[cfg(test)]
+mod load_cache_tests {
+    use super::*;
+
+    /// Build a minimal valid `TNET` weight payload (0 encoder layers, no image branch).
+    fn minimal_tnet_bytes() -> Vec<u8> {
+        let specs: [(&str, &[usize]); 10] = [
+            ("inp.0.weight", &[2, 2]),
+            ("inp.0.bias", &[2]),
+            ("inp.2.weight", &[2, 2]),
+            ("inp.2.bias", &[2]),
+            ("node.weight", &[2, 2]),
+            ("node.bias", &[2]),
+            ("qk.weight", &[16, 2]),
+            ("qk.bias", &[16]),
+            ("pair_geo.weight", &[4, 16]),
+            ("pair_geo.bias", &[4]),
+        ];
+        let mut offset = 0usize;
+        let mut tensors = Vec::new();
+        for (name, shape) in specs {
+            let n: usize = shape.iter().product();
+            tensors.push(serde_json::json!({
+                "name": name,
+                "shape": shape,
+                "offset": offset,
+            }));
+            offset += n;
+        }
+        let header = serde_json::json!({
+            "cfg": {
+                "d": 2,
+                "layers": 0,
+                "heads": 1,
+                "pair_d": 2,
+                "stack_feats": false,
+                "rule_feats": false,
+            },
+            "feat_dim": 4,
+            "tensors": tensors,
+        });
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + offset * 4);
+        out.extend_from_slice(b"TNET");
+        out.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.resize(out.len() + offset * 4, 0u8);
+        out
+    }
+
+    #[test]
+    fn invalid_path_does_not_poison_valid_load() {
+        let unique = format!(
+            "liteparse_table_model_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_a = dir.join("a.bin");
+        let model_b = dir.join("b.bin");
+        let bytes = minimal_tnet_bytes();
+        std::fs::write(&model_a, &bytes).unwrap();
+        std::fs::write(&model_b, &bytes).unwrap();
+
+        // Invalid / empty paths return None without poisoning subsequent loads.
+        assert!(load(std::path::Path::new("")).is_none());
+        assert!(load(std::path::Path::new("/dev/null")).is_none());
+        assert!(load(&dir.join("missing.bin")).is_none());
+
+        // A valid path loads cleanly even after failed loads.
+        let a1 = load(&model_a).expect("valid model_a should load after /dev/null");
+        let a2 = load(&model_a).expect("cached model_a should reload from cache");
+        assert!(
+            std::ptr::eq(a1, a2),
+            "same path should return the same cached instance"
+        );
+
+        // Invalid paths still return None after a valid model is cached.
+        assert!(load(std::path::Path::new("/dev/null")).is_none());
+
+        // Distinct valid paths cache independently.
+        let b1 = load(&model_b).expect("distinct valid model_b should load");
+        assert!(
+            !std::ptr::eq(a1, b1),
+            "distinct paths should have independent cache entries"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
