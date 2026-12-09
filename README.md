@@ -33,7 +33,7 @@ hard stuff so your models see clean, structured data and markdown.
 - **Fast Text Parsing**: Spatial text parsing using PDFium, ~2-5ms per page
 - **Flexible OCR System**:
   - **Built-in**: Tesseract (zero setup, bundled with the library)
-  - **OCRia-nano-1 (opt-in)**: LiteParse's own CPU models (8.1M parameters): line detector, script router, four recognizers and LayoutNet, a learned table and layout model. `lit models pull ocria-nano` once, then it is the OCR backend ([details](#optional-ocria-nano-1-liteparses-own-models))
+  - **OCRia-nano (opt-in)**: LiteParse's own CPU models (line detector, script router, four `h=48` recognizers, and multimodal LayoutNet with axial table attention). `lit models pull ocria-nano` once, then it is the OCR backend ([details](#optional-ocria-nano-liteparses-own-models))
   - **HTTP Servers**: Plug in any OCR server (EasyOCR, PaddleOCR, custom)
   - **Standard API**: Simple, well-defined OCR API specification
 - **Complexity Detection**: Cheaply check whether a document needs OCR or heavier parsing — route, reject, or estimate cost before a full parse
@@ -118,23 +118,28 @@ flowchart LR
 
 ## Benchmarks
 
-### With OCRia-nano-1
+### With OCRia-nano
 
-With its optional models (`lit models pull ocria-nano`), LiteParse runs a full OCR and table/layout
-pipeline on CPU on pages that need it. 
+With its optional models (`lit models pull ocria-nano`), LiteParse runs a full OCR and multimodal
+table/layout pipeline on CPU on pages that need it.
 
-The following numbers are from the [OCRia-nano-1 technical report](https://arxiv.org/abs/2611.38018):
+| System (CPU) | OmniParseBench 1.7 | ParseBench-2 (13/13) | ParseBench-1 | olmOCR-bench |
+|---|---:|---:|---:|---:|
+| **LiteParse + OCRia-nano v1.5** | **79.43** | **62.64** | **55.75** | 64.1* |
+| Indra 1.2.0 | 78.74 | 58.73 | 48.37 | **67.1** |
+| LiteParse + OCRia-nano v1.0 | 74.80 | 59.20 | 52.72 | 60.9 |
+| Indra 1.1.2 | 70.90 | 55.10 | 42.60 | 60.8 |
+| Marker 2.2.0 (fast) | 69.80 | 52.50 | 40.40 | 60.8 |
+| LiteParse (Tesseract, default) | 42.30 | 48.70 | 40.50 | 45.7 |
 
-| System (CPU) | ParseBench-2 | OmniParseBench | ParseBench-1 | olmOCR-bench | BHL CER ↓ | pages/s |
-|---|---:|---:|---:|---:|---:|---:|
-| **LiteParse + OCRia-nano-1** | **59.2** | **74.8** | **52.7** | **60.9** | **0.048** | 27.8 |
-| Indra 1.1.2 | 55.1 | 70.9 | 42.6 | 60.8 | 0.062 | **29.6** |
-| Marker 2.2.0 (fast) | 52.5 | 69.8 | 40.4 | 60.8 | 0.067 | 24.7 |
-| LiteParse (Tesseract, default) | 48.7 | 42.3 | 40.5 | 45.7 | 0.275 | 14.2 |
+*\*OCRia-nano v1.5 does not yet include a scanned-math LaTeX recognizer (`old_scans_math` = `0.0%` vs Indra 1.2.0 `29.0%`); across the other 7/8 olmOCR-bench categories, OCRia-nano v1.5 leads Indra 1.2.0 (`73.2%` vs `72.6%`).*
 
-ParseBench-2 v2.07 with the official `parse-bench` scorer (`parse-bench run liteparse_ocria_nano`),
-OmniParseBench v1.7, ParseBench-1 and olmOCR-bench with their own harnesses, BHL IMPACT character error
-rate. Throughput: 300 random ParseBench pages on a 16-vCPU container, one worker per core.
+ParseBench-2 with the official `parse-bench` scorer (`parse-bench run liteparse_ocria_nano`),
+OmniParseBench v1.7.0, and olmOCR-bench with their own harnesses. On Modal CPU (`exa_bench_500`,
+500 mixed PDFs with `--with-tiling`), OCRia-nano v1.5 reaches **16.95 pages/s** on 8 vCPU (`$8.28 / 1M pages`)
+and **20.63 pages/s** on 32 vCPU, or **$7.33 / 1M pages** on 2 vCPU / 4 GiB (`4.78 pages/s`).
+See [`examples/modal_service/`](examples/modal_service/README.md) for a ready-to-deploy Modal service
+and the [OCRia-nano v1.0 technical report](https://arxiv.org/abs/2611.38018) for earlier baselines.
 
 ### Without ML models
 
@@ -588,6 +593,8 @@ Options:
   -h, --help                   Print help
 ```
 
+> **Multi-process scaling (`ocria-nano`)**: When running multiple `lit` processes in parallel on one host/container, set `ORT_INTRA_OP_NUM_THREADS=1` (with `--num-workers 1`) to avoid ONNX Runtime thread oversubscription across processes. For a single `lit` process, leave it unset so ORT uses all cores.
+
 #### Screenshot Command
 
 ```
@@ -644,14 +651,16 @@ Or pass the path directly:
 lit parse document.pdf --tessdata-path /path/to/tessdata
 ```
 
-### Optional: OCRia-nano-1 (LiteParse's own models)
+### Optional: OCRia-nano (LiteParse's own models)
 
-OCRia-nano-1 is LiteParse's own model package: a text-line detector, a script router, four
-recognizers (Latin, CJK, right-to-left, and a world-script model covering about 17 more scripts) and
-LayoutNet, a learned table and layout model. Everything runs in-process on CPU through ONNX Runtime,
-which is downloaded with the models. It is opt-in, the models are not bundled and are licensed
-separately from LiteParse. See the [OCRia-nano-1 guide](https://developers.llamaindex.ai/liteparse/guides/ocria-nano/?utm_source=github&utm_medium=liteparse)
-in the docs, and the [model card on Hugging Face](https://huggingface.co/llamaindex/OCRia-nano-1).
+OCRia-nano is LiteParse's own versioned model package (`v1.5.0`): a text-line detector, a script router, four
+`h=48` recognizers (Latin/Cyrillic with dual `int8`/`uint8` weights, CJK, right-to-left, and a world-script
+model covering ~17 more scripts) and a multimodal LayoutNet (`HGNetV2-b0` + token transformer + axial table
+grid head). Everything runs in-process on CPU through ONNX Runtime, which is downloaded with the models.
+It is opt-in, the models are not bundled and are licensed separately from LiteParse. See the
+[OCRia-nano guide](https://developers.llamaindex.ai/liteparse/guides/ocria-nano/?utm_source=github&utm_medium=liteparse)
+in the docs, the [model card on Hugging Face](https://huggingface.co/llamaindex/OCRia-nano), and the
+[Modal CPU serving example](examples/modal_service/README.md).
 
 ```bash
 lit models pull ocria-nano     # once: models + ONNX Runtime, checked against pinned sha256 (60-75 MB)
@@ -732,6 +741,14 @@ choco install libreoffice-fresh
 >
 > As of [v2.8.0](https://github.com/run-llama/liteparse/releases/tag/crates-v2.8.0), `imagemagick` is no longer required to convert images to PDF. Conversion is natively
 > handled by the rust code.
+
+## Preserving Native Punctuation
+
+Native PDF text normally folds typographic quotes and dashes to ASCII. Set
+`normalizePunctuation: false` in Node.js/WASM or `normalize_punctuation=False`
+in Python (`normalize_punctuation: false` in Rust) to retain those characters
+in text, text items, and word boxes. The default remains `true`. This option
+does not change OCR output or the filtering of decorative dot leaders/bullets.
 
 ## Environment Variables
 

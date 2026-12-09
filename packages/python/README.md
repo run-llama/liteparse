@@ -147,7 +147,7 @@ unless `dpi` is set, and `ocr_language` is ignored (it detects each line's scrip
 separately from LiteParse (see the `LICENSE` installed with them).
 
 See the [OCRia-nano-1 guide](https://developers.llamaindex.ai/liteparse/guides/ocria-nano/) and the
-[model card](https://huggingface.co/llamaindex/OCRia-nano-1).
+[model card](https://huggingface.co/llamaindex/OCRia-nano).
 
 ## Parsing from Bytes
 

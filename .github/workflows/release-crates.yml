@@ -123,7 +123,7 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install tesseract leptonica
+        run: brew install tesseract
 
       - name: Force Ninja generator (Windows)
         if: runner.os == 'Windows'

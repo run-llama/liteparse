@@ -347,6 +347,7 @@ impl LiteParse {
                 extract_structure_tree: self.config.extract_structure_tree,
                 split_scripts: self.style_runs(),
                 keep_clipped_text: self.config.keep_clipped_text,
+                preserve_punctuation: !self.config.normalize_punctuation,
             },
         }
     }
@@ -537,6 +538,7 @@ impl LiteParse {
                     output: stages::ExtractionOutputOptions {
                         continue_on_page_error: self.config.continue_on_page_error,
                         keep_clipped_text: self.config.keep_clipped_text,
+                        preserve_punctuation: !self.config.normalize_punctuation,
                         ..Default::default()
                     },
                 },
@@ -951,7 +953,7 @@ impl LiteParse {
                             // Final pages are rotated back after layout; give the
                             // callback the same output frame without touching the
                             // stored (still upright) preview.
-                            if preview.ocr_deskew.is_some() {
+                            if preview.ocr_deskew.is_some() || preview.auto_upright_turns != 0 {
                                 let mut shown = [preview.clone()];
                                 stages::rotate_back_ocr_deskew(&mut shown);
                                 callback(&shown[0])?;
@@ -1544,6 +1546,7 @@ mod tests {
     fn page_with_text_metadata() -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,
@@ -1927,6 +1930,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }];
         let mut full_text = pages[0].markdown.clone();
         let images = vec![
