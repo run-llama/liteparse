@@ -232,10 +232,16 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
+      # by name: a pattern matching one artifact (a push to main builds only head) unpacks into bin/ itself
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: lit-*
-          path: bin
+          name: lit-head
+          path: bin/lit-head
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: lit-base
+          path: bin/lit-base
 
       # harness + dataset from the data job, keyed on the runner script (it holds the pins)
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -320,10 +326,16 @@ jobs:
           ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
 
+      # by name: a pattern matching one artifact (a push to main builds only head) unpacks into bin/ itself
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: lit-*
-          path: bin
+          name: lit-head
+          path: bin/lit-head
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: lit-base
+          path: bin/lit-base
 
       # the data job's dataset caches: latency needs the documents only, no harness
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
