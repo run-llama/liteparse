@@ -51,14 +51,8 @@ pub struct Recognizer {
 }
 
 impl Recognizer {
-    pub fn new(
-        pool: SessionPool,
-        chars: Vec<String>,
-        visual_rtl: bool,
-    ) -> Result<Self, OcriaError> {
-        Self::with_config(pool, chars, visual_rtl, H, 1.0)
-    }
-
+    /// `input_h` and `xscale` come from the model's `rec_<group>.meta.json` (`rec_meta`): a
+    /// recognizer run at a height it was not exported for fails in tract's shape solver.
     pub fn with_config(
         pool: SessionPool,
         chars: Vec<String>,

@@ -10,7 +10,7 @@
  */
 
 import { Miniflare } from "miniflare";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,7 +24,10 @@ if (!modelDir) {
   console.log("SKIP: set OCRIA_MODELS to an ocria-nano model directory");
   process.exit(0);
 }
-const MODEL_FILES = ["det.onnx", "det.meta.json", "router.onnx", "rec_latin.onnx", "rec_latin.charset.json", "tablenet.bin"];
+// rec_latin.meta.json carries the recognizer's input height; it and tablenet.bin are optional.
+const MODEL_FILES = [
+  "det.onnx", "det.meta.json", "router.onnx", "rec_latin.onnx", "rec_latin.charset.json", "rec_latin.meta.json", "tablenet.bin",
+].filter((f) => existsSync(resolve(modelDir, f)));
 
 // Build a self-contained worker script.
 // The generated glue exports an async `init()` that fetches the .wasm via URL.
@@ -43,7 +46,7 @@ ${MODEL_FILES.map((f, i) => `import m${i} from "${f}";`).join("\n")}
 ${glueSource}
 
 const files = { ${MODEL_FILES.map((f, i) => `"${f}": m${i}`).join(", ")} };
-const u8 = (f) => new Uint8Array(files[f]);
+const u8 = (f) => (files[f] ? new Uint8Array(files[f]) : undefined);
 let ocria;
 
 export default {
@@ -53,7 +56,7 @@ export default {
       const t0 = Date.now();
       ocria ??= OcriaNano.load({
         det: u8("det.onnx"), detMeta: u8("det.meta.json"), router: u8("router.onnx"),
-        recLatin: { onnx: u8("rec_latin.onnx"), charset: u8("rec_latin.charset.json") },
+        recLatin: { onnx: u8("rec_latin.onnx"), charset: u8("rec_latin.charset.json"), meta: u8("rec_latin.meta.json") },
         tablenet: u8("tablenet.bin"),
       });
       const t1 = Date.now();

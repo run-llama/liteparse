@@ -296,24 +296,27 @@ fn recognizer(dir: &Path, group: &str) -> Result<Recognizer, OcriaError> {
             .map_err(|e| OcriaError::Model(format!("{}: {e}", charset.display())))?,
     )
     .map_err(|e| OcriaError::Model(format!("{}: {e}", charset.display())))?;
-    let meta = dir.join(format!("rec_{group}.meta.json"));
-    let meta_json = std::fs::read(&meta)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-    let visual_rtl = meta_json
-        .as_ref()
+    let meta = std::fs::read(dir.join(format!("rec_{group}.meta.json"))).ok();
+    let (visual_rtl, input_h, xscale) = rec_meta(meta.as_deref());
+    Recognizer::with_config(pool(model)?, chars, visual_rtl, input_h, xscale)
+}
+
+/// A recognizer's `rec_<group>.meta.json` settings: (visual RTL order, input height, width
+/// scale). A missing or unreadable file means the defaults (`false`, [`rec::H`], `1.0`).
+fn rec_meta(meta: Option<&[u8]>) -> (bool, usize, f64) {
+    let v = meta.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+    let v = v.as_ref();
+    let visual_rtl = v
         .and_then(|v| v.get("visual_rtl").and_then(|x| x.as_bool()))
         .unwrap_or(false);
-    let input_h = meta_json
-        .as_ref()
+    let input_h = v
         .and_then(|v| v.get("input_h").and_then(|x| x.as_u64()))
         .map(|h| h as usize)
         .unwrap_or(rec::H);
-    let xscale = meta_json
-        .as_ref()
+    let xscale = v
         .and_then(|v| v.get("xscale").and_then(|x| x.as_f64()))
         .unwrap_or(1.0);
-    Recognizer::with_config(pool(model)?, chars, visual_rtl, input_h, xscale)
+    (visual_rtl, input_h, xscale)
 }
 
 impl OcriaEngine {
@@ -352,13 +355,14 @@ impl OcriaEngine {
         let rec = |r: &RecModel| -> Result<Recognizer, OcriaError> {
             let chars: Vec<String> = serde_json::from_slice(&r.charset)
                 .map_err(|e| OcriaError::Model(format!("recognizer charset: {e}")))?;
-            let visual_rtl = r
-                .meta
-                .as_deref()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-                .and_then(|v| v.get("visual_rtl").and_then(|x| x.as_bool()))
-                .unwrap_or(false);
-            Recognizer::new(SessionPool::from_bytes(&r.onnx)?, chars, visual_rtl)
+            let (visual_rtl, input_h, xscale) = rec_meta(r.meta.as_deref());
+            Recognizer::with_config(
+                SessionPool::from_bytes(&r.onnx)?,
+                chars,
+                visual_rtl,
+                input_h,
+                xscale,
+            )
         };
         let latin = Arc::new(rec(&m.latin)?);
         let other = |r: &Option<RecModel>| -> Result<Arc<Recognizer>, OcriaError> {
