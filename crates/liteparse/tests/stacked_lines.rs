@@ -143,3 +143,72 @@ async fn tall_glyph_does_not_drop_adjacent_line() {
         assert!(got.contains(want), "missing {want:?} in {got:?}");
     }
 }
+
+/// Issue #711: when font Ascent - Descent exceeds the line spacing so line
+/// boxes overlap vertically, a short first word of a line sitting under the
+/// previous line's indent must stay on its own line instead of jumping onto
+/// the indented line above.
+#[tokio::test]
+async fn overlapping_tall_font_metrics_keep_short_first_word_on_own_line() {
+    let widths = vec!["500"; 95].join(" ");
+    let tall_font = [
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /TallSerif /FirstChar 32 /LastChar 126 /Widths [{widths}] /FontDescriptor 7 0 R /Encoding /WinAnsiEncoding >>"
+        ),
+        "<< /Type /FontDescriptor /FontName /TallSerif /Flags 34 /FontBBox [-190 -700 1501 1002] /Ascent 1002 /Descent -700 /CapHeight 689 /XHeight 421 /ItalicAngle 0 /StemV 72 >>".to_string(),
+    ];
+    let content = [
+        "BT /F2 1 Tf 12 0 0 12 75.507 361.7166 Tm (The people here can be very dense sometimes, I find.) Tj ET",
+        "BT /F2 1 Tf 12 0 0 12 64.1685 345.7166 Tm (So for the sake of it, why would I sit at this desk) Tj ET",
+    ]
+    .join("\n");
+    let refs: Vec<&str> = tall_font.iter().map(String::as_str).collect();
+    let parser = LiteParse::new(LiteParseConfig {
+        ocr_enabled: false,
+        quiet: true,
+        ..LiteParseConfig::default()
+    });
+    let result = parser
+        .parse_input(PdfInput::Bytes(pdf(&content, &refs)))
+        .await
+        .unwrap();
+    let page = &result.pages[0];
+    let text_lines: Vec<&str> = page
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        text_lines,
+        [
+            "The people here can be very dense sometimes, I find.",
+            "So for the sake of it, why would I sit at this desk",
+        ],
+        "got page.text:\n{}",
+        page.text
+    );
+    assert_eq!(page.text_items[0].text, "The");
+
+    // Single-word second line under the indent exercises the post-grouping
+    // overlap-merge pass as well.
+    let short_line_content = [
+        "BT /F2 1 Tf 12 0 0 12 75.507 361.7166 Tm (The people here can be very dense sometimes, I find.) Tj ET",
+        "BT /F2 1 Tf 12 0 0 12 64.1685 345.7166 Tm (So) Tj ET",
+    ]
+    .join("\n");
+    let short_result = parser
+        .parse_input(PdfInput::Bytes(pdf(&short_line_content, &refs)))
+        .await
+        .unwrap();
+    let short_lines: Vec<&str> = short_result.pages[0]
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        short_lines,
+        ["The people here can be very dense sometimes, I find.", "So"]
+    );
+}
