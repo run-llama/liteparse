@@ -1860,13 +1860,17 @@ fn merge_ocr_outcomes(
                 poly_h.filter(|h| *h > 0.0).map_or(ocr_h, |h| h.min(ocr_h))
             };
 
+            let confidence = Some((r.confidence * 1000.0).round() / 1000.0);
             let words = if emit_word_boxes {
+                // Each word carries its result's confidence: when the projection joins items,
+                // the joined item keeps its first word's, and the words keep their own.
                 let word = |text: &str, (x, y, width, height): (f32, f32, f32, f32)| WordBox {
                     text: text.to_string(),
                     x,
                     y,
                     width,
                     height,
+                    confidence,
                 };
                 // Engine boxes move by their centres so the rotate-back after layout restores
                 // each one. A count mismatch after cleaning keeps the line's own box.
@@ -1892,7 +1896,7 @@ fn merge_ocr_outcomes(
                 rotation,
                 font_name: Some("OCR".to_string()),
                 font_size: Some(font_size_hint),
-                confidence: Some((r.confidence * 1000.0).round() / 1000.0),
+                confidence,
                 words,
                 ocr_faint: r.faint,
                 ..Default::default()
@@ -4665,6 +4669,79 @@ mod tests {
             merged(line("| 1 9999999", bordered)),
             vec![("1 9999999".to_string(), 5.0, 10.0, 95.0, 5.0)]
         );
+    }
+
+    /// Measured words of a line-level result take the line's confidence, as
+    /// does the one box a line keeps when its words do not pair.
+    #[test]
+    fn test_measured_ocr_words_take_the_line_confidence() {
+        let line = |words: Vec<OcrWord>| OcrResult {
+            text: "Invoice total".into(),
+            bbox: [10.0, 20.0, 100.0, 30.0],
+            confidence: 0.87654,
+            polygon: None,
+            rotation: None,
+            words,
+            faint: false,
+        };
+        let confidences = |result: OcrResult| {
+            let page = merge_ocr_page(vec![result], 72.0);
+            let item = &page.text_items[0];
+            assert_eq!(item.confidence, Some(0.877));
+            item.words.iter().map(|w| w.confidence).collect::<Vec<_>>()
+        };
+        let measured = vec![
+            ocr_word("Invoice", [11.0, 21.0, 60.0, 29.0]),
+            ocr_word("total", [70.0, 21.0, 99.0, 29.0]),
+        ];
+        assert_eq!(confidences(line(measured)), vec![Some(0.877); 2]);
+        assert_eq!(confidences(line(Vec::new())), vec![Some(0.877)]);
+    }
+
+    /// The projection joins one-word OCR items that touch on a line into one
+    /// item. Each word box keeps the confidence of the result it was read
+    /// from, so a weak reading inside the line stays visible; the item keeps
+    /// the first word's confidence, as before.
+    #[test]
+    fn test_joined_ocr_item_keeps_each_word_confidence() {
+        let word = |text: &str, x1: f32, x2: f32, confidence: f32| OcrResult {
+            text: text.into(),
+            bbox: [x1, 20.0, x2, 30.0],
+            confidence,
+            polygon: None,
+            rotation: None,
+            words: Vec::new(),
+            faint: false,
+        };
+        let page = merge_ocr_page(
+            vec![
+                word("Total", 10.0, 60.0, 0.958),
+                word("243", 64.0, 94.0, 0.412),
+                word("EUR", 98.0, 128.0, 0.871),
+            ],
+            72.0,
+        );
+        let parsed = crate::projection::project_pages_to_grid(vec![page]);
+        let item = parsed[0]
+            .text_items
+            .iter()
+            .find(|item| item.text == "Total 243 EUR")
+            .expect("joined OCR item");
+
+        let words: Vec<(&str, Option<f32>)> = item
+            .words
+            .iter()
+            .map(|w| (w.text.as_str(), w.confidence))
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                ("Total", Some(0.958)),
+                ("243", Some(0.412)),
+                ("EUR", Some(0.871)),
+            ]
+        );
+        assert_eq!(item.confidence, Some(0.958));
     }
 
     /// A scan fed sideways is turned upright as a whole page; each measured
