@@ -2403,6 +2403,8 @@ mod tests {
             cls: Vec::new(),
             n_cls: 0,
             n_pair: 4,
+            order: Vec::new(),
+            x: Vec::new(),
         };
         let idx: Vec<usize> = (0..n).collect();
         decode_grid(&units, &idx, &l, &DecodeOptions::default())

@@ -274,6 +274,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }
     }
 

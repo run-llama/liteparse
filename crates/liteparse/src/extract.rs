@@ -220,6 +220,60 @@ struct PageExtraction {
     flattened_form_widgets: bool,
 }
 
+/// If >= 70% of the page's non-whitespace native glyphs share one non-zero
+/// visual quarter-turn rotation (90°, 180°, or 270°), return the CW quarter
+/// turns (1, 2, or 3) needed to bring the page upright.
+fn detect_native_page_rotation(page: &pdfium::Page) -> u8 {
+    let page_rotation = page.rotation();
+    // Only auto-upright pages that actually carry a non-zero PDF /Rotate;
+    // portrait pages (/Rotate 0) with a sideways landscape table are handled
+    // downstream without rotating the whole page.
+    if page_rotation == 0 {
+        return 0;
+    }
+    let Ok(text_page) = page.text() else {
+        return 0;
+    };
+    let count = text_page.char_count();
+    if count < 20 {
+        return 0;
+    }
+    let mut chars = [0usize; 4];
+    let mut total = 0usize;
+    for i in 0..count {
+        let ch = text_page.char_at_unchecked(i);
+        let u = ch.unicode();
+        if u <= 0x20 || char::from_u32(u).is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let angle = ch.angle();
+        if angle < 0.0 {
+            continue;
+        }
+        let visual = if ch.font_size() < 0.0 {
+            angle + std::f32::consts::PI
+        } else {
+            angle
+        };
+        let deg = adjust_angle_for_rotation(visual, page_rotation).to_degrees();
+        let q = ((deg.rem_euclid(360.0) / 90.0).round() as usize) % 4;
+        chars[q] += 1;
+        total += 1;
+        if total >= 400 {
+            break;
+        }
+    }
+    if total < 20 {
+        return 0;
+    }
+    let (q, &top) = chars.iter().enumerate().max_by_key(|&(_, c)| *c).unwrap();
+    if q != 0 && (top as f32) >= (total as f32) * 0.7 {
+        ((4 - q) % 4) as u8
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_single_page(
     document: &Document,
@@ -234,7 +288,14 @@ fn extract_single_page(
     let mut images = Vec::new();
     let mut image_error_count = 0u32;
     let mut flattened_form_widgets = false;
-    let page = document.page(page_index)?;
+    let mut page = document.page(page_index)?;
+    let auto_upright_turns = detect_native_page_rotation(&page);
+    if auto_upright_turns != 0 {
+        let new_rot = (page.rotation() + auto_upright_turns as i32).rem_euclid(4);
+        page.set_rotation(new_rot);
+        drop(page);
+        page = document.page(page_index)?;
+    }
     let raw_page_width = page.width();
     let raw_page_height = page.height();
     let view_box = page.view_box().unwrap_or(RectF {
@@ -416,6 +477,7 @@ fn extract_single_page(
     Ok(PageExtraction {
         page: LitePage {
             ocr_deskew: None,
+            auto_upright_turns,
             page_number: page_number as usize,
             page_label: document.page_label(page_index),
             page_width,
@@ -522,6 +584,8 @@ pub struct ExtractionOutputOptions {
     pub split_scripts: bool,
     /// Keep native text hidden by rectangular clips (e.g. overflow in a fixed-height cell).
     pub keep_clipped_text: bool,
+    /// Keep native typographic quotes and dashes instead of folding them to ASCII.
+    pub preserve_punctuation: bool,
 }
 
 fn non_empty(value: &Option<String>) -> Option<String> {
@@ -1764,13 +1828,19 @@ pub(crate) fn is_combining_mark(c: char) -> bool {
 /// Fold typographic punctuation to its ASCII equivalent so extracted text
 /// matches plain-ASCII transcriptions: curly quotes → `'`/`"`, the dash family
 /// (en/em/figure/non-breaking/minus) → `-`. Applied to every decoded character
-/// at extraction time so all output formats are consistent.
-fn normalize_punct(c: char) -> char {
+/// at extraction time so all output formats are consistent. `keep_typographic`
+/// (the `normalize_punctuation: false` opt-out) skips the quote/dash folding;
+/// math alphanumerics are always folded.
+fn normalize_punct(c: char, keep_typographic: bool) -> char {
     match c {
-        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => '\'',
-        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => '"',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' if !keep_typographic => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' if !keep_typographic => '"',
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-        | '\u{2212}' => '-',
+        | '\u{2212}'
+            if !keep_typographic =>
+        {
+            '-'
+        }
         '\u{1D400}'..='\u{1D7FF}' => fold_math_alphanumeric(c),
         _ => c,
     }
@@ -2176,6 +2246,8 @@ fn extract_page_text_items_pass(
     );
 
     let (tracking_spaces, tracking) = tracking_generated_spaces(text_page, char_count);
+    // Built on the first unmapped composite-font glyph; most pages never need it.
+    let mut unicode_coded_fonts: Option<std::collections::HashSet<usize>> = None;
     for i in 0..char_count {
         let ch = text_page.char_at_unchecked(i);
         let cv = CharView {
@@ -2231,6 +2303,29 @@ fn extract_page_text_items_pass(
         let (c, ligature_tail): (char, &str) = if let Some(s) = decoded {
             let mut it = s.chars();
             (it.next().unwrap(), it.as_str())
+        } else if unicode >= 0x20
+            && !is_generated
+            && cv.has_unicode_map_error()
+            && obj_meta
+                .meta_for(&ch, cv.text_object())
+                .font
+                .as_ref()
+                .is_some_and(|f| {
+                    is_composite_font(f.font_type())
+                        && !unicode_coded_fonts
+                            .get_or_insert_with(|| {
+                                unicode_coded_composite_fonts(text_page, char_count)
+                            })
+                            .contains(&(f.handle() as usize))
+                })
+        {
+            // A composite (CID) font glyph with no Unicode mapping: PDFium passes
+            // the raw CID through as the code point, which reads as a real letter
+            // of whatever script that number lands in (Identity-H subscripts come
+            // out as Oriya/Tamil, #727). Emit U+FFFD instead so the loss stays
+            // visible, as other extractors do. Fonts whose codes are Unicode
+            // (Tesseract's GlyphLessFont) keep the raw code: it is the right text.
+            ('\u{FFFD}', "")
         } else {
             match unicode {
                 0x01 => (' ', ""), // SOH → space: buggy subset fonts (e.g. some
@@ -2267,7 +2362,7 @@ fn extract_page_text_items_pass(
                 },
             }
         };
-        let c = normalize_punct(c);
+        let c = normalize_punct(c, output_options.preserve_punctuation);
         let (c, ligature_tail) = if ligature_tail.is_empty()
             && decoded.is_none()
             && misdecoded_ti_ligature(text_page, i, char_count, c, &cv)
@@ -2838,7 +2933,9 @@ fn page_math_spans(
                     })
             })
         });
-        let text = if let Some(c) = named.or_else(|| {
+        let text = if crate::tex_math::always_use_char_code(&font_name) {
+            RawText::Code(cv.char_code())
+        } else if let Some(c) = named.or_else(|| {
             glyph_decoder
                 .decode(&cv, unicode)
                 .and_then(|d| d.chars().next())
@@ -3441,6 +3538,59 @@ fn median_f32(values: &[f32]) -> Option<f32> {
     } else {
         Some(v[mid])
     }
+}
+
+/// Type0 fonts and their CID descendants: their character codes are CIDs
+/// (glyph ids under Identity-H), which carry no Unicode meaning on their own.
+fn is_composite_font(font_type: FontType) -> bool {
+    matches!(
+        font_type,
+        FontType::Type0 | FontType::CidType0 | FontType::CidType2
+    )
+}
+
+/// Composite fonts on the page (by `FPDF_FONT` handle) whose character codes
+/// are Unicode: nearly every glyph PDFium did map has `unicode == char_code`.
+/// Tesseract's GlyphLessFont (the invisible text layer of OCR'd scans) is the
+/// common case: its identity ToUnicode range still leaves some glyphs (curly
+/// quotes, dashes, minus) flagged as unmapped, yet their raw codes are correct.
+fn unicode_coded_composite_fonts(
+    text_page: &TextPage,
+    char_count: i32,
+) -> std::collections::HashSet<usize> {
+    // font handle -> (mapped glyphs, mapped glyphs with unicode == char_code)
+    let mut tally: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut last_obj = None;
+    let mut last_font = None;
+    for i in 0..char_count {
+        let ch = text_page.char_at_unchecked(i);
+        if ch.is_generated() || ch.has_unicode_map_error() {
+            continue;
+        }
+        let unicode = ch.unicode();
+        if unicode <= 0x20 {
+            continue;
+        }
+        let obj = ch.text_object();
+        if obj != last_obj {
+            last_obj = obj;
+            last_font = obj
+                .and_then(|o| unsafe { Font::from_text_object(o) })
+                .filter(|f| is_composite_font(f.font_type()))
+                .map(|f| f.handle() as usize);
+        }
+        if let Some(font) = last_font {
+            let (mapped, same) = tally.entry(font).or_default();
+            *mapped += 1;
+            *same += (unicode == ch.char_code()) as usize;
+        }
+    }
+    tally
+        .into_iter()
+        .filter(|&(_, (mapped, same))| mapped >= 3 && same * 10 >= mapped * 9)
+        .map(|(font, _)| font)
+        .collect()
 }
 
 /// Check if a font is "buggy" based on its name and type.
@@ -4629,7 +4779,19 @@ impl SegmentBuilder {
             return 5.0;
         }
         if self.text_width > 0.0 {
-            self.text_width / self.char_count as f32
+            // `text_width` is summed from `font.glyph_width(..., self.font_size)`, which is in
+            // unscaled text-space units when the font size is baked into Tm/CTM (`Tf ≈ 1.0`).
+            // Scale to viewport points using the rendered em height when it is materially larger
+            // than `font_size`, matching the viewport-space `gap` comparisons.
+            let raw = self.text_width / self.char_count as f32;
+            let em_h = self
+                .last_char_loose_height
+                .max((self.vp_bottom - self.vp_top).abs());
+            if self.font_size > 0.0 && self.font_size <= 2.5 && em_h > self.font_size * 2.5 {
+                raw * (em_h / self.font_size)
+            } else {
+                raw
+            }
         } else {
             (self.vp_right - self.vp_left) / self.char_count as f32
         }
@@ -4982,6 +5144,62 @@ impl SegmentBuilder {
         if self.extract_text_metadata {
             self.char_codes.append(&mut self.pending_space_char_codes);
         }
+        // Visual-order RTL PDFs emit Hebrew/Arabic glyphs left-to-right (increasing x)
+        // within a word/run. Logical RTL always advances right-to-left (decreasing x).
+        // When every RTL letter pair in a pure-RTL segment strictly increases in x,
+        // reverse grapheme clusters (keeping combining marks attached to their base).
+        if self.dir_rtl == Some(true)
+            && self.rtl_spans.len() >= 2
+            && !self
+                .text
+                .chars()
+                .any(|c| c.is_alphabetic() && !is_rtl_char(c))
+        {
+            let mut ltr_steps = 0usize;
+            let mut rtl_steps = 0usize;
+            for w in self.rtl_spans.windows(2) {
+                let cx0 = 0.5 * (w[0].1 + w[0].2);
+                let cx1 = 0.5 * (w[1].1 + w[1].2);
+                if cx1 > cx0 + 0.5 {
+                    ltr_steps += 1;
+                } else if cx1 < cx0 - 0.5 {
+                    rtl_steps += 1;
+                }
+            }
+            if ltr_steps > 0 && rtl_steps == 0 {
+                let mut clusters: Vec<String> = Vec::new();
+                for ch in self.text.chars() {
+                    if is_combining_mark(ch) {
+                        if let Some(last) = clusters.last_mut() {
+                            last.push(ch);
+                        } else {
+                            clusters.push(ch.to_string());
+                        }
+                    } else {
+                        clusters.push(ch.to_string());
+                    }
+                }
+                clusters.reverse();
+                self.text = clusters.concat();
+                for wb in &mut self.words {
+                    let mut wcl: Vec<String> = Vec::new();
+                    for ch in wb.text.chars() {
+                        if is_combining_mark(ch) {
+                            if let Some(last) = wcl.last_mut() {
+                                last.push(ch);
+                            } else {
+                                wcl.push(ch.to_string());
+                            }
+                        } else {
+                            wcl.push(ch.to_string());
+                        }
+                    }
+                    wcl.reverse();
+                    wb.text = wcl.concat();
+                }
+                self.words.reverse();
+            }
+        }
         let trimmed = self.text.trim();
         if !trimmed.is_empty() {
             let (band_top, band_bottom) = self.host_band.unwrap_or((self.vp_top, self.vp_bottom));
@@ -5096,7 +5314,11 @@ mod tests {
 
     #[test]
     fn math_alphanumerics_fold_to_plain() {
-        let fold = |s: &str| s.chars().map(normalize_punct).collect::<String>();
+        let fold = |s: &str| {
+            s.chars()
+                .map(|c| normalize_punct(c, false))
+                .collect::<String>()
+        };
         assert_eq!(fold("𝐿𝑜𝑤 𝐵𝐴𝑉 = 𝑅𝑍𝑀𝑆"), "Low BAV = RZMS");
         assert_eq!(fold("𝐱 𝔸 𝟙𝟚 𝛼𝛽 𝚺 ∂"), "x A 12 αβ Σ ∂");
     }
@@ -6021,6 +6243,7 @@ mod tests {
     fn page_with(items: Vec<TextItem>) -> LitePage {
         LitePage {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,

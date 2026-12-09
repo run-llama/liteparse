@@ -707,6 +707,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
             model_tables: Vec::new(),
             model_classes: Vec::new(),
             model_blocks: Vec::new(),
