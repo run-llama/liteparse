@@ -39,6 +39,31 @@ function poolWithHangingWorkers(options) {
   }
 }
 
+/** A minimal one-page PDF with a single line of text. */
+function onePagePdf() {
+  const content = "BT /F1 12 Tf 72 720 Td (pool) Tj ET";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " +
+      "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return offset;
+  });
+  const xref = offsets.map((off) => `${String(off).padStart(10, "0")} 00000 n \n`).join("");
+  const xrefOffset = pdf.length;
+  pdf +=
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${xref}` +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
 for (const { name, args, stdin = false, inline = false } of [
   { name: "module stdin", args: ["--input-type=module"], stdin: true },
   { name: "CommonJS stdin", args: ["--input-type=commonjs"], stdin: true },
@@ -57,13 +82,13 @@ for (const { name, args, stdin = false, inline = false } of [
       process.env.LITEPARSE_TEST_EVAL_GUARD = "1";
       (async () => {
         const { LiteParse } = await import(${JSON.stringify(new URL("../dist/lib.js", import.meta.url).href)});
-        const { deflateSync } = await import("node:zlib");
-        const gridPdf = ${gridPdf.toString()};
         const originalArgs = JSON.stringify(process.execArgv);
         const parser = new LiteParse({ quiet: true, ocrEnabled: false, poolSize: 1 });
         try {
           await parser.warmUp();
-          const result = await parser.parse(gridPdf(1));
+          const result = await parser.parse(
+            Buffer.from(${JSON.stringify(onePagePdf().toString("base64"))}, "base64"),
+          );
           console.log("POOL_RESULT=" + JSON.stringify({
             pages: result.pages.length,
             argsUnchanged: originalArgs === JSON.stringify(process.execArgv),
