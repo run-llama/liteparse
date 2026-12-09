@@ -1394,7 +1394,7 @@ fn correction(page: u32, angle: u16) -> liteparse::config::PageOrientationCorrec
 }
 
 #[tokio::test]
-async fn test_rotated_fixture_reads_wrong_without_correction() {
+async fn test_rotated_fixture_auto_uprights_text_while_preserving_original_coords() {
     let upright = text_only_parser(vec![])
         .parse("../../integration_tests_data/sample.pdf")
         .await
@@ -1403,9 +1403,14 @@ async fn test_rotated_fixture_reads_wrong_without_correction() {
         .parse("../../integration_tests_data/sample_rotated_180.pdf")
         .await
         .unwrap();
+    assert_eq!(
+        rotated.pages[0].text, upright.pages[0].text,
+        "rotated born-digital PDF should auto-upright its extracted text"
+    );
     assert_ne!(
-        upright.pages[0].text, rotated.pages[0].text,
-        "fixture is not actually inverted; the correction test below would be vacuous"
+        rotated.pages[0].text_items[0].y.round() as i32,
+        upright.pages[0].text_items[0].y.round() as i32,
+        "without explicit page_orientation_corrections, item boxes stay in the original page frame"
     );
 }
 
