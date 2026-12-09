@@ -143,8 +143,8 @@ pub struct PdfiumBindings {
     pub FPDFPage_GetUserUnit: Option<unsafe extern "C" fn(FPDF_PAGE) -> f32>,
     pub FPDFPage_Flatten:
         Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> std::os::raw::c_int>,
-    /// Page-editing functions (object edits, widget-appearance copies).
-    /// Optional: a build without them still parses.
+    /// Page-editing functions (object and annotation edits,
+    /// widget-appearance copies). Optional: a build without them still parses.
     pub FPDF_CreateNewDocument: Option<unsafe extern "C" fn() -> FPDF_DOCUMENT>,
     pub FPDF_ImportPagesByIndex: Option<
         unsafe extern "C" fn(
@@ -157,6 +157,8 @@ pub struct PdfiumBindings {
     >,
     pub FPDFPage_RemoveObject:
         Option<unsafe extern "C" fn(FPDF_PAGE, FPDF_PAGEOBJECT) -> FPDF_BOOL>,
+    pub FPDFPage_RemoveAnnot:
+        Option<unsafe extern "C" fn(FPDF_PAGE, std::os::raw::c_int) -> FPDF_BOOL>,
     pub FPDFPageObj_Destroy: Option<unsafe extern "C" fn(FPDF_PAGEOBJECT)>,
     pub FPDFPage_GenerateContent: Option<unsafe extern "C" fn(FPDF_PAGE) -> FPDF_BOOL>,
     pub FPDFPage_InsertObjectAtIndex:
@@ -695,6 +697,7 @@ impl PdfiumBindings {
             FPDF_CreateNewDocument: load_fn_opt!(lib, "FPDF_CreateNewDocument"),
             FPDF_ImportPagesByIndex: load_fn_opt!(lib, "FPDF_ImportPagesByIndex"),
             FPDFPage_RemoveObject: load_fn_opt!(lib, "FPDFPage_RemoveObject"),
+            FPDFPage_RemoveAnnot: load_fn_opt!(lib, "FPDFPage_RemoveAnnot"),
             FPDFPageObj_Destroy: load_fn_opt!(lib, "FPDFPageObj_Destroy"),
             FPDFPage_GenerateContent: load_fn_opt!(lib, "FPDFPage_GenerateContent"),
             FPDFPage_InsertObjectAtIndex: load_fn_opt!(lib, "FPDFPage_InsertObjectAtIndex"),

@@ -1658,7 +1658,9 @@ fn annotation_rect(
     })
 }
 
-fn annotation_subtype_name(subtype: pdfium_sys::FPDF_ANNOTATION_SUBTYPE) -> &'static str {
+pub(crate) fn annotation_subtype_name(
+    subtype: pdfium_sys::FPDF_ANNOTATION_SUBTYPE,
+) -> &'static str {
     const NAMES: [&str; 29] = [
         "unknown",
         "text",
