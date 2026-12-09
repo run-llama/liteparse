@@ -13,6 +13,7 @@ use crate::error::PdfiumError;
 use crate::ffi_fn;
 use crate::page::Page;
 use crate::page_object::{PageObject, PageObjectKind};
+use crate::types::Matrix;
 
 /// A page object on no page, owned by the caller and freed on drop. It
 /// borrows its document, which owns the resources it draws with.
@@ -23,9 +24,41 @@ pub struct DetachedObject<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> DetachedObject<'doc, 'lib> {
+    /// Takes ownership of `handle`, an object on no page that draws with
+    /// `document`'s resources. Callers check that `FPDFPageObj_Destroy`
+    /// exists first.
+    pub(crate) fn from_owned(
+        handle: pdfium_sys::FPDF_PAGEOBJECT,
+        document: pdfium_sys::FPDF_DOCUMENT,
+    ) -> Self {
+        DetachedObject {
+            handle,
+            document,
+            _doc: PhantomData,
+        }
+    }
+
     /// Read access; accessors that need the page return less.
     pub fn object(&self) -> PageObject<'_, 'lib> {
         PageObject::from_handle(self.handle, std::ptr::null_mut())
+    }
+
+    /// Applies `matrix` after the object's current transform, so it can be
+    /// moved, scaled or rotated before it is inserted. A clip path the
+    /// object has does not move. Fails, changing nothing, for a matrix that
+    /// is not finite.
+    pub fn transform(&mut self, matrix: Matrix) -> Result<(), PdfiumError> {
+        let transform = ffi_fn!(FPDFPageObj_TransformF).ok_or(PdfiumError::OperationFailed)?;
+        let Matrix { a, b, c, d, e, f } = matrix;
+        if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
+            return Err(PdfiumError::OperationFailed);
+        }
+        let matrix = pdfium_sys::FS_MATRIX { a, b, c, d, e, f };
+        // SAFETY: we own the object; `matrix` outlives the call.
+        if unsafe { transform(self.handle, &matrix) } == 0 {
+            return Err(PdfiumError::OperationFailed);
+        }
+        Ok(())
     }
 
     /// Gives up ownership; the caller must hand the handle to PDFium.
@@ -76,11 +109,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         if unsafe { remove(self.handle, object) } == 0 {
             return Err(PdfiumError::OperationFailed);
         }
-        Ok(DetachedObject {
-            handle: object,
-            document: self.doc_handle,
-            _doc: PhantomData,
-        })
+        Ok(DetachedObject::from_owned(object, self.doc_handle))
     }
 
     /// Inserts `object` as top-level object `index` (`object_count()`
@@ -165,11 +194,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             if unsafe { remove_child(form.handle, handle) } == 0 {
                 return Err(PdfiumError::OperationFailed);
             }
-            let child = DetachedObject {
-                handle,
-                document: self.doc_handle,
-                _doc: PhantomData,
-            };
+            let child = DetachedObject::from_owned(handle, self.doc_handle);
             // Move the child's matrix and clip from form to page space.
             // SAFETY: `handle` is a live child we own.
             if unsafe { transform(handle, &matrix) } == 0 {
