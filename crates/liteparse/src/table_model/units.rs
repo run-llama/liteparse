@@ -14,6 +14,8 @@ const LEADER_MIN: usize = 3;
 const NUM_GAP: f64 = 0.5;
 const ADAPT_X: f64 = 2.5;
 const ADAPT_MIN: f64 = 0.6;
+/// Column-gutter threshold (in glyph heights) for 2–3 word runs where `gutter_gap` returns `None`.
+const SHORT_RUN_GAP: f64 = 1.15;
 
 #[derive(Clone, Debug)]
 pub struct Unit {
@@ -241,6 +243,13 @@ fn cut(chars: &[(Ch, [f64; 4])], h: f64) -> Vec<Unit> {
             && spaced
             && let (Some(g), Some(p)) = (gut, prev)
             && b[0] - p > g
+        {
+            is_cut = true;
+        }
+        if !is_cut
+            && spaced
+            && gut.is_none()
+            && prev.is_some_and(|p| b[0] - p > SHORT_RUN_GAP * h)
         {
             is_cut = true;
         }
@@ -894,4 +903,61 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
     }
     flag_letter_stacks(&mut units);
     (units, (w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_word(s: &str, x0: f64, y0: f64, cw: f64, h: f64) -> Vec<(Ch, [f64; 4])> {
+        s.chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                let bx = [x0 + i as f64 * cw, y0, x0 + (i + 1) as f64 * cw, y0 + h];
+                (
+                    Ch {
+                        c: vec![ch as u32],
+                        pb: bx,
+                        size: h,
+                        bold: None,
+                    },
+                    bx,
+                )
+            })
+            .collect()
+    }
+
+    fn mk_space(x0: f64, x1: f64, y0: f64, h: f64) -> (Ch, [f64; 4]) {
+        let bx = [x0, y0, x1, y0 + h];
+        (
+            Ch {
+                c: vec![' ' as u32],
+                pb: bx,
+                size: h,
+                bold: None,
+            },
+            bx,
+        )
+    }
+
+    #[test]
+    fn short_run_splits_wide_column_gutter_but_keeps_normal_space() {
+        let h = 10.0;
+        // 2-word run with 1.3 * h column gutter -> splits into 2 units
+        let mut wide = mk_word("Respiratory", 0.0, 0.0, 5.0, h);
+        wide.push(mk_space(55.0, 68.0, 0.0, h));
+        wide.extend(mk_word("Absent", 68.0, 0.0, 5.0, h));
+        let u_wide = cut(&wide, h);
+        assert_eq!(u_wide.len(), 2);
+        assert_eq!(u_wide[0].text, "Respiratory");
+        assert_eq!(u_wide[1].text, "Absent");
+
+        // 2-word run with normal 0.3 * h word space -> stays 1 unit
+        let mut tight = mk_word("Health", 0.0, 0.0, 5.0, h);
+        tight.push(mk_space(30.0, 33.0, 0.0, h));
+        tight.extend(mk_word("sector", 33.0, 0.0, 5.0, h));
+        let u_tight = cut(&tight, h);
+        assert_eq!(u_tight.len(), 1);
+        assert_eq!(u_tight[0].text, "Health sector");
+    }
 }
