@@ -436,7 +436,7 @@ pub(crate) fn blocks_for_page(page: &ParsedPage, blocks: &[PositionedBlock]) -> 
         }
     }
     if !page.projected_item_frames.is_empty() {
-        remap_to_page_frame(&mut out, &page.text_items);
+        remap_to_page_frame(&mut out, &page.text_items, &page.projected_item_frames);
     }
     clip_to_page(&mut out, page.page_width, page.page_height);
     out
@@ -481,29 +481,52 @@ fn clip_rect(r: &mut Rect, width: f32, height: f32) {
 }
 
 /// Map text-derived block and cell boxes from the projection frame back to
-/// the page frame: a box is the union of the items it was built from, so its
-/// page-frame counterpart is the union of those items' rects. `figure` and
-/// `rule` boxes come from graphics, already in page coordinates, and are
-/// left alone; so is any box with no items behind it.
-fn remap_to_page_frame(blocks: &mut [LayoutBlock], items: &[TextItem]) {
+/// the page frame. A box with item links is the union of those items' rects.
+/// A ruled table records no links, so its boxes go through the quarter turn and
+/// offset that the block's own items took (`QuarterTurn::fit` over `frames`),
+/// which also carries empty cells and the grid's borders; failing a fit, a box
+/// is the union of the items whose projected centres it holds. When the fit
+/// moves nothing (the projection left those items in place), the boxes stay
+/// as they are. `figure` and
+/// `rule` boxes come from graphics, already in page coordinates, and are left
+/// alone; so is a box nothing maps.
+fn remap_to_page_frame(blocks: &mut [LayoutBlock], items: &[TextItem], frames: &[(Rect, Rect)]) {
     for block in blocks.iter_mut() {
         if matches!(block.kind.as_str(), "figure" | "rule") {
             continue;
         }
-        remap_opt(&mut block.bbox, &block.text_item_indices, items);
+        let turn = block
+            .bbox
+            .as_ref()
+            .and_then(|b| QuarterTurn::fit(b, frames));
+        // the block's items stayed where they were: its unlinked boxes are page boxes already
+        let in_place = turn.is_some_and(|t| t.is_identity());
+        let remap = |bbox: &mut Option<Rect>, indices: &[usize]| {
+            if in_place && indices.is_empty() {
+                return;
+            }
+            remap_opt(bbox, indices, items, frames, turn.as_ref())
+        };
+        remap(&mut block.bbox, &block.text_item_indices);
         for cell in block.header.iter_mut().flatten() {
-            remap_opt(&mut cell.bbox, &cell.text_item_indices, items);
+            remap(&mut cell.bbox, &cell.text_item_indices);
         }
         for cell in block.rows.iter_mut().flatten().flatten() {
-            remap_opt(&mut cell.bbox, &cell.text_item_indices, items);
+            remap(&mut cell.bbox, &cell.text_item_indices);
         }
     }
 }
 
-fn remap_opt(bbox: &mut Option<Rect>, indices: &[usize], items: &[TextItem]) {
-    if bbox.is_none() {
+fn remap_opt(
+    bbox: &mut Option<Rect>,
+    indices: &[usize],
+    items: &[TextItem],
+    frames: &[(Rect, Rect)],
+    turn: Option<&QuarterTurn>,
+) {
+    let Some(b) = bbox.as_ref() else {
         return;
-    }
+    };
     let mut acc: Option<Rect> = None;
     for &i in indices {
         let item = &items[i];
@@ -517,8 +540,109 @@ fn remap_opt(bbox: &mut Option<Rect>, indices: &[usize], items: &[TextItem]) {
             },
         );
     }
+    let acc = acc
+        .or_else(|| turn.map(|t| t.apply(b)))
+        .or_else(|| crate::markdown_layout::frame_page_box(b, frames));
     if acc.is_some() {
         *bbox = acc;
+    }
+}
+
+/// The rigid map from the projection frame to the page frame for one block: a
+/// rotation by a multiple of 90 degrees, then an offset. The projection turns a
+/// rotated group of text upright and may move it as a whole, so the items of
+/// one block share a single such map.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct QuarterTurn {
+    /// 0..=3: `(x, y)`, `(-y, x)`, `(-x, -y)`, `(y, -x)`.
+    q: u8,
+    dx: f32,
+    dy: f32,
+}
+
+impl QuarterTurn {
+    /// Largest disagreement, in points, between a fitted map and the items it was fitted on.
+    const MAX_RESIDUAL_PT: f32 = 2.0;
+
+    fn rotate(q: u8, x: f32, y: f32) -> (f32, f32) {
+        match q {
+            1 => (-y, x),
+            2 => (-x, -y),
+            3 => (y, -x),
+            _ => (x, y),
+        }
+    }
+
+    /// The map the items whose projected centres lie in `block` took, from their
+    /// `(projected, original)` frames. None with fewer than two such items or
+    /// when no quarter turn fits them all.
+    fn fit(block: &Rect, frames: &[(Rect, Rect)]) -> Option<Self> {
+        let centre = |r: &Rect| (r.x + r.width / 2.0, r.y + r.height / 2.0);
+        let pairs: Vec<((f32, f32), (f32, f32))> = frames
+            .iter()
+            .map(|(p, o)| (centre(p), centre(o)))
+            .filter(|&((x, y), _)| {
+                block.x - 1.0 <= x
+                    && x <= block.x + block.width + 1.0
+                    && block.y - 1.0 <= y
+                    && y <= block.y + block.height + 1.0
+            })
+            .collect();
+        if pairs.len() < 2 {
+            return None;
+        }
+        let median = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        (0..4u8)
+            .map(|q| {
+                let rotated: Vec<_> = pairs
+                    .iter()
+                    .map(|&((px, py), o)| (Self::rotate(q, px, py), o))
+                    .collect();
+                let dx = median(rotated.iter().map(|((x, _), (ox, _))| ox - x).collect());
+                let dy = median(rotated.iter().map(|((_, y), (_, oy))| oy - y).collect());
+                let residual = rotated
+                    .iter()
+                    .map(|((x, y), (ox, oy))| (x + dx - ox).abs().max((y + dy - oy).abs()))
+                    .fold(0.0f32, f32::max);
+                (Self { q, dx, dy }, residual)
+            })
+            .filter(|&(_, r)| r <= Self::MAX_RESIDUAL_PT)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(t, _)| t)
+    }
+
+    /// No turn and an offset under a point: the projection left these items in place.
+    fn is_identity(&self) -> bool {
+        self.q == 0 && self.dx.abs() < 1.0 && self.dy.abs() < 1.0
+    }
+
+    fn apply(&self, r: &Rect) -> Rect {
+        let corners = [
+            (r.x, r.y),
+            (r.x + r.width, r.y),
+            (r.x, r.y + r.height),
+            (r.x + r.width, r.y + r.height),
+        ]
+        .map(|(x, y)| Self::rotate(self.q, x, y));
+        let x0 = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+        let x1 = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let y0 = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+        let y1 = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        Rect {
+            x: x0 + self.dx,
+            y: y0 + self.dy,
+            width: x1 - x0,
+            height: y1 - y0,
+        }
     }
 }
 
@@ -573,11 +697,73 @@ mod tests {
             },
             LayoutBlock::of("figure", Some(rect(300.0, 300.0, 50.0, 50.0))),
         ];
-        remap_to_page_frame(&mut blocks, &items);
+        remap_to_page_frame(&mut blocks, &items, &[]);
         assert_eq!(blocks[0].bbox, Some(rect(50.0, 100.0, 120.0, 22.0)));
         assert_eq!(blocks[1].bbox, Some(rect(14.0, 300.0, 12.0, 200.0)));
         // Graphics-derived boxes are already in page space.
         assert_eq!(blocks[2].bbox, Some(rect(300.0, 300.0, 50.0, 50.0)));
+    }
+
+    /// A table read from text the projection turned upright records no item links. Its
+    /// boxes, an empty cell's included, go through the turn its own items took; a second
+    /// rotated group elsewhere on the page, moved by a different offset, does not affect it.
+    #[test]
+    fn remap_turns_an_unlinked_table_back_with_its_own_items() {
+        let page_turn = QuarterTurn {
+            q: 3,
+            dx: 0.0,
+            dy: 612.0,
+        };
+        let other_turn = QuarterTurn {
+            q: 3,
+            dx: 0.0,
+            dy: 1404.0,
+        };
+        let projected = [
+            rect(60.0, 100.0, 23.0, 13.0),
+            rect(250.0, 100.0, 32.0, 13.0),
+            rect(60.0, 130.0, 31.0, 13.0),
+        ];
+        let mut frames: Vec<(Rect, Rect)> = projected
+            .iter()
+            .map(|p| (p.clone(), page_turn.apply(p)))
+            .collect();
+        let elsewhere = rect(60.0, 400.0, 80.0, 13.0);
+        frames.push((elsewhere.clone(), other_turn.apply(&elsewhere)));
+        let cell = |text: &str, bbox: Rect| LayoutCell {
+            text: text.into(),
+            bbox: Some(bbox),
+            colspan: None,
+            rowspan: None,
+            text_item_indices: Vec::new(),
+        };
+        let grid = rect(50.0, 92.0, 300.0, 60.0);
+        let empty = rect(240.0, 122.0, 110.0, 30.0);
+        let mut blocks = vec![LayoutBlock {
+            rows: Some(vec![
+                vec![
+                    cell("Item", projected[0].clone()),
+                    cell("Count", projected[1].clone()),
+                ],
+                vec![cell("Alpha", projected[2].clone()), cell("", empty.clone())],
+            ]),
+            ..LayoutBlock::of("table", Some(grid.clone()))
+        }];
+        remap_to_page_frame(&mut blocks, &[], &frames);
+        let close = |a: Option<Rect>, b: Rect| {
+            let a = a.unwrap();
+            assert!(
+                (a.x - b.x).abs() < 0.01
+                    && (a.y - b.y).abs() < 0.01
+                    && (a.width - b.width).abs() < 0.01
+                    && (a.height - b.height).abs() < 0.01,
+                "{a:?} != {b:?}"
+            );
+        };
+        close(blocks[0].bbox.clone(), page_turn.apply(&grid));
+        let rows = blocks[0].rows.as_ref().unwrap();
+        close(rows[0][0].bbox.clone(), frames[0].1.clone());
+        close(rows[1][1].bbox.clone(), page_turn.apply(&empty));
     }
 
     #[test]
@@ -632,7 +818,7 @@ mod tests {
     fn remap_leaves_boxes_with_no_items_untouched() {
         let items = vec![item(rect(0.0, 100.0, 10.0, 10.0))];
         let mut blocks = vec![para(rect(200.0, 200.0, 50.0, 10.0))];
-        remap_to_page_frame(&mut blocks, &items);
+        remap_to_page_frame(&mut blocks, &items, &[]);
         assert_eq!(blocks[0].bbox, Some(rect(200.0, 200.0, 50.0, 10.0)));
     }
 
