@@ -272,7 +272,7 @@ mod wasm {
     /// attention is that chain, and reads garbage. Rewrite `Softmax(x)` fed by a
     /// `DequantizeLinear` as `Softmax(x - ReduceMax(x))`: the same values (softmax is shift
     /// invariant, and tract's subtracts the max itself), but `x` now has two consumers, so the
-    /// fold no longer applies.
+    /// fold no longer applies. Remove once <https://github.com/sonos/tract/issues/3779> is fixed.
     fn guard_quantized_softmax(proto: &mut tract_onnx::pb::ModelProto) {
         use tract_onnx::pb::{AttributeProto, NodeProto, TensorProto, attribute_proto};
         let opset = proto
