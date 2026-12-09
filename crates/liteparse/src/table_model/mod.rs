@@ -72,6 +72,16 @@ impl PageInput {
         }
         self.raw = features::render_raw(page).map(|r| (r, with_rules, with_img));
     }
+
+    /// [`Self::attach_render`] from a page image the caller already has (see
+    /// [`features::RawRaster::from_rgb`]) instead of a PDFium render. The image must show the
+    /// whole page in the frame the units were read in.
+    pub fn attach_image(&mut self, raw: features::RawRaster, with_rules: bool, with_img: bool) {
+        if !(with_rules || with_img) {
+            return;
+        }
+        self.raw = Some((raw, with_rules, with_img));
+    }
 }
 
 /// Units and ruling lines of a page. A page without a usable text layer (under 20 characters)

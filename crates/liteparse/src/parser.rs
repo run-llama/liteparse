@@ -828,10 +828,13 @@ impl LiteParse {
             // With OCR on, the table inputs' page renders (nearly all of their cost) are made
             // inside the OCR loop instead, overlapping recognition, from the document each round
             // reopens. A reopened document renders the same only when extraction flattened
-            // nothing. The units still come from this document: PDFium reports slightly
-            // different character boxes on a page extraction has run on.
-            let defer_table_inputs =
-                table_net.is_some() && ocr_engine.is_some() && !extracted.flattened_form_widgets;
+            // nothing and turned no page upright (a reopen keeps neither). The units still come
+            // from this document: PDFium reports slightly different character boxes on a page
+            // extraction has run on.
+            let defer_table_inputs = table_net.is_some()
+                && ocr_engine.is_some()
+                && !extracted.flattened_form_widgets
+                && extracted.pages.iter().all(|p| p.auto_upright_turns == 0);
             let stages::ExtractedPages {
                 pages,
                 page_errors,

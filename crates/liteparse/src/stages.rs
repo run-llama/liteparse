@@ -24,7 +24,7 @@
 //! | OCR | [`render_for_ocr`] → [`recognize`] → [`merge_ocr`] | pdfium / any / pure |
 //! | content filters | [`apply_content_filters`] | pure |
 //! | projection | [`project`], [`project_with_signals`] | pure |
-//! | layout model | [`layout_inputs`] → [`mark_ocr_layout_inputs`] → [`run_layout_model`] | pdfium / pure / pure |
+//! | layout model | [`layout_inputs`] (+ [`attach_layout_renders`] or [`attach_layout_image`]) → [`mark_ocr_layout_inputs`] → [`run_layout_model`] | pdfium / pure / pure |
 //! | markdown | [`document_signals`] → [`extract_blocks`] → [`render_page_markdown`] | pure |
 //! | deskew rotate-back | [`rotate_back_ocr_deskew`] | pure |
 //! | screenshots | [`screenshots`] | pdfium |
@@ -460,6 +460,44 @@ pub fn attach_layout_renders(
         if let Ok(page) = document.page(*page_number as i32 - 1) {
             input.attach_render(&page, true, model.has_img());
         }
+    }
+}
+
+/// A page image the caller already rendered (a page screenshot), for
+/// [`attach_layout_image`]: `rgb` is row-major, 3 bytes per pixel, `width` x
+/// `height`, at `dpi` pixels per inch (72 points).
+#[derive(Clone, Debug)]
+pub struct LayoutImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub dpi: f32,
+}
+
+/// Give an input [`layout_inputs`] built with `render: false` its ruling lines
+/// and image branch from `image` instead of a PDFium render, so a caller that
+/// already rendered the page does not render it twice. The image must show the
+/// whole page in the frame the document was opened in (after `/Rotate` and
+/// orientation corrections). The model was trained on renders at 150 dpi, so
+/// an image near that resolution reads closest. `false` when `image`'s pixel
+/// buffer does not match its size.
+pub fn attach_layout_image(
+    input: &mut LayoutInput,
+    image: &LayoutImage,
+    model: &LayoutModel,
+) -> bool {
+    let raw = crate::table_model::features::RawRaster::from_rgb(
+        image.width as usize,
+        image.height as usize,
+        &image.rgb,
+        image.dpi,
+    );
+    match raw {
+        Some(raw) => {
+            input.attach_image(raw, true, model.has_img());
+            true
+        }
+        None => false,
     }
 }
 
