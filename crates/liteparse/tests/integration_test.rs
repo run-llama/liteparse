@@ -1370,7 +1370,7 @@ fn correction(page: u32, angle: u16) -> liteparse::config::PageOrientationCorrec
 }
 
 #[tokio::test]
-async fn test_rotated_fixture_reads_wrong_without_correction() {
+async fn test_rotated_fixture_auto_uprights_text_while_preserving_original_coords() {
     let upright = text_only_parser(vec![])
         .parse("../../integration_tests_data/sample.pdf")
         .await
@@ -1379,9 +1379,14 @@ async fn test_rotated_fixture_reads_wrong_without_correction() {
         .parse("../../integration_tests_data/sample_rotated_180.pdf")
         .await
         .unwrap();
+    assert_eq!(
+        rotated.pages[0].text, upright.pages[0].text,
+        "rotated born-digital PDF should auto-upright its extracted text"
+    );
     assert_ne!(
-        upright.pages[0].text, rotated.pages[0].text,
-        "fixture is not actually inverted; the correction test below would be vacuous"
+        rotated.pages[0].text_items[0].y.round() as i32,
+        upright.pages[0].text_items[0].y.round() as i32,
+        "without explicit page_orientation_corrections, item boxes stay in the original page frame"
     );
 }
 
@@ -1415,6 +1420,30 @@ async fn test_orientation_correction_90_restores_upright_parse() {
     assert_eq!(corrected.pages[0].text, upright.pages[0].text);
     assert_eq!(corrected.pages[0].page_width, upright.pages[0].page_width);
     assert_eq!(corrected.pages[0].page_height, upright.pages[0].page_height);
+}
+
+// Without a correction the sideways fixture's text is quarter-turned text, which reads
+// top to bottom. It must come out with the upright parse's words in the upright order;
+// the lines used to come out last to first, each cut into fragments.
+#[tokio::test]
+async fn test_sideways_fixture_keeps_upright_words_and_order() {
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let upright = text_only_parser(vec![])
+        .parse("../../integration_tests_data/sample.pdf")
+        .await
+        .unwrap();
+    let sideways = text_only_parser(vec![])
+        .parse("../../integration_tests_data/sample_rotated_90cw.pdf")
+        .await
+        .unwrap();
+    assert_eq!(
+        words(&sideways.pages[0].text),
+        words(&upright.pages[0].text)
+    );
 }
 
 #[tokio::test]

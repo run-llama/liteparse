@@ -557,6 +557,8 @@ pub fn run_layout_model(
             pp.model_blocks = pm.blocks;
             // split lines the projection ran across two of the model's blocks (narrow gutters)
             crate::resegment::resegment_by_model_blocks(pp);
+            // reorder blocks when the model ships a reading-order head (no-op otherwise)
+            crate::resegment::reorder_by_model_order(pp);
         }
     }
 }
@@ -625,7 +627,7 @@ pub struct BlockOptions<'a> {
 ///
 /// Returns `None` for a page with no projected lines (blank, or fully OCR
 /// without font metadata): there is no structure to report, and rendering
-/// falls back to the projection text in a fence.
+/// falls back to the projection text.
 pub fn extract_blocks(
     page: &ParsedPage,
     signals: &DocumentSignals,
@@ -677,18 +679,14 @@ pub fn extract_blocks(
 }
 
 /// Render one page's markdown from its blocks. A page that classified to
-/// `None` renders its projection text inside a ```` ```text ```` fence so
-/// nothing is silently dropped.
+/// `None` renders its projection text as plain lines so nothing is silently
+/// dropped; a blank page renders empty.
 pub fn render_page_markdown(page: &ParsedPage, blocks: Option<&[PositionedBlock]>) -> String {
     match blocks {
         Some(blocks) => resolve_soft_hyphens(&render_blocks(blocks)),
         None => {
-            let mut out = String::from("```text\n");
-            out.push_str(&page.text);
-            if !page.text.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("```");
+            let mut out = String::new();
+            markdown_layout::render_plain_lines(page.text.lines(), &mut out);
             out
         }
     }
@@ -733,11 +731,29 @@ fn resolve_soft_hyphens(md: &str) -> String {
 /// the heuristic ones; heuristic table and figure blocks stay.
 pub fn layout_blocks(page: &ParsedPage, blocks: &[PositionedBlock]) -> Vec<LayoutBlock> {
     let heuristic = crate::layout::blocks_for_page(page, blocks);
-    if page.model_blocks.is_empty() {
+    let mut out = if page.model_blocks.is_empty() {
         heuristic
     } else {
         crate::layout::with_model_blocks(page, heuristic)
+    };
+    // The blocks read the same words as the markdown: a model block's text and a wrapped
+    // table cell keep a line-end hyphen as a SOFT HYPHEN plus a space (`meth\u{AD} ods`),
+    // which the markdown resolves when it is rendered.
+    for block in &mut out {
+        if let Some(text) = block.text.as_mut() {
+            *text = resolve_soft_hyphens(text);
+        }
+        for row in block
+            .header
+            .iter_mut()
+            .chain(block.rows.iter_mut().flatten())
+        {
+            for cell in row {
+                cell.text = resolve_soft_hyphens(&cell.text);
+            }
+        }
     }
+    out
 }
 
 /// Point duplicate-image figure references at the canonical image's file
@@ -827,9 +843,55 @@ fn dedupe_rules(blocks: &mut Vec<PositionedBlock>) {
 /// without a deskew are untouched.
 pub fn rotate_back_ocr_deskew(pages: &mut [ParsedPage]) {
     for page in pages {
+        if page.auto_upright_turns != 0 {
+            let turns = std::mem::take(&mut page.auto_upright_turns);
+            rotate_back_auto_upright(page, turns);
+        }
         if let Some(deg) = page.ocr_deskew.take() {
             rotate_back_page(page, deg);
         }
+    }
+}
+
+/// Inverse-rotate a page that was automatically turned `turns` CW quarter-turns
+/// (1 = 90° CW, 2 = 180°, 3 = 270° CW) to extract/layout upright, mapping
+/// output boxes back onto the original page coordinate frame.
+fn rotate_back_auto_upright(page: &mut ParsedPage, turns: u8) {
+    let (wu, hu) = (page.page_width, page.page_height);
+    let back = |x: f32, y: f32, w: f32, h: f32| -> (f32, f32, f32, f32) {
+        match turns {
+            1 => (y, wu - (x + w), h, w),
+            2 => (wu - (x + w), hu - (y + h), w, h),
+            3 => (hu - (y + h), x, h, w),
+            _ => (x, y, w, h),
+        }
+    };
+    let rect = |r: &mut Rect| {
+        (r.x, r.y, r.width, r.height) = back(r.x, r.y, r.width, r.height);
+    };
+    for item in &mut page.text_items {
+        (item.x, item.y, item.width, item.height) = back(item.x, item.y, item.width, item.height);
+        for w in &mut item.words {
+            (w.x, w.y, w.width, w.height) = back(w.x, w.y, w.width, w.height);
+        }
+    }
+    for block in page.blocks.iter_mut().flatten() {
+        if let Some(r) = block.bbox.as_mut() {
+            rect(r);
+        }
+        for cell in block
+            .header
+            .iter_mut()
+            .flatten()
+            .chain(block.rows.iter_mut().flatten().flatten())
+        {
+            if let Some(r) = cell.bbox.as_mut() {
+                rect(r);
+            }
+        }
+    }
+    if turns == 1 || turns == 3 {
+        (page.page_width, page.page_height) = (hu, wu);
     }
 }
 
@@ -990,6 +1052,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }
     }
 
@@ -1058,6 +1121,7 @@ mod tests {
         let page = crate::types::Page {
             page_number: 1,
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_label: None,
             page_width: 612.0,
             page_height: 792.0,
@@ -1171,6 +1235,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         };
         let pages = project(vec![page]);
         let signals = document_signals(&pages, false);
@@ -1218,12 +1283,57 @@ mod tests {
     }
 
     #[test]
-    fn page_without_projected_lines_falls_back_to_fenced_text() {
+    fn layout_blocks_resolve_soft_hyphens_like_markdown() {
+        let page = ParsedPage {
+            model_blocks: vec![crate::table_model::ModelBlock {
+                bbox: Rect {
+                    x: 50.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 40.0,
+                },
+                class: crate::table_model::BLOCK_CLASSES
+                    .iter()
+                    .position(|c| *c == "Text")
+                    .expect("a Text class"),
+                text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
+                prec: Vec::new(),
+            }],
+            ..page_with(1, vec![])
+        };
+        let out = layout_blocks(&page, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].text.as_deref(),
+            Some("Most methods obtain bounding boxes")
+        );
+
+        let table = PositionedBlock::new(
+            Block::MergedTable {
+                rows: vec![vec![SpanCell::new("bound\u{AD} ing box")]],
+                header_rows: 0,
+            },
+            None,
+        );
+        let out = layout_blocks(&page_with(1, vec![]), &[table]);
+        assert_eq!(out[0].rows.as_ref().unwrap()[0][0].text, "bounding box");
+    }
+
+    #[test]
+    fn page_without_projected_lines_falls_back_to_plain_text() {
         let mut p = page_with(1, vec![]);
-        p.text = "hello".into();
-        let out = render_document(&[p]);
-        assert!(out.contains("```text"));
-        assert!(out.contains("hello"));
+        p.text = "    hello   world\n\n\n  a_b *c*\n".into();
+        assert_eq!(
+            render_page_markdown(&p, None),
+            "hello   world\n\na_b \\*c\\*"
+        );
+    }
+
+    #[test]
+    fn blank_page_renders_empty() {
+        let mut p = page_with(1, vec![]);
+        p.text = " \n\n".into();
+        assert_eq!(render_page_markdown(&p, None), "");
     }
 
     #[test]
