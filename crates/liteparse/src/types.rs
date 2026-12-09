@@ -253,6 +253,11 @@ pub struct Page {
     /// and their output boxes are rotated back after layout (see `ParsedPage::ocr_deskew`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_deskew: Option<f32>,
+    /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
+    /// page upright for extraction/layout. `stages::rotate_back_ocr_deskew`
+    /// inverse-rotates output boxes back onto the original page frame.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_upright_turns: u8,
     /// The document's `/PageLabels` entry for this page ("iv", "A-1"), when
     /// the PDF defines one. This is what a reader displays for the page and
     /// is not always its position in the document; `None` means the PDF has
@@ -435,7 +440,6 @@ pub struct ScreenshotRect {
 /// One entry in the document outline (bookmarks). Coordinates are in PDF
 /// user space (origin bottom-left) — convert to viewport with
 /// `page_height - y` once you know the page.
-#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineTarget {
     /// Hierarchy depth, 1-based.
@@ -569,6 +573,15 @@ pub struct ParsedPage {
     /// moves them back onto the image and clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_deskew: Option<f32>,
+    /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
+    /// page upright for extraction/layout; `stages::rotate_back_ocr_deskew`
+    /// inverse-rotates output block boxes back onto the original page frame.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_upright_turns: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 /// One embedded raster image on a page. `id` is a stable, page-scoped slug
@@ -917,6 +930,7 @@ mod tests {
     fn page_serializes() {
         let p = Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,
