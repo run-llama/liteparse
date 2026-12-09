@@ -423,11 +423,18 @@ impl OcriaEngine {
         use std::sync::atomic::Ordering::Relaxed;
         let model = |p: &pool::SessionPool| {
             let s = p.stats();
-            serde_json::json!({
+            #[allow(unused_mut)]
+            let mut m = serde_json::json!({
                 "calls": s.calls.load(Relaxed),
                 "wait_s": s.wait_us.load(Relaxed) as f64 / 1e6,
                 "run_s": s.run_us.load(Relaxed) as f64 / 1e6,
-            })
+            });
+            // tract: plans built, one per input shape
+            #[cfg(any(target_arch = "wasm32", feature = "ocria-tract"))]
+            {
+                m["plans"] = p.plans().into();
+            }
+            m
         };
         let mut models = serde_json::Map::new();
         models.insert("det".into(), model(&self.det.pool));

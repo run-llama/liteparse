@@ -238,31 +238,62 @@ mod native {
 
 #[cfg(any(target_arch = "wasm32", feature = "ocria-tract"))]
 mod wasm {
-    use std::collections::HashMap;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     use tract_onnx::prelude::*;
+    use tract_onnx::tract_core::internal::bail;
     use web_time::Instant;
 
     use super::{OcriaError, Output, Outputs, PoolStats};
 
     type Plan = Arc<TypedRunnableModel>;
 
-    /// One model on tract. Models whose graph tract can optimize for symbolic input dims
-    /// (the recognizers and router: any batch, any width) get one plan; the detector's
-    /// feature pyramid needs concrete sizes, so it gets one plan per input shape, built on
-    /// first use (page sizes are multiples of 32, so few distinct shapes occur).
+    /// One model on tract, with one plan per input shape, built on first use. A plan for
+    /// symbolic dims (any batch, any width) runs the recognizers about 3x slower than plans for
+    /// concrete shapes, so every shape gets its own; the batch is padded to a power of two
+    /// (`infer`) to keep their number down. Line widths come in 128 px buckets and page sizes in
+    /// multiples of 32, so few distinct shapes occur. A plan holds its own copy of the weights
+    /// (~13 MB for a recognizer), so at most [`MAX_PLANS`] are kept, the least recently used
+    /// dropped first.
     pub struct SessionPool {
-        model: InferenceModel,
+        model: Source,
         outputs: Vec<String>,
-        symbolic: Option<Plan>,
-        fixed: Mutex<HashMap<[usize; 4], Plan>>,
+        /// least recently used first
+        plans: Mutex<Vec<([usize; 4], Plan)>>,
+        built: std::sync::atomic::AtomicUsize,
         stats: PoolStats,
+    }
+
+    /// Plans kept per model.
+    const MAX_PLANS: usize = 2;
+
+    /// What a plan is built from (only one is kept: each holds the weights).
+    enum Source {
+        /// The model typed and decluttered once, its input dims left symbolic (any batch, any
+        /// width): a plan for a shape only substitutes them and optimizes (~13 ms for a
+        /// recognizer, against ~260 ms from the ONNX graph).
+        Decluttered(TypedModel),
+        /// The ONNX graph, for a model that doesn't declutter with symbolic dims.
+        Onnx(InferenceModel),
     }
 
     fn err(e: impl std::fmt::Display) -> OcriaError {
         OcriaError::Model(format!("tract: {e}"))
+    }
+
+    /// A plan for `shape` from the decluttered model `m`: its symbolic input dims set to `shape`.
+    fn concrete(m: &TypedModel, shape: [usize; 4]) -> TractResult<Plan> {
+        let input = m.input_outlets()?[0];
+        let mut subs = std::collections::HashMap::new();
+        for (dim, &v) in m.outlet_fact(input)?.shape.iter().zip(&shape) {
+            if let TDim::Sym(sym) = dim {
+                subs.insert(sym.clone(), TDim::Val(v as i64));
+            } else if dim.to_i64()? != v as i64 {
+                bail!("input dim {dim} != {v}");
+            }
+        }
+        m.set_symbols(&subs)?.into_optimized()?.into_runnable()
     }
 
     /// tract (0.23.11 and earlier) folds a `DequantizeLinear -> .. -> QuantizeLinear` chain into
@@ -382,16 +413,19 @@ mod wasm {
                         .unwrap_or_else(|| model.node(o.node).name.clone())
                 })
                 .collect();
-            let symbolic = model
+            let model = match model
                 .clone()
-                .into_optimized()
-                .and_then(|m| m.into_runnable())
-                .ok();
+                .into_typed()
+                .and_then(|m| m.into_decluttered())
+            {
+                Ok(m) => Source::Decluttered(m),
+                Err(_) => Source::Onnx(model),
+            };
             Ok(SessionPool {
                 model,
                 outputs,
-                symbolic,
-                fixed: Mutex::new(HashMap::new()),
+                plans: Mutex::new(Vec::new()),
+                built: Default::default(),
                 stats: PoolStats::default(),
             })
         }
@@ -408,33 +442,56 @@ mod wasm {
             Self::from_bytes(&bytes)
         }
 
+        /// Plans built so far, rebuilds of dropped ones included.
+        pub fn plans(&self) -> usize {
+            self.built.load(Ordering::Relaxed)
+        }
+
         fn plan(&self, shape: [usize; 4]) -> Result<Plan, OcriaError> {
-            if let Some(p) = &self.symbolic {
-                return Ok(p.clone());
+            let mut plans = self.plans.lock().unwrap();
+            if let Some(i) = plans.iter().position(|(s, _)| *s == shape) {
+                let hit = plans.remove(i);
+                let p = hit.1.clone();
+                plans.push(hit);
+                return Ok(p);
             }
-            let mut fixed = self.fixed.lock().unwrap();
-            if let Some(p) = fixed.get(&shape) {
-                return Ok(p.clone());
+            if plans.len() >= MAX_PLANS {
+                plans.remove(0);
             }
-            let p = self
-                .model
-                .clone()
-                .with_input_fact(0, f32::fact(shape).into())
-                .and_then(|m| m.into_optimized())
-                .and_then(|m| m.into_runnable())
-                .map_err(err)?;
-            fixed.insert(shape, p.clone());
+            let p = match &self.model {
+                Source::Decluttered(m) => concrete(m, shape),
+                Source::Onnx(m) => m
+                    .clone()
+                    .with_input_fact(0, f32::fact(shape).into())
+                    .and_then(|m| m.into_optimized())
+                    .and_then(|m| m.into_runnable()),
+            }
+            .map_err(err)?;
+            self.built.fetch_add(1, Ordering::Relaxed);
+            plans.push((shape, p.clone()));
             Ok(p)
         }
 
-        /// Run the model on `x` (input `x`, NCHW `shape`) and return the outputs `outs`.
+        /// Run the model on `x` (input `x`, NCHW `shape`) and return the outputs `outs`. The batch
+        /// runs padded to a power of two (repeating its last item: items don't interact), and
+        /// outputs whose first dim is the batch come back trimmed to it.
         pub fn infer(
             &self,
             shape: [usize; 4],
-            x: Vec<f32>,
+            mut x: Vec<f32>,
             outs: &[&str],
         ) -> Result<Outputs, OcriaError> {
             let t0 = Instant::now();
+            let n = shape[0];
+            let padded = n.next_power_of_two();
+            let item = shape[1] * shape[2] * shape[3];
+            if padded > n && n > 0 {
+                let last = x[(n - 1) * item..n * item].to_vec();
+                for _ in n..padded {
+                    x.extend_from_slice(&last);
+                }
+            }
+            let shape = [padded, shape[1], shape[2], shape[3]];
             let plan = self.plan(shape)?;
             let t1 = Instant::now();
             let input = tract_ndarray::ArrayD::from_shape_vec(shape.to_vec(), x).map_err(err)?;
@@ -446,13 +503,21 @@ mod wasm {
                         OcriaError::Model(format!("model has no output `{name}`"))
                     })?;
                 let t = &res[i];
-                let shape = t.shape().to_vec();
+                let mut shape = t.shape().to_vec();
+                // the padding items' rows come last: keep the first n
+                let keep = if padded > n && shape.first() == Some(&padded) {
+                    shape[0] = n;
+                    shape.iter().product()
+                } else {
+                    usize::MAX
+                };
                 let out = if t.datum_type() == i64::datum_type() {
                     Output::I64(
                         shape,
                         t.to_plain_array_view::<i64>()
                             .map_err(err)?
                             .iter()
+                            .take(keep)
                             .copied()
                             .collect(),
                     )
@@ -462,6 +527,7 @@ mod wasm {
                         t.to_plain_array_view::<f32>()
                             .map_err(err)?
                             .iter()
+                            .take(keep)
                             .copied()
                             .collect(),
                     )
