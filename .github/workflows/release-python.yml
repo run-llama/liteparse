@@ -89,7 +89,7 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install tesseract leptonica
+        run: brew install tesseract
 
       - name: Force Ninja generator (Windows)
         if: runner.os == 'Windows'
@@ -118,7 +118,29 @@ jobs:
         run: bash packages/python/scripts/download-pdfium.sh ${{ matrix.target }}
 
       - name: Build wheels (glibc)
+        id: build-glibc
         if: ${{ !matrix.musl }}
+        # maturin-action installs maturin in the container with `curl | tar`,
+        # without retries, so one failed release download fails the build.
+        # Try once more before failing.
+        continue-on-error: true
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --find-interpreter
+          manylinux: 2_28
+          working-directory: packages/python
+          before-script-linux: |
+            if command -v yum &> /dev/null; then
+              yum install -y tesseract-devel leptonica-devel openssl-devel pkgconfig perl-IPC-Cmd || true
+            elif command -v apt-get &> /dev/null; then
+              apt-get update && apt-get install -y libtesseract-dev libleptonica-dev libssl-dev pkg-config || true
+            elif command -v apk &> /dev/null; then
+              apk add tesseract-ocr-dev leptonica-dev openssl-dev pkgconf || true
+            fi
+
+      - name: Build wheels (glibc, retry)
+        if: ${{ !matrix.musl && steps.build-glibc.outcome == 'failure' }}
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
@@ -306,7 +328,7 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install tesseract leptonica
+        run: brew install tesseract
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

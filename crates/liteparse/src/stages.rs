@@ -23,7 +23,8 @@
 //! | complexity | [`page_complexity`], [`layout_complexity`] | pdfium / pure |
 //! | OCR | [`render_for_ocr`] → [`recognize`] → [`merge_ocr`] | pdfium / any / pure |
 //! | content filters | [`apply_content_filters`] | pure |
-//! | projection | [`project`] | pure |
+//! | projection | [`project`], [`project_with_signals`] | pure |
+//! | layout model | [`layout_inputs`] → [`mark_ocr_layout_inputs`] → [`run_layout_model`] | pdfium / pure / pure |
 //! | markdown | [`document_signals`] → [`extract_blocks`] → [`render_page_markdown`] | pure |
 //! | deskew rotate-back | [`rotate_back_ocr_deskew`] | pure |
 //! | screenshots | [`screenshots`] | pdfium |
@@ -71,14 +72,15 @@ pub use pdfium::{Document, Library};
 
 // ── Open ───────────────────────────────────────────────────────────────
 
-/// Open `input` and apply per-page orientation corrections.
+/// Open `input` and apply per-page orientation corrections. The document
+/// borrows `input`.
 ///
 /// `/Rotate` rewrites live in the open document only, so every reopen of the
 /// same input (extraction, OCR rounds, screenshots) must go through this
 /// function with the same `corrections` to see the same page geometry.
 pub fn open<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
     corrections: &[PageOrientationCorrection],
 ) -> Result<Document<'lib>, LiteParseError> {
@@ -278,6 +280,14 @@ impl OcrWindow {
         }
     }
 
+    /// Ask the engine to read large pages of dense small text in overlapping tiles
+    /// (`LiteParseConfig::ocr_tiling`). Off by default.
+    pub fn with_tiling(self, on: bool) -> Self {
+        Self {
+            inner: self.inner.with_tiling(on),
+        }
+    }
+
     /// How many more rasters can be submitted without waiting.
     pub fn available_capacity(&self) -> usize {
         self.inner.available_capacity()
@@ -395,6 +405,164 @@ pub fn project_for_markdown(pages: Vec<Page>) -> Vec<ParsedPage> {
     projection::project_pages_for_markdown(pages)
 }
 
+// ── Layout model ───────────────────────────────────────────────────────
+
+/// One projected page's per-item signals, from [`project_with_signals`].
+pub use crate::projection::ProjSignals as ProjectionSignals;
+/// What [`run_layout_model`] needs from one open page: its text units, ruling
+/// lines and render. Built by [`layout_inputs`] while the document is open.
+pub use crate::table_model::PageInput as LayoutInput;
+/// LayoutNet: the learned table and block-class model shipped in the
+/// OCRia-nano package (`tablenet.bin` / `tablenet.onnx`). It reads the page's
+/// text units, so it runs with any OCR engine, or none.
+pub use crate::table_model::net::TableNet as LayoutModel;
+
+/// Load LayoutNet weights, once per process (later calls return the first
+/// model whatever their path). A `.bin` runs on the built-in Rust kernels; a
+/// `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and otherwise falls
+/// back to the `.bin` beside it. `None` when neither loads.
+pub fn load_layout_model(path: &std::path::Path) -> Option<&'static LayoutModel> {
+    crate::table_model::load(path)
+}
+
+/// The layout model's inputs for `pages`, as `(page_number, input)` in page
+/// order. A page with no usable text layer gets an OCR input, whose units
+/// come from its projected OCR items at [`run_layout_model`].
+///
+/// Build these from the document [`extract`] ran on: PDFium reports slightly
+/// different character boxes for a page extraction has not touched.
+/// `render: false` leaves out the page render (ruling lines and the image
+/// branch) for [`attach_layout_renders`] to add later, from any document
+/// opened the same way, so the render can overlap OCR.
+pub fn layout_inputs(
+    document: &Document,
+    pages: &[Page],
+    model: &LayoutModel,
+    render: bool,
+) -> Vec<(usize, LayoutInput)> {
+    pages
+        .iter()
+        .filter_map(|p| {
+            let page = document.page(p.page_number as i32 - 1).ok()?;
+            crate::table_model::page_input(&page, render, render && model.has_img())
+                .map(|input| (p.page_number, input))
+        })
+        .collect()
+}
+
+/// Add the page render to inputs [`layout_inputs`] built with `render: false`.
+pub fn attach_layout_renders(
+    document: &Document,
+    inputs: &mut [(usize, LayoutInput)],
+    model: &LayoutModel,
+) {
+    for (page_number, input) in inputs {
+        if let Ok(page) = document.page(*page_number as i32 - 1) {
+            input.attach_render(&page, true, model.has_img());
+        }
+    }
+}
+
+/// Turn the inputs of pages whose text is now mostly OCR (80% of characters
+/// or more) into OCR inputs. Run it after [`merge_ocr`] and
+/// [`apply_content_filters`]: an invisible old OCR layer or a garbled layer
+/// that fresh OCR replaced would otherwise feed the model the discarded text.
+pub fn mark_ocr_layout_inputs(pages: &[Page], inputs: &mut [(usize, LayoutInput)]) {
+    for (page_number, input) in inputs.iter_mut() {
+        if input.ocr {
+            continue;
+        }
+        let Some(page) = pages.iter().find(|p| p.page_number == *page_number) else {
+            continue;
+        };
+        let (mut ocr, mut all) = (0usize, 0usize);
+        for item in &page.text_items {
+            let n = item.text.chars().filter(|c| !c.is_whitespace()).count();
+            all += n;
+            if item.confidence.is_some() {
+                ocr += n;
+            }
+        }
+        if all > 0 && ocr * 5 >= all * 4 {
+            input.ocr = true;
+            input.units.clear();
+        }
+    }
+}
+
+/// [`project`] (or [`project_for_markdown`] with `for_markdown`) that also
+/// returns each page's projection signals by page number, for
+/// [`run_layout_model`].
+pub fn project_with_signals(
+    pages: Vec<Page>,
+    for_markdown: bool,
+) -> (Vec<ParsedPage>, HashMap<usize, ProjectionSignals>) {
+    // signals collect in a thread-local map: drop anything a dump left behind
+    projection::take_signals();
+    projection::collect_signals(true);
+    let parsed = if for_markdown {
+        project_for_markdown(pages)
+    } else {
+        project(pages)
+    };
+    projection::collect_signals(false);
+    (parsed, projection::take_signals())
+}
+
+/// Run the layout model on each page that has an input, on up to
+/// `num_workers` threads. It sets the page's `model_tables`, `model_classes`
+/// and `model_blocks`, and splits projected lines that run across two of the
+/// model's blocks. [`extract_blocks`] and [`layout_blocks`] read those fields.
+///
+/// The `model_*` fields are not serialized, so this stage and the block
+/// stages after it must run in one process.
+pub fn run_layout_model(
+    model: &LayoutModel,
+    pages: &mut [ParsedPage],
+    inputs: &[(usize, LayoutInput)],
+    signals: &HashMap<usize, ProjectionSignals>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] num_workers: usize,
+) {
+    let opt = crate::table_model::decode::DecodeOptions::default();
+    // a separate block-class model beside the table model (a two-model setup): none ships
+    let run = |(page_number, input): &(usize, LayoutInput)| {
+        crate::table_model::run_page(model, None, input, signals.get(page_number), &opt)
+    };
+    // pages are independent here (pure compute on built inputs): run them on up to
+    // num_workers threads, then assign in page order
+    #[cfg(not(target_arch = "wasm32"))]
+    let models: Vec<crate::table_model::PageModel> = {
+        let workers = num_workers.max(1).min(inputs.len().max(1));
+        if workers <= 1 {
+            inputs.iter().map(run).collect()
+        } else {
+            let chunk = inputs.len().div_ceil(workers);
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = inputs
+                    .chunks(chunk)
+                    .map(|part| sc.spawn(move || part.iter().map(run).collect::<Vec<_>>()))
+                    .collect();
+                hs.into_iter()
+                    .flat_map(|h| h.join().expect("table model thread"))
+                    .collect()
+            })
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    let models: Vec<crate::table_model::PageModel> = inputs.iter().map(run).collect();
+    for ((page_number, _), pm) in inputs.iter().zip(models) {
+        if let Some(pp) = pages.iter_mut().find(|p| p.page_number == *page_number) {
+            pp.model_tables = pm.tables;
+            pp.model_classes = pm.classes;
+            pp.model_blocks = pm.blocks;
+            // split lines the projection ran across two of the model's blocks (narrow gutters)
+            crate::resegment::resegment_by_model_blocks(pp);
+            // reorder blocks when the model ships a reading-order head (no-op otherwise)
+            crate::resegment::reorder_by_model_order(pp);
+        }
+    }
+}
+
 // ── Markdown ───────────────────────────────────────────────────────────
 
 /// Whole-document signals the block classifier needs: computed once over
@@ -459,7 +627,7 @@ pub struct BlockOptions<'a> {
 ///
 /// Returns `None` for a page with no projected lines (blank, or fully OCR
 /// without font metadata): there is no structure to report, and rendering
-/// falls back to the projection text in a fence.
+/// falls back to the projection text.
 pub fn extract_blocks(
     page: &ParsedPage,
     signals: &DocumentSignals,
@@ -511,18 +679,14 @@ pub fn extract_blocks(
 }
 
 /// Render one page's markdown from its blocks. A page that classified to
-/// `None` renders its projection text inside a ```` ```text ```` fence so
-/// nothing is silently dropped.
+/// `None` renders its projection text as plain lines so nothing is silently
+/// dropped; a blank page renders empty.
 pub fn render_page_markdown(page: &ParsedPage, blocks: Option<&[PositionedBlock]>) -> String {
     match blocks {
         Some(blocks) => resolve_soft_hyphens(&render_blocks(blocks)),
         None => {
-            let mut out = String::from("```text\n");
-            out.push_str(&page.text);
-            if !page.text.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("```");
+            let mut out = String::new();
+            markdown_layout::render_plain_lines(page.text.lines(), &mut out);
             out
         }
     }
@@ -563,8 +727,33 @@ fn resolve_soft_hyphens(md: &str) -> String {
 
 /// The public, flat view of a page's blocks (`ParsedPage::blocks`), with
 /// block boxes mapped back from the projected frame into viewport space.
+/// On a page [`run_layout_model`] gave blocks, the model's text blocks replace
+/// the heuristic ones; heuristic table and figure blocks stay.
 pub fn layout_blocks(page: &ParsedPage, blocks: &[PositionedBlock]) -> Vec<LayoutBlock> {
-    crate::layout::blocks_for_page(page, blocks)
+    let heuristic = crate::layout::blocks_for_page(page, blocks);
+    let mut out = if page.model_blocks.is_empty() {
+        heuristic
+    } else {
+        crate::layout::with_model_blocks(page, heuristic)
+    };
+    // The blocks read the same words as the markdown: a model block's text and a wrapped
+    // table cell keep a line-end hyphen as a SOFT HYPHEN plus a space (`meth\u{AD} ods`),
+    // which the markdown resolves when it is rendered.
+    for block in &mut out {
+        if let Some(text) = block.text.as_mut() {
+            *text = resolve_soft_hyphens(text);
+        }
+        for row in block
+            .header
+            .iter_mut()
+            .chain(block.rows.iter_mut().flatten())
+        {
+            for cell in row {
+                cell.text = resolve_soft_hyphens(&cell.text);
+            }
+        }
+    }
+    out
 }
 
 /// Point duplicate-image figure references at the canonical image's file
@@ -654,9 +843,55 @@ fn dedupe_rules(blocks: &mut Vec<PositionedBlock>) {
 /// without a deskew are untouched.
 pub fn rotate_back_ocr_deskew(pages: &mut [ParsedPage]) {
     for page in pages {
+        if page.auto_upright_turns != 0 {
+            let turns = std::mem::take(&mut page.auto_upright_turns);
+            rotate_back_auto_upright(page, turns);
+        }
         if let Some(deg) = page.ocr_deskew.take() {
             rotate_back_page(page, deg);
         }
+    }
+}
+
+/// Inverse-rotate a page that was automatically turned `turns` CW quarter-turns
+/// (1 = 90° CW, 2 = 180°, 3 = 270° CW) to extract/layout upright, mapping
+/// output boxes back onto the original page coordinate frame.
+fn rotate_back_auto_upright(page: &mut ParsedPage, turns: u8) {
+    let (wu, hu) = (page.page_width, page.page_height);
+    let back = |x: f32, y: f32, w: f32, h: f32| -> (f32, f32, f32, f32) {
+        match turns {
+            1 => (y, wu - (x + w), h, w),
+            2 => (wu - (x + w), hu - (y + h), w, h),
+            3 => (hu - (y + h), x, h, w),
+            _ => (x, y, w, h),
+        }
+    };
+    let rect = |r: &mut Rect| {
+        (r.x, r.y, r.width, r.height) = back(r.x, r.y, r.width, r.height);
+    };
+    for item in &mut page.text_items {
+        (item.x, item.y, item.width, item.height) = back(item.x, item.y, item.width, item.height);
+        for w in &mut item.words {
+            (w.x, w.y, w.width, w.height) = back(w.x, w.y, w.width, w.height);
+        }
+    }
+    for block in page.blocks.iter_mut().flatten() {
+        if let Some(r) = block.bbox.as_mut() {
+            rect(r);
+        }
+        for cell in block
+            .header
+            .iter_mut()
+            .flatten()
+            .chain(block.rows.iter_mut().flatten().flatten())
+        {
+            if let Some(r) = cell.bbox.as_mut() {
+                rect(r);
+            }
+        }
+    }
+    if turns == 1 || turns == 3 {
+        (page.page_width, page.page_height) = (hu, wu);
     }
 }
 
@@ -817,6 +1052,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }
     }
 
@@ -885,6 +1121,7 @@ mod tests {
         let page = crate::types::Page {
             page_number: 1,
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_label: None,
             page_width: 612.0,
             page_height: 792.0,
@@ -998,6 +1235,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         };
         let pages = project(vec![page]);
         let signals = document_signals(&pages, false);
@@ -1045,12 +1283,57 @@ mod tests {
     }
 
     #[test]
-    fn page_without_projected_lines_falls_back_to_fenced_text() {
+    fn layout_blocks_resolve_soft_hyphens_like_markdown() {
+        let page = ParsedPage {
+            model_blocks: vec![crate::table_model::ModelBlock {
+                bbox: Rect {
+                    x: 50.0,
+                    y: 100.0,
+                    width: 200.0,
+                    height: 40.0,
+                },
+                class: crate::table_model::BLOCK_CLASSES
+                    .iter()
+                    .position(|c| *c == "Text")
+                    .expect("a Text class"),
+                text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
+                prec: Vec::new(),
+            }],
+            ..page_with(1, vec![])
+        };
+        let out = layout_blocks(&page, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].text.as_deref(),
+            Some("Most methods obtain bounding boxes")
+        );
+
+        let table = PositionedBlock::new(
+            Block::MergedTable {
+                rows: vec![vec![SpanCell::new("bound\u{AD} ing box")]],
+                header_rows: 0,
+            },
+            None,
+        );
+        let out = layout_blocks(&page_with(1, vec![]), &[table]);
+        assert_eq!(out[0].rows.as_ref().unwrap()[0][0].text, "bounding box");
+    }
+
+    #[test]
+    fn page_without_projected_lines_falls_back_to_plain_text() {
         let mut p = page_with(1, vec![]);
-        p.text = "hello".into();
-        let out = render_document(&[p]);
-        assert!(out.contains("```text"));
-        assert!(out.contains("hello"));
+        p.text = "    hello   world\n\n\n  a_b *c*\n".into();
+        assert_eq!(
+            render_page_markdown(&p, None),
+            "hello   world\n\na_b \\*c\\*"
+        );
+    }
+
+    #[test]
+    fn blank_page_renders_empty() {
+        let mut p = page_with(1, vec![]);
+        p.text = " \n\n".into();
+        assert_eq!(render_page_markdown(&p, None), "");
     }
 
     #[test]

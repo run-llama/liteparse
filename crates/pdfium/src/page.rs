@@ -3,9 +3,9 @@ use std::marker::PhantomData;
 use crate::bitmap::Bitmap;
 use crate::document::{Document, FormEnvironment};
 use crate::error::PdfiumError;
-use crate::ffi;
 use crate::text_page::TextPage;
 use crate::types::{Color, RectF};
+use crate::{ffi, ffi_fn};
 
 /// Bounding box of an embedded image object on a page.
 /// Coordinates are in PDF points with top-left origin (Y-down).
@@ -255,6 +255,26 @@ pub struct Page<'doc, 'lib: 'doc> {
 }
 
 impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
+    /// Whether the document's viewer preferences set `/Direction /R2L`. PDFium then hands
+    /// back the pieces of a left-to-right line that needs bidi reordering in right-to-left
+    /// order, so text extraction has to put them back.
+    pub fn viewer_direction_is_r2l(&self) -> bool {
+        let Some(get_name) = ffi_fn!(FPDF_VIEWERREF_GetName) else {
+            return false;
+        };
+        let mut buf = [0 as std::os::raw::c_char; 8];
+        let len = unsafe {
+            get_name(
+                self.doc_handle,
+                c"Direction".as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as std::os::raw::c_ulong,
+            )
+        };
+        // `len` counts the trailing NUL; a value longer than the buffer is not "R2L".
+        len == 4 && buf[..3].iter().map(|&b| b as u8).eq(*b"R2L")
+    }
+
     /// Page width in raw MediaBox units, exactly as PDFium reports it
     /// (ignores `/UserUnit`; multiply by [`Self::user_unit`] for the real
     /// size, or use [`Self::viewport_size`] which already does).
@@ -2260,51 +2280,26 @@ mod tests {
 
     /// 200x100 page: one image on the page, one in a form, one in a nested form.
     fn form_images_pdf() -> Vec<u8> {
-        fn stream(dict: &str, content: &str) -> String {
-            format!(
-                "<< {dict} /Length {} >>\nstream\n{content}\nendstream",
-                content.len()
-            )
-        }
+        use crate::test_pdf::stream;
         let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R /Fx1 6 0 R >> >> >>".to_string(),
-            stream("", "q 30 0 0 30 150 10 cm /Im1 Do Q q /Fx1 Do Q"),
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R /Fx1 6 0 R >> >> >>".to_vec(),
+            stream("", b"q 30 0 0 30 150 10 cm /Im1 Do Q q /Fx1 Do Q"),
             stream(
                 "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode",
-                "00FFFF00>",
+                b"00FFFF00>",
             ),
             stream(
                 "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [2 0 0 2 10 5] /Resources << /XObject << /Im1 5 0 R /Fx2 7 0 R >> >>",
-                "q 40 0 0 20 5 10 cm /Im1 Do Q q /Fx2 Do Q",
+                b"q 40 0 0 20 5 10 cm /Im1 Do Q q /Fx2 Do Q",
             ),
             stream(
                 "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Matrix [1 0 0 1 50 0] /Resources << /XObject << /Im1 5 0 R >> >>",
-                "q 10 0 0 10 0 0 cm /Im1 Do Q",
+                b"q 10 0 0 10 0 0 cm /Im1 Do Q",
             ),
         ];
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", i + 1).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(
-            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-        );
-        for offset in offsets {
-            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        pdf
+        crate::test_pdf::pdf(&objects)
     }
 
     #[test]
@@ -2388,26 +2383,7 @@ mod tests {
             "<< /Type /Annot /Subtype /Highlight /Rect [10 20 100 40] /QuadPoints [10 40 100 40 10 20 100 20] /Contents (review this) /T (Reviewer) /CreationDate (D:20260102030405Z) /M (D:20260103040506Z) >>",
             "<< /Type /Annot /Subtype /Link /Rect [10 50 100 70] /Border [0 0 0] /A << /S /URI /URI (https://example.com) >> >>",
         ];
-        let mut pdf = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::with_capacity(objects.len());
-        for (index, object) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        pdf.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in offsets {
-            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        pdf
+        crate::test_pdf::pdf(&objects)
     }
 
     #[test]

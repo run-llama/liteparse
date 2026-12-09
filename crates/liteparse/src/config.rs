@@ -72,6 +72,11 @@ pub struct LiteParseConfig {
     /// its package is installed (`lit models pull ocria-nano`), else Tesseract.
     #[serde(default)]
     pub ocr_backend: Option<OcrBackend>,
+    /// Let ocria-nano read large pages of dense small text (newspapers, gazettes) in overlapping
+    /// tiles at full resolution. Slower on those pages (about 2.5x); other pages are unaffected.
+    /// Default `false` while it is evaluated.
+    #[serde(default)]
+    pub ocr_tiling: bool,
     /// Maximum number of pages to parse.
     pub max_pages: usize,
     /// Specific pages to parse (e.g., "1-5,10,15-20"). None means all pages.
@@ -94,6 +99,9 @@ pub struct LiteParseConfig {
     pub output_format: OutputFormat,
     /// Keep very small text that would normally be filtered out.
     pub preserve_very_small_text: bool,
+    /// Fold typographic quotes and dashes to ASCII in native PDF text. Default true.
+    #[serde(default = "default_true")]
+    pub normalize_punctuation: bool,
     /// Password for encrypted/protected documents.
     pub password: Option<String>,
     /// Suppress progress output.
@@ -392,13 +400,23 @@ impl LiteParseConfig {
     }
 }
 
+/// Whether a built-in OCR engine can run without further setup: Tesseract when compiled in,
+/// else ocria-nano when compiled in and its models are installed.
+fn builtin_ocr_available() -> bool {
+    #[cfg(all(feature = "ocria-nano", not(target_arch = "wasm32")))]
+    if crate::ocr::ocria::installed() {
+        return true;
+    }
+    cfg!(feature = "tesseract")
+}
+
 impl Default for LiteParseConfig {
     fn default() -> Self {
         Self {
             ocr_language: "eng".to_string(),
-            // OCR is on by default only when a built-in engine is compiled in
-            // (the `tesseract` feature). Builds without a built-in engine
-            // (`tesseract` disabled, or WASM) default to OFF, so a consumer that
+            // OCR is on by default only when a built-in engine is available
+            // (the `tesseract` feature, or an installed `ocria-nano`). Builds
+            // without one (neither engine, or WASM) default to OFF, so a consumer that
             // just wants native text extraction works out of the box instead of
             // hitting "OCR enabled but no engine available". OCR is still fully
             // available in those builds by opting in explicitly: set
@@ -406,7 +424,7 @@ impl Default for LiteParseConfig {
             // WASM, an `ocrEngine` callback). That explicit request still fails
             // fast if no engine is reachable, so a real misconfiguration is
             // never silently swallowed.
-            ocr_enabled: cfg!(feature = "tesseract"),
+            ocr_enabled: builtin_ocr_available(),
             ocr_page_images: HashMap::new(),
             ocr_server_url: None,
             ocr_server_headers: Vec::new(),
@@ -418,9 +436,11 @@ impl Default for LiteParseConfig {
             target_pages: None,
             extract_screenshots: false,
             continue_on_page_error: false,
+            ocr_tiling: false,
             dpi: None,
             output_format: OutputFormat::Json,
             preserve_very_small_text: false,
+            normalize_punctuation: true,
             password: None,
             quiet: false,
             num_workers: default_num_workers(),
@@ -573,8 +593,8 @@ mod tests {
     fn test_default_config() {
         let c = LiteParseConfig::default();
         assert_eq!(c.ocr_language, "eng");
-        // OCR defaults on only when a built-in engine is compiled in.
-        assert_eq!(c.ocr_enabled, cfg!(feature = "tesseract"));
+        // OCR defaults on only when a built-in engine is available.
+        assert_eq!(c.ocr_enabled, builtin_ocr_available());
         assert_eq!(c.max_pages, 1000);
         assert!(!c.extract_screenshots);
         assert!(!c.continue_on_page_error);

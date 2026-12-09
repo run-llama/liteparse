@@ -25,13 +25,10 @@ const DEDUP_MAX_CELLS_PER_ITEM: i64 = 64;
 
 /// Open a PDF from path or bytes with an optional password.
 ///
-/// The returned [`Document`] borrows from the provided [`Library`], which
-/// holds the process-global PDFium lock. The lock is released when the
-/// `Library` is dropped, so callers must keep `lib` alive for as long as any
-/// `Document` / `Page` / `TextPage` etc. derived from it is in use.
+/// The document borrows `lib` (the PDFium lock) and `input`.
 pub(crate) fn load_document_from_input<'lib>(
     lib: &'lib Library,
-    input: &PdfInput,
+    input: &'lib PdfInput,
     password: Option<&str>,
 ) -> Result<Document<'lib>, LiteParseError> {
     match input {
@@ -223,6 +220,60 @@ struct PageExtraction {
     flattened_form_widgets: bool,
 }
 
+/// If >= 70% of the page's non-whitespace native glyphs share one non-zero
+/// visual quarter-turn rotation (90°, 180°, or 270°), return the CW quarter
+/// turns (1, 2, or 3) needed to bring the page upright.
+fn detect_native_page_rotation(page: &pdfium::Page) -> u8 {
+    let page_rotation = page.rotation();
+    // Only auto-upright pages that actually carry a non-zero PDF /Rotate;
+    // portrait pages (/Rotate 0) with a sideways landscape table are handled
+    // downstream without rotating the whole page.
+    if page_rotation == 0 {
+        return 0;
+    }
+    let Ok(text_page) = page.text() else {
+        return 0;
+    };
+    let count = text_page.char_count();
+    if count < 20 {
+        return 0;
+    }
+    let mut chars = [0usize; 4];
+    let mut total = 0usize;
+    for i in 0..count {
+        let ch = text_page.char_at_unchecked(i);
+        let u = ch.unicode();
+        if u <= 0x20 || char::from_u32(u).is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let angle = ch.angle();
+        if angle < 0.0 {
+            continue;
+        }
+        let visual = if ch.font_size() < 0.0 {
+            angle + std::f32::consts::PI
+        } else {
+            angle
+        };
+        let deg = adjust_angle_for_rotation(visual, page_rotation).to_degrees();
+        let q = ((deg.rem_euclid(360.0) / 90.0).round() as usize) % 4;
+        chars[q] += 1;
+        total += 1;
+        if total >= 400 {
+            break;
+        }
+    }
+    if total < 20 {
+        return 0;
+    }
+    let (q, &top) = chars.iter().enumerate().max_by_key(|&(_, c)| *c).unwrap();
+    if q != 0 && (top as f32) >= (total as f32) * 0.7 {
+        ((4 - q) % 4) as u8
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_single_page(
     document: &Document,
@@ -237,7 +288,14 @@ fn extract_single_page(
     let mut images = Vec::new();
     let mut image_error_count = 0u32;
     let mut flattened_form_widgets = false;
-    let page = document.page(page_index)?;
+    let mut page = document.page(page_index)?;
+    let auto_upright_turns = detect_native_page_rotation(&page);
+    if auto_upright_turns != 0 {
+        let new_rot = (page.rotation() + auto_upright_turns as i32).rem_euclid(4);
+        page.set_rotation(new_rot);
+        drop(page);
+        page = document.page(page_index)?;
+    }
     let raw_page_width = page.width();
     let raw_page_height = page.height();
     let view_box = page.view_box().unwrap_or(RectF {
@@ -345,6 +403,14 @@ fn extract_single_page(
     // `widget_text_rects` is empty for the overwhelming majority of pages —
     // documents with no AcroForm catalog never even reach the annotation
     // walk — so the whole path costs one `form_type()` call for most files.
+    let need_decor_words = !output_options.emit_word_boxes && has_thin_h_graphics(&graphics);
+    let text_opts = if need_decor_words {
+        let mut o = output_options.clone();
+        o.emit_word_boxes = true;
+        o
+    } else {
+        output_options.clone()
+    };
     let extract_text = |page: &Page| -> Result<Vec<TextItem>, LiteParseError> {
         let text_page = page.text()?;
         let spans = page_math_spans(
@@ -362,7 +428,7 @@ fn extract_single_page(
             &text_page,
             &view_box,
             glyph_resolver,
-            output_options,
+            &text_opts,
             &consumed,
         )?;
         items.extend(emitted.into_iter().map(math_item));
@@ -399,13 +465,19 @@ fn extract_single_page(
             None => extract_text(&document.page(page_index)?)?,
         }
     };
+    crate::encoding_repair::repair_text_items(&mut text_items);
     assign_links(&mut text_items, &links);
-    assign_strikethrough(&mut text_items, &graphics);
-    assign_underline(&mut text_items, &graphics);
+    assign_text_decorations(&mut text_items, &graphics);
+    if need_decor_words {
+        for item in &mut text_items {
+            item.words.clear();
+        }
+    }
 
     Ok(PageExtraction {
         page: LitePage {
             ocr_deskew: None,
+            auto_upright_turns,
             page_number: page_number as usize,
             page_label: document.page_label(page_index),
             page_width,
@@ -512,6 +584,8 @@ pub struct ExtractionOutputOptions {
     pub split_scripts: bool,
     /// Keep native text hidden by rectangular clips (e.g. overflow in a fixed-height cell).
     pub keep_clipped_text: bool,
+    /// Keep native typographic quotes and dashes instead of folding them to ASCII.
+    pub preserve_punctuation: bool,
 }
 
 fn non_empty(value: &Option<String>) -> Option<String> {
@@ -634,15 +708,65 @@ const STRIKE_MAX_THICKNESS_PT: f32 = 2.0;
 /// A strike line must horizontally cover at least this fraction of the item.
 const STRIKE_MIN_COVER_FRACTION: f32 = 0.6;
 
-/// Mark text items whose vertical *middle* band is crossed by a thin horizontal
-/// line (a strikethrough). The line may be drawn as a `Stroke` or as a thin
-/// filled `Rect`. Underlines (near the baseline) and overlines (near the top)
-/// are excluded by the band check; table rules / HRs almost never pass through
-/// the middle of a glyph run, and the per-item width-coverage gate keeps long
-/// dividers from tagging incidental text they happen to cross.
-fn assign_strikethrough(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
-    // Reduce graphics to horizontal segments: (xmin, xmax, y_center).
-    let mut segs: Vec<(f32, f32, f32)> = Vec::new();
+/// Fast check for whether a page has any thin horizontal vector graphic that
+/// could be an underline or strikethrough (so we only emit temporary word boxes
+/// on pages that actually need partial-item decoration splitting).
+fn has_thin_h_graphics(graphics: &[GraphicPrimitive]) -> bool {
+    graphics.iter().any(|g| match g {
+        GraphicPrimitive::Stroke {
+            x1,
+            y1,
+            x2,
+            y2,
+            width,
+            ..
+        } => {
+            let dy = (y1 - y2).abs();
+            let dx = (x1 - x2).abs();
+            dy <= STRIKE_MAX_THICKNESS_PT && *width <= STRIKE_MAX_THICKNESS_PT && dx > dy
+        }
+        GraphicPrimitive::Rect { bbox, .. } => {
+            bbox.height <= STRIKE_MAX_THICKNESS_PT && bbox.width > bbox.height
+        }
+    })
+}
+
+/// Merge collinear touching/overlapping horizontal segments `(x0, x1, y)` within
+/// 1 pt vertically and 2 pt horizontally (handles Word redlines split into
+/// per-word or per-color pieces).
+fn merge_h_segs(mut segs: Vec<(f32, f32, f32)>) -> Vec<(f32, f32, f32)> {
+    if segs.len() <= 1 {
+        return segs;
+    }
+    segs.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.total_cmp(&b.0)));
+    let mut merged: Vec<(f32, f32, f32)> = Vec::with_capacity(segs.len());
+    let mut i = 0;
+    while i < segs.len() {
+        let y0 = segs[i].2;
+        let mut j = i + 1;
+        while j < segs.len() && (segs[j].2 - y0).abs() <= 1.0 {
+            j += 1;
+        }
+        let row = &mut segs[i..j];
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut cur = row[0];
+        for &(x0, x1, y) in &row[1..] {
+            if x0 <= cur.1 + 2.0 {
+                cur.1 = cur.1.max(x1);
+                cur.2 = (cur.2 + y) * 0.5;
+            } else {
+                merged.push(cur);
+                cur = (x0, x1, y);
+            }
+        }
+        merged.push(cur);
+        i = j;
+    }
+    merged
+}
+
+fn collect_strike_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)> {
+    let mut segs = Vec::new();
     for g in graphics {
         match g {
             GraphicPrimitive::Stroke {
@@ -660,47 +784,17 @@ fn assign_strikethrough(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
                 }
             }
             GraphicPrimitive::Rect { bbox, .. } => {
-                // A thin, wide filled rect acts as a line.
                 if bbox.height <= STRIKE_MAX_THICKNESS_PT && bbox.width > bbox.height {
                     segs.push((bbox.x, bbox.x + bbox.width, bbox.y + bbox.height * 0.5));
                 }
             }
         }
     }
-    if segs.is_empty() {
-        return;
-    }
-
-    for item in items.iter_mut() {
-        // A fraction bar runs through the middle of its math item.
-        if item.math || item.width <= 0.0 || item.height <= 0.0 || item.text.trim().is_empty() {
-            continue;
-        }
-        // Viewport space is top-left origin, so `y` is the top edge. The middle
-        // band sits below the top and above the baseline, excluding over/underlines.
-        let band_top = item.y + item.height * 0.20;
-        let band_bot = item.y + item.height * 0.65;
-        let (ix0, ix1) = (item.x, item.x + item.width);
-        for &(sx0, sx1, sy) in &segs {
-            if sy < band_top || sy > band_bot {
-                continue;
-            }
-            let overlap = (ix1.min(sx1) - ix0.max(sx0)).max(0.0);
-            if overlap >= item.width * STRIKE_MIN_COVER_FRACTION {
-                item.strike = true;
-                break;
-            }
-        }
-    }
+    merge_h_segs(segs)
 }
 
-/// Mark text items underlined by a thin horizontal line just below their baseline. Unlike a
-/// strikethrough, an underline is judged per line rather than per item: the text sitting on it
-/// must cover most of its length, so table borders, rules and dividers (which run on past the
-/// text above them) underline nothing, while one underline under several word items marks them
-/// all.
-fn assign_underline(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
-    let mut segs: Vec<(f32, f32, f32)> = Vec::new();
+fn collect_underline_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)> {
+    let mut segs = Vec::new();
     for g in graphics {
         match g {
             GraphicPrimitive::Stroke {
@@ -727,13 +821,62 @@ fn assign_underline(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
             }
         }
     }
-    for &(sx0, sx1, sy) in &segs {
+    merge_h_segs(segs)
+}
+
+/// Mark strikethrough and underline decorations on `items`, splitting partially
+/// covered items into `style_pieces` using their per-word boxes so partial-line
+/// underlines/redlines render only the decorated words.
+fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
+    let strike_segs = collect_strike_segs(graphics);
+    let ul_segs = collect_underline_segs(graphics);
+    if strike_segs.is_empty() && ul_segs.is_empty() {
+        return;
+    }
+
+    let mut word_flags: Vec<Vec<(bool, bool)>> = items
+        .iter()
+        .map(|it| vec![(it.strike, it.underline); it.words.len()])
+        .collect();
+
+    // 1. Strikethrough
+    for (idx, item) in items.iter_mut().enumerate() {
+        if item.math || item.width <= 0.0 || item.height <= 0.0 || item.text.trim().is_empty() {
+            continue;
+        }
+        let band_top = item.y + item.height * 0.20;
+        let band_bot = item.y + item.height * 0.65;
+        let (ix0, ix1) = (item.x, item.x + item.width);
+        for &(sx0, sx1, sy) in &strike_segs {
+            if sy < band_top || sy > band_bot || sx1 <= ix0 || sx0 >= ix1 {
+                continue;
+            }
+            let overlap = (ix1.min(sx1) - ix0.max(sx0)).max(0.0);
+            if overlap >= item.width * STRIKE_MIN_COVER_FRACTION {
+                item.strike = true;
+                for wf in &mut word_flags[idx] {
+                    wf.0 = true;
+                }
+            } else if !item.words.is_empty() {
+                for (wi, w) in item.words.iter().enumerate() {
+                    if w.width <= 0.0 {
+                        continue;
+                    }
+                    let wov = ((w.x + w.width).min(sx1) - w.x.max(sx0)).max(0.0);
+                    if wov >= w.width * STRIKE_MIN_COVER_FRACTION {
+                        word_flags[idx][wi].0 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Underline (judged per line with the 70% coverage guard)
+    for &(sx0, sx1, sy) in &ul_segs {
         let len = sx1 - sx0;
         if len < 2.0 {
             continue;
         }
-        // Items whose baseline region the line runs under: below the lower fifth of the box,
-        // at most a quarter of the box height (2 pt floor) beneath it.
         let on: Vec<usize> = items
             .iter()
             .enumerate()
@@ -753,7 +896,6 @@ fn assign_underline(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
         if on.is_empty() {
             continue;
         }
-        // Covered length of the line (union of the items' clipped extents).
         let mut spans: Vec<(f32, f32)> = on
             .iter()
             .map(|&i| (items[i].x.max(sx0), (items[i].x + items[i].width).min(sx1)))
@@ -775,6 +917,98 @@ fn assign_underline(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
             let overlap = ((it.x + it.width).min(sx1) - it.x.max(sx0)).max(0.0);
             if overlap >= it.width * 0.5 {
                 it.underline = true;
+                for wf in &mut word_flags[i] {
+                    wf.1 = true;
+                }
+            } else if !it.words.is_empty() {
+                for (wi, w) in it.words.iter().enumerate() {
+                    if w.width <= 0.0 {
+                        continue;
+                    }
+                    let wov = ((w.x + w.width).min(sx1) - w.x.max(sx0)).max(0.0);
+                    if wov >= w.width * 0.5 {
+                        word_flags[i][wi].1 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Materialize `style_pieces` for items with mixed per-word strike/underline
+    for (idx, item) in items.iter_mut().enumerate() {
+        let wf = &word_flags[idx];
+        if wf.is_empty() || !item.style_pieces.is_empty() {
+            continue;
+        }
+        let first = wf[0];
+        if wf.iter().all(|&f| f == first) {
+            item.strike = first.0;
+            item.underline = first.1;
+            continue;
+        }
+        let mut pieces = Vec::new();
+        let mut wi = 0;
+        while wi < wf.len() {
+            let (s, u) = wf[wi];
+            let mut wj = wi + 1;
+            while wj < wf.len() && wf[wj] == (s, u) {
+                wj += 1;
+            }
+            let mut text = String::new();
+            let mut x0 = f32::INFINITY;
+            let mut x1 = f32::NEG_INFINITY;
+            for w in &item.words[wi..wj] {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&w.text);
+                x0 = x0.min(w.x);
+                x1 = x1.max(w.x + w.width);
+            }
+            let mut piece = item.clone();
+            piece.text = text;
+            piece.x = x0;
+            piece.width = (x1 - x0).max(0.0);
+            piece.strike = s;
+            piece.underline = u;
+            piece.style_pieces = Vec::new();
+            piece.words = Vec::new();
+            pieces.push(piece);
+            wi = wj;
+        }
+        item.strike = false;
+        item.underline = false;
+        item.style_pieces = pieces;
+    }
+}
+
+/// Mark text items whose vertical *middle* band is crossed by a thin horizontal
+/// line (a strikethrough). The line may be drawn as a `Stroke` or as a thin
+/// filled `Rect`. Underlines (near the baseline) and overlines (near the top)
+/// are excluded by the band check; table rules / HRs almost never pass through
+/// the middle of a glyph run, and the per-item width-coverage gate keeps long
+/// dividers from tagging incidental text they happen to cross.
+#[cfg(test)]
+fn assign_strikethrough(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
+    let segs = collect_strike_segs(graphics);
+    if segs.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        if item.math || item.width <= 0.0 || item.height <= 0.0 || item.text.trim().is_empty() {
+            continue;
+        }
+        let band_top = item.y + item.height * 0.20;
+        let band_bot = item.y + item.height * 0.65;
+        let (ix0, ix1) = (item.x, item.x + item.width);
+        for &(sx0, sx1, sy) in &segs {
+            if sy < band_top || sy > band_bot {
+                continue;
+            }
+            let overlap = (ix1.min(sx1) - ix0.max(sx0)).max(0.0);
+            if overlap >= item.width * STRIKE_MIN_COVER_FRACTION {
+                item.strike = true;
+                break;
             }
         }
     }
@@ -1594,13 +1828,19 @@ pub(crate) fn is_combining_mark(c: char) -> bool {
 /// Fold typographic punctuation to its ASCII equivalent so extracted text
 /// matches plain-ASCII transcriptions: curly quotes → `'`/`"`, the dash family
 /// (en/em/figure/non-breaking/minus) → `-`. Applied to every decoded character
-/// at extraction time so all output formats are consistent.
-fn normalize_punct(c: char) -> char {
+/// at extraction time so all output formats are consistent. `keep_typographic`
+/// (the `normalize_punctuation: false` opt-out) skips the quote/dash folding;
+/// math alphanumerics are always folded.
+fn normalize_punct(c: char, keep_typographic: bool) -> char {
     match c {
-        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => '\'',
-        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => '"',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' if !keep_typographic => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' if !keep_typographic => '"',
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-        | '\u{2212}' => '-',
+        | '\u{2212}'
+            if !keep_typographic =>
+        {
+            '-'
+        }
         '\u{1D400}'..='\u{1D7FF}' => fold_math_alphanumeric(c),
         _ => c,
     }
@@ -1628,7 +1868,26 @@ fn misdecoded_ti_ligature(
     }
     let prev = at(i - 1);
     if c == '9' {
-        return prev.is_some_and(|x| x.is_lowercase());
+        if !prev.is_some_and(|x| x.is_lowercase()) {
+            return false;
+        }
+        // Hex literals and alphanumeric codes ("003d3c9f", "0076e9f4") carry lowercase hex
+        // letters around a real '9'; reject if the enclosing alphanumeric token has any other digit.
+        let has_other_digit = |step: i32| -> bool {
+            let mut k = i + step;
+            let mut n = 0;
+            while (0..char_count).contains(&k) && n < 32 {
+                match at(k) {
+                    Some(x) if x.is_ascii_digit() => return true,
+                    Some(x) if x.is_alphanumeric() => {}
+                    _ => break,
+                }
+                k += step;
+                n += 1;
+            }
+            false
+        };
+        return !has_other_digit(-1) && !has_other_digit(1);
     }
     // word-initial "ti" (":me", ":cket") follows a space; the width test below decides it
     if !prev.is_some_and(|x| x.is_lowercase() || x.is_whitespace()) {
@@ -1945,6 +2204,7 @@ fn extract_page_text_items_pass(
     const MAX_INLINE_GAP: f32 = 15.0;
 
     let debug = std::env::var("LITEPARSE_DEBUG").is_ok();
+    let viewer_r2l = page.viewer_direction_is_r2l();
     let dbg_gaps = std::env::var("LITEPARSE_DEBUG_GAPS").is_ok();
     // Empirical per-font space calibration: for fonts that expose no
     // space-glyph metric, recover the genuine inter-word gap from the spaces
@@ -1986,6 +2246,8 @@ fn extract_page_text_items_pass(
     );
 
     let (tracking_spaces, tracking) = tracking_generated_spaces(text_page, char_count);
+    // Built on the first unmapped composite-font glyph; most pages never need it.
+    let mut unicode_coded_fonts: Option<std::collections::HashSet<usize>> = None;
     for i in 0..char_count {
         let ch = text_page.char_at_unchecked(i);
         let cv = CharView {
@@ -2041,6 +2303,29 @@ fn extract_page_text_items_pass(
         let (c, ligature_tail): (char, &str) = if let Some(s) = decoded {
             let mut it = s.chars();
             (it.next().unwrap(), it.as_str())
+        } else if unicode >= 0x20
+            && !is_generated
+            && cv.has_unicode_map_error()
+            && obj_meta
+                .meta_for(&ch, cv.text_object())
+                .font
+                .as_ref()
+                .is_some_and(|f| {
+                    is_composite_font(f.font_type())
+                        && !unicode_coded_fonts
+                            .get_or_insert_with(|| {
+                                unicode_coded_composite_fonts(text_page, char_count)
+                            })
+                            .contains(&(f.handle() as usize))
+                })
+        {
+            // A composite (CID) font glyph with no Unicode mapping: PDFium passes
+            // the raw CID through as the code point, which reads as a real letter
+            // of whatever script that number lands in (Identity-H subscripts come
+            // out as Oriya/Tamil, #727). Emit U+FFFD instead so the loss stays
+            // visible, as other extractors do. Fonts whose codes are Unicode
+            // (Tesseract's GlyphLessFont) keep the raw code: it is the right text.
+            ('\u{FFFD}', "")
         } else {
             match unicode {
                 0x01 => (' ', ""), // SOH → space: buggy subset fonts (e.g. some
@@ -2077,7 +2362,7 @@ fn extract_page_text_items_pass(
                 },
             }
         };
-        let c = normalize_punct(c);
+        let c = normalize_punct(c, output_options.preserve_punctuation);
         let (c, ligature_tail) = if ligature_tail.is_empty()
             && decoded.is_none()
             && misdecoded_ti_ligature(text_page, i, char_count, c, &cv)
@@ -2166,9 +2451,22 @@ fn extract_page_text_items_pass(
             continue;
         };
         let vp_strict = vp_xform.transform_bounds(&strict_rect);
-        let baseline = ch
-            .origin()
-            .map(|(ox, oy)| vp_xform.transform_point(ox as f32, oy as f32).1);
+        // A quarter-turned character is compared in its run's reading frame
+        // (see `RunFrame`); a run never mixes frames.
+        let frame = RunFrame::of(char_rotation_deg(
+            ch.angle(),
+            obj_meta.meta_for(&ch, cv.text_object()).font_size,
+            page_rotation,
+        ));
+        if seg.has_content && seg.frame != frame {
+            seg.flush(&mut items);
+        }
+        let vp_loose = frame.to_frame(&vp_loose);
+        let vp_strict = frame.to_frame(&vp_strict);
+        let baseline = ch.origin().map(|(ox, oy)| {
+            let (x, y) = vp_xform.transform_point(ox as f32, oy as f32);
+            frame.y_of(x, y)
+        });
 
         if seg.has_content {
             // Use viewport-space coordinates for gap/overlap checks
@@ -2214,8 +2512,26 @@ fn extract_page_text_items_pass(
             // Combining marks (a separately drawn acute over an earlier "e")
             // jump back by design; leave them to the run they were drawn in.
             let backward_jump = char_w > 0.0 && gap < -(char_w * 3.0) && !is_combining_mark(c);
+            // In a document whose viewer preferences set `/Direction /R2L`, PDFium hands back
+            // the pieces of a left-to-right line in right-to-left order once the line needs
+            // bidi reordering (a decomposed "™" is enough), which turns "W.I.S.E.-CSI" into
+            // ".-E.S.I.WCSI". There, a glyph that ends before the run so far begins is such a
+            // piece: start a new run so each piece keeps its own position and projection puts
+            // them back in order. Other documents jump back like this for ordinary reasons (a
+            // line number drawn after its line), and their spacing must stay as drawn.
+            let reversed_run = viewer_r2l
+                && !seg.dir_is_rtl(c)
+                && !is_rtl_char(c)
+                && !seg.text.chars().next_back().is_some_and(is_rtl_char)
+                && !is_combining_mark(c)
+                && seg.rotation_deg.abs() < 1.0
+                && vp_strict.right > vp_strict.left
+                && vp_strict.right <= seg.vp_left.min(seg.last_char_left) + 0.25
+                && y_overlap
+                && (seg.vp_top..=seg.vp_bottom)
+                    .contains(&((vp_strict.top + vp_strict.bottom) / 2.0));
             let very_large_backward_jump =
-                (seg_width > 20.0 && gap < -(seg_width * 0.5)) || backward_jump;
+                (seg_width > 20.0 && gap < -(seg_width * 0.5)) || backward_jump || reversed_run;
             // 4. Baseline step: the glyph sits on a baseline well above or below the
             //    previous glyph's, at a size the strict boxes still overlap (a line set
             //    a few points above the run's own, right after it). Only upright
@@ -2332,6 +2648,9 @@ fn extract_page_text_items_pass(
                     && (vp_loose.bottom - vp_loose.top).abs()
                         < 0.85 * (seg.vp_bottom - seg.vp_top).abs())
                 .then_some((seg.vp_top, seg.vp_bottom));
+                if reversed_run {
+                    seg.reversed = true;
+                }
                 seg.flush(&mut items);
                 let meta = obj_meta.meta_for(&ch, cv.text_object());
                 seg.start(
@@ -2345,6 +2664,7 @@ fn extract_page_text_items_pass(
                     &meta,
                 );
                 seg.host_band = host;
+                seg.reversed = reversed_run;
                 seg.append_ligature_tail(ligature_tail);
             } else if seg.pending_space {
                 let avg_cw = seg.avg_char_width();
@@ -2427,9 +2747,12 @@ fn extract_page_text_items_pass(
                 let thresh = if space_w > 0.0 {
                     // Tight setting squeezes word spaces below the font's space advance
                     // (2.3pt gaps against a 4.2pt space fused "believeIamjust"); the spaces
-                    // the page does print say how wide its word spaces really are.
+                    // the page does print say how wide its word spaces really are. Floor at
+                    // max(0.35 * space_w, 0.12 * em_vp) so condensed/overlapping spaces in
+                    // another part of the page never collapse `thresh` into intra-word kerning.
+                    let floor = (0.35 * space_w).max(0.12 * em_vp);
                     match calibrated {
-                        Some(cal) if cal < 0.7 * space_w => {
+                        Some(cal) if cal < 0.7 * space_w && cal >= floor => {
                             tight_spacing = true;
                             cal
                         }
@@ -2438,7 +2761,9 @@ fn extract_page_text_items_pass(
                 } else {
                     // No space-glyph metric: fall back to a fixed em fraction when we lack
                     // enough samples for the font.
-                    calibrated.unwrap_or(0.35 * em_vp)
+                    calibrated
+                        .map(|cal| cal.max(0.12 * em_vp))
+                        .unwrap_or(0.35 * em_vp)
                 };
                 if both_alnum && thresh > 0.0 && loose_gap > thresh {
                     seg.text.push(' ');
@@ -2464,6 +2789,7 @@ fn extract_page_text_items_pass(
     }
 
     seg.flush(&mut items);
+    fix_reversed_runs(&mut items, &seg.reversed_items);
 
     // Drop items entirely outside the page view box. Print-spread / imposed
     // PDFs carry the neighbouring page's text at x beyond the page edge in
@@ -2607,7 +2933,9 @@ fn page_math_spans(
                     })
             })
         });
-        let text = if let Some(c) = named.or_else(|| {
+        let text = if crate::tex_math::always_use_char_code(&font_name) {
+            RawText::Code(cv.char_code())
+        } else if let Some(c) = named.or_else(|| {
             glyph_decoder
                 .decode(&cv, unicode)
                 .and_then(|d| d.chars().next())
@@ -3060,6 +3388,103 @@ pub(crate) fn apply_content_filters(
     }
 }
 
+/// What the reader sees as a character's rotation, in degrees, from PDFium's char angle.
+///
+/// PDFium's per-char angle comes from the char matrix (Tm × CTM, including
+/// horizontal scaling) and ignores the sign of the font size. A negative `Tf`
+/// operand scales glyph space by -1 on both axes, i.e. a 180° rotation, so a
+/// page that pairs a y-flipped CTM and `-100 Tz` with a negative font size
+/// renders perfectly upright while PDFium reports 180°. Fold the font-size
+/// sign back in.
+fn char_rotation_deg(angle_rad: f32, font_size: f32, page_rotation: i32) -> f32 {
+    if angle_rad < 0.0 {
+        return 0.0;
+    }
+    let visual = if font_size < 0.0 {
+        angle_rad + std::f32::consts::PI
+    } else {
+        angle_rad
+    };
+    adjust_angle_for_rotation(visual, page_rotation).to_degrees()
+}
+
+/// The frame a run's characters are compared in while it is assembled.
+///
+/// The run assembly below is written for horizontal text: gaps are measured
+/// along x, and a glyph that sits lower marks a wrapped line. A run turned a
+/// quarter turn advances along y instead, so in viewport coordinates its word
+/// gaps were read from the glyphs' ink heights, and a run reading top to
+/// bottom was cut at every glyph (each one sits "below" the last). Such a
+/// run's boxes are turned into its own reading frame first (x along the
+/// baseline, y towards the next line) and its item is turned back in `flush`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunFrame {
+    /// Horizontal text, and any angle that is not a quarter turn: viewport coordinates.
+    #[default]
+    Viewport,
+    /// Rotation 90: reads top to bottom, lines stack right to left.
+    Down,
+    /// Rotation 270: reads bottom to top, lines stack left to right.
+    Up,
+}
+
+impl RunFrame {
+    fn of(rotation_deg: f32) -> Self {
+        if (rotation_deg - 90.0).abs() <= 2.0 {
+            RunFrame::Down
+        } else if (rotation_deg - 270.0).abs() <= 2.0 {
+            RunFrame::Up
+        } else {
+            RunFrame::Viewport
+        }
+    }
+
+    /// A viewport point's distance towards the next line, the frame's y.
+    fn y_of(self, x: f32, y: f32) -> f32 {
+        match self {
+            RunFrame::Viewport => y,
+            RunFrame::Down => -x,
+            RunFrame::Up => x,
+        }
+    }
+
+    fn to_frame(self, r: &RectF) -> RectF {
+        match self {
+            RunFrame::Viewport => *r,
+            RunFrame::Down => RectF {
+                left: r.top,
+                top: -r.right,
+                right: r.bottom,
+                bottom: -r.left,
+            },
+            RunFrame::Up => RectF {
+                left: -r.bottom,
+                top: r.left,
+                right: -r.top,
+                bottom: r.right,
+            },
+        }
+    }
+
+    fn to_viewport(self, r: &RectF) -> RectF {
+        match self {
+            RunFrame::Viewport => *r,
+            RunFrame::Down => RectF {
+                left: -r.bottom,
+                top: r.left,
+                right: -r.top,
+                bottom: r.right,
+            },
+            RunFrame::Up => RectF {
+                left: r.top,
+                top: -r.right,
+                right: r.bottom,
+                bottom: -r.left,
+            },
+        }
+    }
+}
+
 /// Adjust character angle for page rotation.
 /// PDFium returns counter-clockwise angle in PDF space; page /Rotate is clockwise.
 fn adjust_angle_for_rotation(angle_rad: f32, page_rotation: i32) -> f32 {
@@ -3113,6 +3538,59 @@ fn median_f32(values: &[f32]) -> Option<f32> {
     } else {
         Some(v[mid])
     }
+}
+
+/// Type0 fonts and their CID descendants: their character codes are CIDs
+/// (glyph ids under Identity-H), which carry no Unicode meaning on their own.
+fn is_composite_font(font_type: FontType) -> bool {
+    matches!(
+        font_type,
+        FontType::Type0 | FontType::CidType0 | FontType::CidType2
+    )
+}
+
+/// Composite fonts on the page (by `FPDF_FONT` handle) whose character codes
+/// are Unicode: nearly every glyph PDFium did map has `unicode == char_code`.
+/// Tesseract's GlyphLessFont (the invisible text layer of OCR'd scans) is the
+/// common case: its identity ToUnicode range still leaves some glyphs (curly
+/// quotes, dashes, minus) flagged as unmapped, yet their raw codes are correct.
+fn unicode_coded_composite_fonts(
+    text_page: &TextPage,
+    char_count: i32,
+) -> std::collections::HashSet<usize> {
+    // font handle -> (mapped glyphs, mapped glyphs with unicode == char_code)
+    let mut tally: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut last_obj = None;
+    let mut last_font = None;
+    for i in 0..char_count {
+        let ch = text_page.char_at_unchecked(i);
+        if ch.is_generated() || ch.has_unicode_map_error() {
+            continue;
+        }
+        let unicode = ch.unicode();
+        if unicode <= 0x20 {
+            continue;
+        }
+        let obj = ch.text_object();
+        if obj != last_obj {
+            last_obj = obj;
+            last_font = obj
+                .and_then(|o| unsafe { Font::from_text_object(o) })
+                .filter(|f| is_composite_font(f.font_type()))
+                .map(|f| f.handle() as usize);
+        }
+        if let Some(font) = last_font {
+            let (mapped, same) = tally.entry(font).or_default();
+            *mapped += 1;
+            *same += (unicode == ch.char_code()) as usize;
+        }
+    }
+    tally
+        .into_iter()
+        .filter(|&(_, (mapped, same))| mapped >= 3 && same * 10 >= mapped * 9)
+        .map(|(font, _)| font)
+        .collect()
 }
 
 /// Check if a font is "buggy" based on its name and type.
@@ -3991,6 +4469,83 @@ fn dedup_same_line(a: &TextItem, b: &TextItem) -> bool {
     }
 }
 
+/// Clean up the runs split off a line PDFium handed back in right-to-left order (see
+/// `reversed_run`). The spaces it emitted between them sit on whichever side of a run the
+/// reordering left them, so a run is followed by a space only when the next run on its line
+/// starts a visible gap away. PDFium also mirrors the brackets it reorders: "(40)" comes back
+/// as ")", "40", "(" from left to right. A lone bracket is turned to face the text it
+/// touches: opening when only the run on its right abuts it, closing when only the one on
+/// its left does.
+fn fix_reversed_runs(items: &mut [TextItem], reversed: &[usize]) {
+    const PAIRS: [(char, char); 6] = [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('（', '）'),
+        ('［', '］'),
+        ('｛', '｝'),
+    ];
+    if reversed.is_empty() {
+        return;
+    }
+    // Upright items by top edge. A run's line-mates must overlap it vertically, so each run
+    // scans only the window from one tallest-item height above its top to its bottom,
+    // instead of the whole page (a dense reversed page splits into thousands of runs).
+    let mut upright: Vec<usize> = (0..items.len())
+        .filter(|&j| items[j].rotation == 0.0)
+        .collect();
+    upright.sort_unstable_by(|&a, &b| items[a].y.total_cmp(&items[b].y));
+    let max_h = upright
+        .iter()
+        .map(|&j| items[j].height)
+        .fold(0.0f32, f32::max);
+    for &i in reversed {
+        let it = &items[i];
+        let (left, right) = (it.x, it.x + it.width);
+        let same_line = |o: &TextItem| {
+            let overlap = (o.y + o.height).min(it.y + it.height) - o.y.max(it.y);
+            overlap > 0.5 * o.height.min(it.height) && o.rotation == 0.0
+        };
+        // A gap narrower than this is kerning or overhang, not a space.
+        let tol = 0.12 * it.height.max(1.0);
+        let mut next_gap = None::<f32>;
+        let mut abuts_left = false;
+        let start = upright.partition_point(|&j| items[j].y <= it.y - max_h);
+        for &j in &upright[start..] {
+            let o = &items[j];
+            if o.y >= it.y + it.height {
+                break;
+            }
+            if j == i || !same_line(o) {
+                continue;
+            }
+            if o.x + o.width > right && o.x > left {
+                let gap = o.x - right;
+                next_gap = Some(next_gap.map_or(gap, |g| g.min(gap)));
+            }
+            if o.x < left && ((o.x + o.width) - left).abs() <= tol {
+                abuts_left = true;
+            }
+        }
+        let followed_by_space = next_gap.is_some_and(|g| g > tol);
+        let abuts_right = next_gap.is_some_and(|g| g.abs() <= tol);
+        let mut chars = it.text.chars();
+        let lone_bracket = match (chars.next(), chars.next()) {
+            (Some(c), None) => PAIRS.iter().find(|(o, cl)| c == *o || c == *cl),
+            _ => None,
+        };
+        let item = &mut items[i];
+        item.followed_by_space = followed_by_space;
+        if let Some(&(open, close)) = lone_bracket {
+            match (abuts_left, abuts_right) {
+                (false, true) => item.text = open.to_string(),
+                (true, false) => item.text = close.to_string(),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Accumulates characters into a single TextItem segment.
 struct SegmentBuilder {
     text: String,
@@ -4036,6 +4591,8 @@ struct SegmentBuilder {
     font_is_embedded: bool,
     font: Option<Font>,
     rotation_deg: f32,
+    // Frame the segment's boxes are held in until `flush` (see `RunFrame`).
+    frame: RunFrame,
     text_width: f32,
     mcid: Option<i32>,
     fill_color: Option<String>,
@@ -4045,6 +4602,9 @@ struct SegmentBuilder {
     pending_space_generated: bool,
     has_content: bool,
     pending_space: bool,
+    // This run was split off a reversed line, and the indices of `items` that were.
+    reversed: bool,
+    reversed_items: Vec<usize>,
     // Per-word sub-boxes, finalized at each inter-word space break. The
     // currently-open word is accumulated in the `word_*` fields below and
     // flushed into `words` by `break_word`.
@@ -4099,6 +4659,7 @@ impl SegmentBuilder {
             font_is_embedded: false,
             font: None,
             rotation_deg: 0.0,
+            frame: RunFrame::Viewport,
             text_width: 0.0,
             mcid: None,
             fill_color: None,
@@ -4108,6 +4669,8 @@ impl SegmentBuilder {
             pending_space_generated: false,
             has_content: false,
             pending_space: false,
+            reversed: false,
+            reversed_items: Vec::new(),
             words: Vec::new(),
             cur_word: String::new(),
             word_left: f32::MAX,
@@ -4216,7 +4779,19 @@ impl SegmentBuilder {
             return 5.0;
         }
         if self.text_width > 0.0 {
-            self.text_width / self.char_count as f32
+            // `text_width` is summed from `font.glyph_width(..., self.font_size)`, which is in
+            // unscaled text-space units when the font size is baked into Tm/CTM (`Tf ≈ 1.0`).
+            // Scale to viewport points using the rendered em height when it is materially larger
+            // than `font_size`, matching the viewport-space `gap` comparisons.
+            let raw = self.text_width / self.char_count as f32;
+            let em_h = self
+                .last_char_loose_height
+                .max((self.vp_bottom - self.vp_top).abs());
+            if self.font_size > 0.0 && self.font_size <= 2.5 && em_h > self.font_size * 2.5 {
+                raw * (em_h / self.font_size)
+            } else {
+                raw
+            }
         } else {
             (self.vp_right - self.vp_left) / self.char_count as f32
         }
@@ -4325,26 +4900,9 @@ impl SegmentBuilder {
 
         self.font_weight = meta.font_weight;
 
-        // Angle adjusted for page rotation.
-        //
-        // PDFium's per-char angle comes from the char matrix (Tm × CTM,
-        // including horizontal scaling) and ignores the sign of the font
-        // size. A negative `Tf` operand scales glyph space by -1 on both
-        // axes, i.e. a 180° rotation, so a page that pairs a y-flipped CTM
-        // and `-100 Tz` with a negative font size renders perfectly upright
-        // while PDFium reports 180°. Fold the font-size sign back in so
-        // `rotation` describes what the reader sees.
-        let angle_rad = cv.ch.angle();
-        self.rotation_deg = if angle_rad >= 0.0 {
-            let visual = if meta.font_size < 0.0 {
-                angle_rad + std::f32::consts::PI
-            } else {
-                angle_rad
-            };
-            adjust_angle_for_rotation(visual, page_rotation).to_degrees()
-        } else {
-            0.0
-        };
+        // Angle adjusted for page rotation and the font-size sign.
+        self.rotation_deg = char_rotation_deg(cv.ch.angle(), meta.font_size, page_rotation);
+        self.frame = RunFrame::of(self.rotation_deg);
 
         // Font object for ascent/descent/glyph widths/buggy detection
         if let Some(font) = &meta.font {
@@ -4580,35 +5138,115 @@ impl SegmentBuilder {
         if !self.has_content {
             return;
         }
+        let items_before = items.len();
 
         self.break_word();
         if self.extract_text_metadata {
             self.char_codes.append(&mut self.pending_space_char_codes);
         }
+        // Visual-order RTL PDFs emit Hebrew/Arabic glyphs left-to-right (increasing x)
+        // within a word/run. Logical RTL always advances right-to-left (decreasing x).
+        // When every RTL letter pair in a pure-RTL segment strictly increases in x,
+        // reverse grapheme clusters (keeping combining marks attached to their base).
+        if self.dir_rtl == Some(true)
+            && self.rtl_spans.len() >= 2
+            && !self
+                .text
+                .chars()
+                .any(|c| c.is_alphabetic() && !is_rtl_char(c))
+        {
+            let mut ltr_steps = 0usize;
+            let mut rtl_steps = 0usize;
+            for w in self.rtl_spans.windows(2) {
+                let cx0 = 0.5 * (w[0].1 + w[0].2);
+                let cx1 = 0.5 * (w[1].1 + w[1].2);
+                if cx1 > cx0 + 0.5 {
+                    ltr_steps += 1;
+                } else if cx1 < cx0 - 0.5 {
+                    rtl_steps += 1;
+                }
+            }
+            if ltr_steps > 0 && rtl_steps == 0 {
+                let mut clusters: Vec<String> = Vec::new();
+                for ch in self.text.chars() {
+                    if is_combining_mark(ch) {
+                        if let Some(last) = clusters.last_mut() {
+                            last.push(ch);
+                        } else {
+                            clusters.push(ch.to_string());
+                        }
+                    } else {
+                        clusters.push(ch.to_string());
+                    }
+                }
+                clusters.reverse();
+                self.text = clusters.concat();
+                for wb in &mut self.words {
+                    let mut wcl: Vec<String> = Vec::new();
+                    for ch in wb.text.chars() {
+                        if is_combining_mark(ch) {
+                            if let Some(last) = wcl.last_mut() {
+                                last.push(ch);
+                            } else {
+                                wcl.push(ch.to_string());
+                            }
+                        } else {
+                            wcl.push(ch.to_string());
+                        }
+                    }
+                    wcl.reverse();
+                    wb.text = wcl.concat();
+                }
+                self.words.reverse();
+            }
+        }
         let trimmed = self.text.trim();
         if !trimmed.is_empty() {
-            let width = self.vp_right - self.vp_left;
             let (band_top, band_bottom) = self.host_band.unwrap_or((self.vp_top, self.vp_bottom));
             if let Some((t, b)) = self.host_band {
                 self.last_script = Some((t, b, self.vp_right));
             }
+            // `script_geom` is a top and a height on the item's line, which a
+            // quarter-turned item's viewport box does not have.
             let script_geom = self
                 .host_band
+                .filter(|_| self.frame == RunFrame::Viewport)
                 .map(|_| (self.vp_top, self.vp_bottom - self.vp_top));
-            let height = band_bottom - band_top;
+            // The em height, read along the frame's y whichever way the run is turned.
+            let line_height = band_bottom - band_top;
+            // Back to viewport coordinates for the item and its word boxes.
+            let frame = self.frame;
+            let bbox = frame.to_viewport(&RectF {
+                left: self.vp_left,
+                top: band_top,
+                right: self.vp_right,
+                bottom: band_bottom,
+            });
+            if frame != RunFrame::Viewport {
+                for w in &mut self.words {
+                    let b = frame.to_viewport(&RectF {
+                        left: w.x,
+                        top: w.y,
+                        right: w.x + w.width,
+                        bottom: w.y + w.height,
+                    });
+                    (w.x, w.y, w.width, w.height) =
+                        (b.left, b.top, b.right - b.left, b.bottom - b.top);
+                }
+            }
 
             items.push(TextItem {
                 text: trimmed.to_string(),
-                x: self.vp_left,
-                y: band_top,
-                width,
-                height,
+                x: bbox.left,
+                y: bbox.top,
+                width: bbox.right - bbox.left,
+                height: bbox.bottom - bbox.top,
                 rotation: self.rotation_deg,
                 font_name: self.font_name.clone(),
                 font_size: Some(if self.font_size > 0.0 {
                     self.font_size
                 } else {
-                    height
+                    line_height
                 }),
                 font_height: self.font_height,
                 font_ascent: self.font_ascent,
@@ -4644,7 +5282,12 @@ impl SegmentBuilder {
             });
         }
 
+        let mut reversed_items = std::mem::take(&mut self.reversed_items);
+        if self.reversed && items.len() > items_before {
+            reversed_items.push(items.len() - 1);
+        }
         *self = Self::new(self.emit_words, self.extract_text_metadata);
+        self.reversed_items = reversed_items;
     }
 }
 
@@ -4671,7 +5314,11 @@ mod tests {
 
     #[test]
     fn math_alphanumerics_fold_to_plain() {
-        let fold = |s: &str| s.chars().map(normalize_punct).collect::<String>();
+        let fold = |s: &str| {
+            s.chars()
+                .map(|c| normalize_punct(c, false))
+                .collect::<String>()
+        };
         assert_eq!(fold("𝐿𝑜𝑤 𝐵𝐴𝑉 = 𝑅𝑍𝑀𝑆"), "Low BAV = RZMS");
         assert_eq!(fold("𝐱 𝔸 𝟙𝟚 𝛼𝛽 𝚺 ∂"), "x A 12 αβ Σ ∂");
     }
@@ -4992,6 +5639,53 @@ mod tests {
             items.iter().map(|it| it.text.as_str()).collect::<Vec<_>>()
         );
         assert_eq!(items[0].text, "AVATAR");
+    }
+
+    // A run turned a quarter turn advances along y. Read in viewport coordinates, every
+    // glyph of a run reading top to bottom sat "below" the one before it, so the run was
+    // cut at each glyph gap; a run reading bottom to top stayed whole.
+    #[test]
+    fn quarter_turned_lines_stay_whole_in_both_directions() {
+        // `0 -1 1 0` turns the text 90° clockwise (reads top to bottom, lines stack right
+        // to left); `0 1 -1 0` turns it the other way.
+        let content = "BT /F1 12 Tf 0 -1 1 0 300 700 Tm (Revenue rose by twelve percent.) Tj ET\n\
+                       BT /F1 12 Tf 0 -1 1 0 282 700 Tm (Costs fell by three percent.) Tj ET\n\
+                       BT /F1 12 Tf 0 1 -1 0 100 300 Tm (Revenue rose by twelve percent.) Tj ET\n\
+                       BT /F1 12 Tf 0 1 -1 0 118 300 Tm (Costs fell by three percent.) Tj ET";
+        let pages = extract_pages_from_input(
+            &PdfInput::Bytes(type1_page_pdf("Helvetica", content)),
+            None,
+            usize::MAX,
+            None,
+        )
+        .unwrap();
+        let lines = |rotation: f32| {
+            let mut lines = pages[0]
+                .text_items
+                .iter()
+                .filter(|it| (it.rotation - rotation).abs() < 1.0)
+                .map(|it| it.text.as_str())
+                .collect::<Vec<_>>();
+            lines.sort_unstable();
+            lines
+        };
+        let expected = [
+            "Costs fell by three percent.",
+            "Revenue rose by twelve percent.",
+        ];
+        assert_eq!(lines(90.0), expected, "reading top to bottom");
+        assert_eq!(lines(270.0), expected, "reading bottom to top");
+
+        // The item's box is in viewport coordinates either way: one line height wide.
+        for item in &pages[0].text_items {
+            assert!(
+                item.width < 20.0 && item.height > 100.0,
+                "{:?} is {}x{}",
+                item.text,
+                item.width,
+                item.height
+            );
+        }
     }
 
     /// TeX-style output sets `1 Tf` and puts the real size in `Tm`, so the
@@ -5549,6 +6243,7 @@ mod tests {
     fn page_with(items: Vec<TextItem>) -> LitePage {
         LitePage {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,

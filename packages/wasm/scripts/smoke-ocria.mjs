@@ -18,7 +18,7 @@ let t = performance.now();
 const ocria = OcriaNano.load({
   det: read("det.onnx"), detMeta: read("det.meta.json"), router: read("router.onnx"),
   recLatin: rec("latin"), recCjk: rec("cjk"), recRtl: rec("rtl"), recWorld: rec("world"),
-  tablenet: read("tablenet.bin"),
+  tablenet: read("tablenet.onnx") ?? read("tablenet.bin"), tablenetAxial: read("tablenet_axial.bin"),
 });
 console.log(`models loaded in ${(performance.now() - t).toFixed(0)} ms (LayoutNet: ${ocria.hasLayoutModel})`);
 const parser = LiteParse.withOcriaNano({ ocrEnabled: true, outputFormat: "markdown", keepHeadersFooters: true, extractLinks: false }, ocria);
