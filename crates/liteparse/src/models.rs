@@ -17,12 +17,11 @@ use crate::ocr::ocria::package::{MODEL_BASE_URL, OCRIA_NANO_FILES, PinnedFile};
 /// The package name `lit models pull` takes.
 pub use crate::ocr::ocria::package::{OCRIA_NANO, OCRIA_NANO_VERSION};
 
-/// LayoutNet ships twice, one copy per platform: the Rust implementation (`tablenet.bin`) is the
-/// faster one on macOS (Accelerate), ONNX Runtime (`tablenet.onnx`) everywhere else.
+/// All platforms pull `tablenet.onnx` + `tablenet_axial.bin` (HGNetv2-B0 runs through ONNX
+/// Runtime everywhere). The uint8-weight recognizers (`*.u8.onnx`) are only loaded on x86-64.
 fn wanted(f: &PinnedFile) -> bool {
     match f.name {
-        "tablenet.bin" => cfg!(target_os = "macos"),
-        "tablenet.onnx" => !cfg!(target_os = "macos"),
+        n if n.ends_with(".u8.onnx") => cfg!(target_arch = "x86_64"),
         _ => true,
     }
 }
@@ -602,11 +601,7 @@ pub fn remove(name: &str) -> Result<Option<PathBuf>, LiteParseError> {
 /// whichever the installed package has.
 pub fn installed_table_model() -> Option<PathBuf> {
     let dir = default_model_dir()?;
-    let names = if cfg!(target_os = "macos") {
-        ["tablenet.bin", "tablenet.onnx"]
-    } else {
-        ["tablenet.onnx", "tablenet.bin"]
-    };
+    let names = ["tablenet.onnx", "tablenet.bin"];
     names.iter().map(|n| dir.join(n)).find(|p| p.exists())
 }
 
