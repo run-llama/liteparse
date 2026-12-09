@@ -86,6 +86,8 @@ pub struct JsLiteParseConfig {
     /// Keep text hidden by rectangular clips (e.g. overflow from a
     /// fixed-height table cell) instead of dropping it. Default false.
     pub keep_clipped_text: Option<bool>,
+    /// Fold native typographic quotes and dashes to ASCII. Default true.
+    pub normalize_punctuation: Option<bool>,
     /// Extract all PDF annotations as page-scoped structured data.
     pub extract_annotations: Option<bool>,
     /// Emit each page's classified layout blocks (headings, paragraphs, list
@@ -260,6 +262,9 @@ impl JsLiteParseConfig {
         if let Some(v) = self.keep_clipped_text {
             cfg.keep_clipped_text = v;
         }
+        if let Some(v) = self.normalize_punctuation {
+            cfg.normalize_punctuation = v;
+        }
         if let Some(v) = self.extract_annotations {
             cfg.extract_annotations = v;
         }
@@ -381,6 +386,7 @@ impl JsLiteParseConfig {
             keep_headers_footers: Some(cfg.keep_headers_footers),
             table_model: cfg.table_model.clone(),
             keep_clipped_text: Some(cfg.keep_clipped_text),
+            normalize_punctuation: Some(cfg.normalize_punctuation),
             extract_annotations: Some(cfg.extract_annotations),
             extract_blocks: Some(cfg.extract_blocks),
             extract_form_fields: Some(cfg.extract_form_fields),
@@ -675,6 +681,7 @@ impl JsPageInput {
     pub fn to_rust(&self) -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: self.page_number as usize,
             // Externally supplied pages carry no source PDF, so there is no
             // /PageLabels tree to read a label from.
@@ -1137,10 +1144,20 @@ impl JsParsedPage {
 
 #[napi(object)]
 #[derive(Clone)]
+pub struct JsOutlineTarget {
+    pub level: u32,
+    pub title: String,
+    pub page_index: i32,
+    pub y_pdf: Option<f64>,
+}
+
+#[napi(object)]
+#[derive(Clone)]
 pub struct JsParseResult {
     /// Total source-document pages before target/max-page filtering.
     pub total_pages: u32,
     pub pages: Vec<JsParsedPage>,
+    pub outline: Vec<JsOutlineTarget>,
     pub page_errors: Vec<JsPageError>,
     pub text: String,
     pub images: Vec<JsExtractedImage>,
@@ -1431,6 +1448,16 @@ impl JsParseResult {
                         config.extract_text_metadata,
                         config.output_word_boxes(),
                     )
+                })
+                .collect(),
+            outline: result
+                .outline
+                .iter()
+                .map(|entry| JsOutlineTarget {
+                    level: u32::from(entry.level),
+                    title: entry.title.clone(),
+                    page_index: entry.page_index,
+                    y_pdf: entry.y_pdf.map(f64::from),
                 })
                 .collect(),
             page_errors: result

@@ -13,8 +13,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,7 +22,7 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate version
         run: |
           PYPROJECT_VERSION=$(python3 -c "
@@ -32,11 +31,13 @@ jobs:
               match = re.search(r'^version\s*=\s*\"(.+?)\"', f.read(), re.MULTILINE)
               print(match.group(1))
           ")
-          if [ "$PYPROJECT_VERSION" != "${{ inputs.version }}" ]; then
-            echo "::error::Version mismatch: pyproject.toml has $PYPROJECT_VERSION, expected ${{ inputs.version }}"
+          if [ "$PYPROJECT_VERSION" != "${INPUTS_VERSION}" ]; then
+            echo "::error::Version mismatch: pyproject.toml has $PYPROJECT_VERSION, expected ${INPUTS_VERSION}"
             exit 1
           fi
-          echo "Version validated: ${{ inputs.version }}"
+          echo "Version validated: ${INPUTS_VERSION}"
+        env:
+          INPUTS_VERSION: ${{ inputs.version }}
 
   build-wheels:
     needs: validate
@@ -70,13 +71,13 @@ jobs:
     name: Build ${{ matrix.target }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
         with:
           targets: ${{ matrix.target }}
 
@@ -88,14 +89,14 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install tesseract leptonica
+        run: brew install tesseract
 
       - name: Force Ninja generator (Windows)
         if: runner.os == 'Windows'
         run: echo "CMAKE_GENERATOR=Ninja" >> $GITHUB_ENV
         shell: bash
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -117,8 +118,30 @@ jobs:
         run: bash packages/python/scripts/download-pdfium.sh ${{ matrix.target }}
 
       - name: Build wheels (glibc)
+        id: build-glibc
         if: ${{ !matrix.musl }}
-        uses: PyO3/maturin-action@v1
+        # maturin-action installs maturin in the container with `curl | tar`,
+        # without retries, so one failed release download fails the build.
+        # Try once more before failing.
+        continue-on-error: true
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --find-interpreter
+          manylinux: 2_28
+          working-directory: packages/python
+          before-script-linux: |
+            if command -v yum &> /dev/null; then
+              yum install -y tesseract-devel leptonica-devel openssl-devel pkgconfig perl-IPC-Cmd || true
+            elif command -v apt-get &> /dev/null; then
+              apt-get update && apt-get install -y libtesseract-dev libleptonica-dev libssl-dev pkg-config || true
+            elif command -v apk &> /dev/null; then
+              apk add tesseract-ocr-dev leptonica-dev openssl-dev pkgconf || true
+            fi
+
+      - name: Build wheels (glibc, retry)
+        if: ${{ !matrix.musl && steps.build-glibc.outcome == 'failure' }}
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.target }}
           args: --release --out dist --find-interpreter
@@ -154,7 +177,7 @@ jobs:
           sudo chmod -R a+rw packages/python/dist/ || true
 
       - name: Upload wheels
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.target }}
           path: packages/python/dist/*.whl
@@ -164,17 +187,17 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
           args: --out dist
           working-directory: packages/python
 
       - name: Upload sdist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist
           path: packages/python/dist/*.tar.gz
@@ -200,14 +223,14 @@ jobs:
     name: Test ${{ matrix.target }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Download wheels
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheels-${{ matrix.target }}
           path: dist
@@ -291,9 +314,9 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # 1.95.0
         with:
           targets: ${{ matrix.target }}
 
@@ -305,9 +328,9 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install tesseract leptonica
+        run: brew install tesseract
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -342,55 +365,63 @@ jobs:
           tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.tar.gz
 
   publish:
+    permissions:
+      contents: write
+      id-token: write
+    environment: release
     needs: [test-wheels, build-sdist, build-cli]
     runs-on: ubuntu-latest
     name: Publish & Release
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download all wheels
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
           path: dist
           merge-multiple: true
 
       - name: Download sdist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sdist
           path: dist
 
       - name: Download CLI artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lit-*
           path: cli-artifacts
 
       - name: Publish to PyPI
         if: ${{ !inputs.dry-run }}
-        uses: pypa/gh-action-pypi-publish@release/v1
+        # PyPI trusted publishing (OIDC): no API token. PyPI trusts run-llama/liteparse,
+        # release-python.yml, environment `release`; the job's id-token: write mints a
+        # short-lived upload credential, and the action attaches attestations.
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
-          password: ${{ secrets.PYPI_TOKEN }}
           skip-existing: true
 
       - name: Create git tag
         if: ${{ !inputs.dry-run }}
         run: |
-          git tag "python-v${{ inputs.version }}"
-          git push origin "python-v${{ inputs.version }}"
+          git tag "python-v${INPUTS_VERSION}"
+          git push origin "python-v${INPUTS_VERSION}"
+        env:
+          INPUTS_VERSION: ${{ inputs.version }}
 
       - name: Create GitHub Release
         if: ${{ !inputs.dry-run }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: python-v${{ inputs.version }}
           name: "Python v${{ inputs.version }}"
@@ -401,8 +432,10 @@ jobs:
         if: ${{ inputs.dry-run }}
         run: |
           echo "## Dry Run Summary" >> $GITHUB_STEP_SUMMARY
-          echo "Would release python-v${{ inputs.version }}" >> $GITHUB_STEP_SUMMARY
+          echo "Would release python-v${INPUTS_VERSION}" >> $GITHUB_STEP_SUMMARY
           echo "### Wheels:" >> $GITHUB_STEP_SUMMARY
           find dist -name "*.whl" -exec echo "- {}" \; >> $GITHUB_STEP_SUMMARY
           echo "### CLI artifacts:" >> $GITHUB_STEP_SUMMARY
           find cli-artifacts -name "*.tar.gz" -exec echo "- {}" \; >> $GITHUB_STEP_SUMMARY
+        env:
+          INPUTS_VERSION: ${{ inputs.version }}
