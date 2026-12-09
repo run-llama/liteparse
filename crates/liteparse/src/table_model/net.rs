@@ -29,6 +29,18 @@ pub struct NetConfig {
     /// image branch (tablenet.py ImgBranch): CNN channels and cross-attention layers
     #[serde(default)]
     pub img: Option<ImgCfg>,
+    /// 2D relative pair-geometry attention bias injected into every encoder layer
+    #[serde(default)]
+    pub pair_bias: bool,
+    /// Evoformer-lite triangular multiplicative pair refinement over pair logits + geometry
+    #[serde(default)]
+    pub pair_ref: bool,
+    /// Bidirectional (outgoing + incoming) triangular pair refinement
+    #[serde(default)]
+    pub pair_bi: bool,
+    /// Deterministic 76-dim semantic + char-3gram text features appended before id columns
+    #[serde(default)]
+    pub text_feats: bool,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -37,6 +49,16 @@ pub struct ImgCfg {
     pub c: usize,
     #[serde(default)]
     pub xattn: usize,
+    /// Multi-scale /8 FPN + H/V strip pooling backbone (LayoutNet v2 / tn15)
+    #[serde(default)]
+    pub fpn: bool,
+    /// Canvas side length (default 1024; 768 or 640 for faster CNN variants)
+    #[serde(default = "default_img_side")]
+    pub side: usize,
+}
+
+fn default_img_side() -> usize {
+    IMG_SIDE
 }
 
 fn default_img_c() -> usize {
@@ -47,9 +69,10 @@ fn default_img_c() -> usize {
 pub const IMG_SIDE: usize = 1024;
 
 /// One page's input to the image branch: the page as grey ink in [0, 1] (white = 0) on the
-/// IMG_SIDE x IMG_SIDE canvas, top-left aligned; unit boxes and the real image extent as
+/// square `side x side` canvas, top-left aligned; unit boxes and the real image extent as
 /// fractions of the canvas.
 pub struct ImgInput {
+    pub side: usize,
     pub canvas: Vec<f32>,
     pub boxes: Vec<[f32; 4]>,
     pub valid: (f32, f32),
@@ -72,7 +95,7 @@ struct Header {
 
 /// ONNX metadata key holding the model's header (`{"cfg": .., "feat_dim": ..}`, as in the `.bin`), so
 /// a package can ship LayoutNet as ONNX only.
-#[cfg(feature = "ocria-nano")]
+#[cfg(any(feature = "ocria-nano", feature = "ocria-nano-wasm"))]
 pub const ONNX_HEADER_KEY: &str = "liteparse.tablenet";
 
 /// A row-major weight matrix [out, in] with its bias.
@@ -84,8 +107,8 @@ struct Linear {
 }
 
 impl Linear {
-    /// No weights: the layers of a model that runs through ONNX Runtime only.
-    #[cfg(feature = "ocria-nano")]
+    /// No weights: the layers of a model that runs from its ONNX export only.
+    #[cfg(any(feature = "ocria-nano", feature = "ocria-nano-wasm"))]
     fn empty() -> Linear {
         Linear {
             w: Vec::new(),
@@ -210,6 +233,189 @@ impl Tensors {
             b: self.take(&format!("{p}.bias"))?.1,
         })
     }
+    /// Depthwise 3x3 + BN + ReLU followed by pointwise 1x1 + BN + ReLU (`tablenet._dwsep`).
+    fn dwsep(&mut self, p: &str, stride: usize) -> Result<DWConv, String> {
+        let dw = self.conv_bn(&format!("{p}.0"), &format!("{p}.1"), stride, 1)?;
+        let pw = self.conv_bn(&format!("{p}.3"), &format!("{p}.4"), 1, 0)?;
+        Ok(DWConv { dw, pw })
+    }
+    /// Plain 1x1 conv without bias or ReLU (`lat16`, `strip_h`, `strip_v`).
+    fn conv1x1_raw(&mut self, p: &str) -> Result<Conv1x1, String> {
+        let (ws, w) = self.take(&format!("{p}.weight"))?;
+        Ok(Conv1x1 {
+            w,
+            cout: ws[0],
+            cin: ws[1],
+        })
+    }
+}
+
+/// Depthwise 3x3 + BN + ReLU, then pointwise 1x1 + BN + ReLU.
+struct DWConv {
+    dw: Conv,
+    pw: Conv,
+}
+
+impl DWConv {
+    fn forward(&self, x: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
+        let s = self.dw.stride;
+        let p = self.dw.pad;
+        let ho = (h + 2 * p - 3) / s + 1;
+        let wo = (w + 2 * p - 3) / s + 1;
+        let c = self.dw.cout;
+        let mut mid = vec![0f32; c * ho * wo];
+        for ch in 0..c {
+            let kw = &self.dw.w[ch * 9..(ch + 1) * 9];
+            let bias = self.dw.b[ch];
+            let xch = &x[ch * h * w..(ch + 1) * h * w];
+            let mch = &mut mid[ch * ho * wo..(ch + 1) * ho * wo];
+            for oy in 0..ho {
+                for ox in 0..wo {
+                    let mut acc = bias;
+                    for ky in 0..3 {
+                        let iy = (oy * s + ky) as isize - p as isize;
+                        if iy < 0 || iy >= h as isize {
+                            continue;
+                        }
+                        let row = &xch[iy as usize * w..(iy as usize + 1) * w];
+                        for kx in 0..3 {
+                            let ix = (ox * s + kx) as isize - p as isize;
+                            if ix >= 0 && ix < w as isize {
+                                acc += row[ix as usize] * kw[ky * 3 + kx];
+                            }
+                        }
+                    }
+                    mch[oy * wo + ox] = acc.max(0.0);
+                }
+            }
+        }
+        self.pw.forward(&mid, ho, wo)
+    }
+}
+
+/// Plain 1x1 conv without bias or activation.
+struct Conv1x1 {
+    w: Vec<f32>,
+    cout: usize,
+    cin: usize,
+}
+
+impl Conv1x1 {
+    fn forward(&self, x: &[f32], np: usize) -> Vec<f32> {
+        let mut y = vec![0f32; self.cout * np];
+        if np > 0 {
+            unsafe {
+                gemm(
+                    self.cout,
+                    self.cin,
+                    np,
+                    1.0,
+                    self.w.as_ptr(),
+                    self.cin as isize,
+                    1,
+                    x.as_ptr(),
+                    np as isize,
+                    1,
+                    0.0,
+                    y.as_mut_ptr(),
+                    np as isize,
+                    1,
+                );
+            }
+        }
+        y
+    }
+}
+
+/// Multi-scale /8 FPN + H/V strip pooling backbone (`tablenet.ImgBranchFPN`).
+struct FpnBackbone {
+    s2: Conv,
+    s4: DWConv,
+    s8_0: DWConv,
+    s8_1: DWConv,
+    s16_0: DWConv,
+    s16_1: DWConv,
+    lat16: Conv1x1,
+    strip_h: Conv1x1,
+    strip_v: Conv1x1,
+    fuse: DWConv,
+}
+
+impl FpnBackbone {
+    /// Returns `(f8_fused [c, h8, w8], h8, w8, f16 [96, h16, w16], h16, w16)`.
+    fn forward(
+        &self,
+        img: &[f32],
+        h: usize,
+        w: usize,
+    ) -> (Vec<f32>, usize, usize, Vec<f32>, usize, usize) {
+        let (x2, h2, w2) = self.s2.forward(img, h, w);
+        let (x4, h4, w4) = self.s4.forward(&x2, h2, w2);
+        let (x8a, h8, w8) = self.s8_0.forward(&x4, h4, w4);
+        let (f8, h8, w8) = self.s8_1.forward(&x8a, h8, w8);
+        let (x16a, h16, w16) = self.s16_0.forward(&f8, h8, w8);
+        let (f16, h16, w16) = self.s16_1.forward(&x16a, h16, w16);
+
+        // Lateral 1x1 on f16 -> bilinear upsample to (h8, w8) -> add to f8
+        let c = self.lat16.cout;
+        let lat = self.lat16.forward(&f16, h16 * w16);
+        let plane8 = h8 * w8;
+        let plane16 = h16 * w16;
+        let mut hmap = f8;
+        for ch in 0..c {
+            let src = &lat[ch * plane16..(ch + 1) * plane16];
+            let dst = &mut hmap[ch * plane8..(ch + 1) * plane8];
+            for y in 0..h8 {
+                let fy = (y as f32 + 0.5) / h8 as f32;
+                for x in 0..w8 {
+                    let fx = (x as f32 + 0.5) / w8 as f32;
+                    dst[y * w8 + x] += bilinear(src, h16, w16, h16, w16, fx, fy);
+                }
+            }
+        }
+        // Horizontal strip pool: mean over w8 -> [c, h8] -> strip_h [c/2, h8]
+        let mut mh = vec![0f32; c * h8];
+        for ch in 0..c {
+            for y in 0..h8 {
+                let row = &hmap[ch * plane8 + y * w8..ch * plane8 + (y + 1) * w8];
+                mh[ch * h8 + y] = row.iter().sum::<f32>() / w8 as f32;
+            }
+        }
+        let sh = self.strip_h.forward(&mh, h8); // [c/2, h8]
+        // Vertical strip pool: mean over h8 -> [c, w8] -> strip_v [c/2, w8]
+        let mut mv = vec![0f32; c * w8];
+        for ch in 0..c {
+            for y in 0..h8 {
+                let row = &hmap[ch * plane8 + y * w8..ch * plane8 + (y + 1) * w8];
+                for x in 0..w8 {
+                    mv[ch * w8 + x] += row[x];
+                }
+            }
+            for x in 0..w8 {
+                mv[ch * w8 + x] /= h8 as f32;
+            }
+        }
+        let sv = self.strip_v.forward(&mv, w8); // [c/2, w8]
+        let half = self.strip_h.cout;
+        let mut cat = vec![0f32; (c + 2 * half) * plane8];
+        cat[..c * plane8].copy_from_slice(&hmap);
+        for ch in 0..half {
+            let dst = &mut cat[(c + ch) * plane8..(c + ch + 1) * plane8];
+            for y in 0..h8 {
+                let val = sh[ch * h8 + y];
+                dst[y * w8..(y + 1) * w8].fill(val);
+            }
+        }
+        for ch in 0..half {
+            let dst = &mut cat[(c + half + ch) * plane8..(c + half + ch + 1) * plane8];
+            let srow = &sv[ch * w8..(ch + 1) * w8];
+            for y in 0..h8 {
+                dst[y * w8..(y + 1) * w8].copy_from_slice(srow);
+            }
+        }
+        let (f8_fused, h8, w8) = self.fuse.forward(&cat, h8, w8);
+        (f8_fused, h8, w8, f16, h16, w16)
+    }
 }
 
 /// A 2D convolution with its BatchNorm folded in, followed by ReLU. Weight [cout, cin * k * k].
@@ -289,6 +495,7 @@ impl Conv {
 /// encoder layers cross-attend to.
 struct ImgBranch {
     convs: Vec<Conv>,
+    fpn: Option<FpnBackbone>,
     c: usize,
     unit0: Linear,
     unit2: Linear,
@@ -335,6 +542,366 @@ fn bilinear(m: &[f32], h: usize, w: usize, full_h: usize, full_w: usize, fx: f32
         + at(y0 + 1.0, x0 + 1.0) * ax * ay
 }
 
+struct TriIn {
+    norm1: LayerNorm,
+    proj_a: Linear,
+    proj_b: Linear,
+    norm_t: LayerNorm,
+    out_proj: Linear,
+    out_gate: Linear,
+}
+
+struct TriPairBlock {
+    norm1: LayerNorm,
+    proj_a: Linear,
+    proj_b: Linear,
+    norm_t: LayerNorm,
+    out_proj: Linear,
+    out_gate: Linear,
+    incoming: Option<TriIn>,
+    norm2: LayerNorm,
+    mlp0: Linear,
+    mlp2: Linear,
+}
+
+impl TriPairBlock {
+    fn forward(&self, z: &mut [f32], n: usize) {
+        let nn = n * n;
+        let cz = self.norm1.g.len();
+        let h = self.norm1.forward(z, nn);
+        let ab_a = self.proj_a.forward(&h, nn);
+        let ab_b = self.proj_b.forward(&h, nn);
+        let mut a_ch = vec![0f32; cz * nn];
+        let mut b_ch = vec![0f32; cz * nn];
+        for idx in 0..nn {
+            let ra = &ab_a[idx * 2 * cz..(idx + 1) * 2 * cz];
+            let rb = &ab_b[idx * 2 * cz..(idx + 1) * 2 * cz];
+            for c in 0..cz {
+                let sa = 1.0 / (1.0 + (-ra[cz + c]).exp());
+                let sb = 1.0 / (1.0 + (-rb[cz + c]).exp());
+                a_ch[c * nn + idx] = ra[c] * sa;
+                b_ch[c * nn + idx] = rb[c] * sb;
+            }
+        }
+        let inv_scale = 1.0 / (n.max(1) as f32).sqrt();
+        let mut t_ch = vec![0f32; cz * nn];
+        for c in 0..cz {
+            // t_c = (a_c @ b_c^T) / sqrt(n), all [n, n]
+            // SAFETY: each channel slice holds n * n elements
+            unsafe {
+                gemm(
+                    n,
+                    n,
+                    n,
+                    inv_scale,
+                    a_ch.as_ptr().add(c * nn),
+                    n as isize,
+                    1,
+                    b_ch.as_ptr().add(c * nn),
+                    1,
+                    n as isize,
+                    0.0,
+                    t_ch.as_mut_ptr().add(c * nn),
+                    n as isize,
+                    1,
+                );
+            }
+        }
+        let mut t = vec![0f32; nn * cz];
+        for idx in 0..nn {
+            for c in 0..cz {
+                t[idx * cz + c] = t_ch[c * nn + idx];
+            }
+        }
+        let t = self.norm_t.forward(&t, nn);
+        let out = self.out_proj.forward(&t, nn);
+        let gate = self.out_gate.forward(&h, nn);
+        for ((zv, ov), gv) in z.iter_mut().zip(out).zip(gate) {
+            *zv += ov / (1.0 + (-gv).exp());
+        }
+        if let Some(inc) = &self.incoming {
+            let hi = inc.norm1.forward(z, nn);
+            let ab_a = inc.proj_a.forward(&hi, nn);
+            let ab_b = inc.proj_b.forward(&hi, nn);
+            let mut a_ch = vec![0f32; cz * nn];
+            let mut b_ch = vec![0f32; cz * nn];
+            for idx in 0..nn {
+                let ra = &ab_a[idx * 2 * cz..(idx + 1) * 2 * cz];
+                let rb = &ab_b[idx * 2 * cz..(idx + 1) * 2 * cz];
+                for c in 0..cz {
+                    let sa = 1.0 / (1.0 + (-ra[cz + c]).exp());
+                    let sb = 1.0 / (1.0 + (-rb[cz + c]).exp());
+                    a_ch[c * nn + idx] = ra[c] * sa;
+                    b_ch[c * nn + idx] = rb[c] * sb;
+                }
+            }
+            let mut t_ch = vec![0f32; cz * nn];
+            for c in 0..cz {
+                // incoming: t_c = (a_c^T @ b_c) / sqrt(n)
+                unsafe {
+                    gemm(
+                        n,
+                        n,
+                        n,
+                        inv_scale,
+                        a_ch.as_ptr().add(c * nn),
+                        1,
+                        n as isize,
+                        b_ch.as_ptr().add(c * nn),
+                        n as isize,
+                        1,
+                        0.0,
+                        t_ch.as_mut_ptr().add(c * nn),
+                        n as isize,
+                        1,
+                    );
+                }
+            }
+            let mut ti = vec![0f32; nn * cz];
+            for idx in 0..nn {
+                for c in 0..cz {
+                    ti[idx * cz + c] = t_ch[c * nn + idx];
+                }
+            }
+            let ti = inc.norm_t.forward(&ti, nn);
+            let out_i = inc.out_proj.forward(&ti, nn);
+            let gate_i = inc.out_gate.forward(&hi, nn);
+            for ((zv, ov), gv) in z.iter_mut().zip(out_i).zip(gate_i) {
+                *zv += ov / (1.0 + (-gv).exp());
+            }
+        }
+        let h2 = self.norm2.forward(z, nn);
+        let mut m = self.mlp0.forward(&h2, nn);
+        for v in m.iter_mut() {
+            *v = v.max(0.0);
+        }
+        let m = self.mlp2.forward(&m, nn);
+        for (zv, mv) in z.iter_mut().zip(m) {
+            *zv += mv;
+        }
+    }
+}
+
+struct PairRefiner {
+    inp0: Linear,
+    inp1: LayerNorm,
+    blocks: Vec<TriPairBlock>,
+    norm: LayerNorm,
+    out: Linear,
+}
+
+impl PairRefiner {
+    fn refine(&self, pair: &mut [f32], geo_all: &[f32], n: usize, np: usize, ng: usize) {
+        let nn = n * n;
+        let dim = np + ng;
+        let mut cat = vec![0f32; nn * dim];
+        for idx in 0..nn {
+            let dst = &mut cat[idx * dim..(idx + 1) * dim];
+            for p in 0..np {
+                dst[p] = pair[p * nn + idx];
+            }
+            dst[np..dim].copy_from_slice(&geo_all[idx * ng..(idx + 1) * ng]);
+        }
+        let z0 = self.inp0.forward(&cat, nn);
+        let mut z = self.inp1.forward(&z0, nn);
+        for blk in &self.blocks {
+            blk.forward(&mut z, n);
+        }
+        let zn = self.norm.forward(&z, nn);
+        let dp = self.out.forward(&zn, nn); // [nn, np]
+        for p in 0..np {
+            for i in 0..n {
+                for j in 0..n {
+                    let a = dp[(i * n + j) * np + p];
+                    let b = dp[(j * n + i) * np + p];
+                    pair[(p * n + i) * n + j] += 0.5 * (a + b);
+                }
+            }
+        }
+    }
+}
+
+struct AxialBlock {
+    rn: LayerNorm,
+    ra_in: Linear,
+    ra_out: Linear,
+    cn: LayerNorm,
+    ca_in: Linear,
+    ca_out: Linear,
+    fn_norm: LayerNorm,
+    ff0: Linear,
+    ff2: Linear,
+    heads: usize,
+}
+
+impl AxialBlock {
+    fn mha_1d(
+        in_proj: &Linear,
+        out_proj: &Linear,
+        heads: usize,
+        x: &[f32],
+        len: usize,
+        d: usize,
+    ) -> Vec<f32> {
+        let hd = d / heads;
+        let qkv = in_proj.forward(x, len); // [len, 3d]
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut ctx = vec![0f32; len * d];
+        let mut scores = vec![0f32; len * len];
+        for hh in 0..heads {
+            unsafe {
+                gemm(
+                    len,
+                    hd,
+                    len,
+                    scale,
+                    qkv.as_ptr().add(hh * hd),
+                    3 * d as isize,
+                    1,
+                    qkv.as_ptr().add(d + hh * hd),
+                    1,
+                    3 * d as isize,
+                    0.0,
+                    scores.as_mut_ptr(),
+                    len as isize,
+                    1,
+                );
+            }
+            for row in scores.chunks_exact_mut(len) {
+                let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut z = 0f32;
+                for v in row.iter_mut() {
+                    *v = (*v - mx).exp();
+                    z += *v;
+                }
+                let inv = 1.0 / z;
+                for v in row.iter_mut() {
+                    *v *= inv;
+                }
+            }
+            unsafe {
+                gemm(
+                    len,
+                    len,
+                    hd,
+                    1.0,
+                    scores.as_ptr(),
+                    len as isize,
+                    1,
+                    qkv.as_ptr().add(2 * d + hh * hd),
+                    3 * d as isize,
+                    1,
+                    0.0,
+                    ctx.as_mut_ptr().add(hh * hd),
+                    d as isize,
+                    1,
+                );
+            }
+        }
+        out_proj.forward(&ctx, len)
+    }
+
+    fn forward(&self, x: &mut [f32], n_rows: usize, n_cols: usize, d: usize) {
+        let total = n_rows * n_cols;
+        // Row-wise self-attention across C for each row r
+        let h = self.rn.forward(x, total);
+        for r in 0..n_rows {
+            let off = r * n_cols * d;
+            let out = Self::mha_1d(
+                &self.ra_in,
+                &self.ra_out,
+                self.heads,
+                &h[off..off + n_cols * d],
+                n_cols,
+                d,
+            );
+            for (xv, ov) in x[off..off + n_cols * d].iter_mut().zip(out) {
+                *xv += ov;
+            }
+        }
+        // Column-wise self-attention across R for each col c
+        let h = self.cn.forward(x, total);
+        let mut col_buf = vec![0f32; n_rows * d];
+        for c in 0..n_cols {
+            for r in 0..n_rows {
+                let src = (r * n_cols + c) * d;
+                col_buf[r * d..(r + 1) * d].copy_from_slice(&h[src..src + d]);
+            }
+            let out = Self::mha_1d(&self.ca_in, &self.ca_out, self.heads, &col_buf, n_rows, d);
+            for r in 0..n_rows {
+                let dst = (r * n_cols + c) * d;
+                for k in 0..d {
+                    x[dst + k] += out[r * d + k];
+                }
+            }
+        }
+        // FFN (ReLU)
+        let h = self.fn_norm.forward(x, total);
+        let mut f = self.ff0.forward(&h, total);
+        for v in f.iter_mut() {
+            *v = v.max(0.0);
+        }
+        let f = self.ff2.forward(&f, total);
+        for (xv, fv) in x.iter_mut().zip(f) {
+            *xv += fv;
+        }
+    }
+}
+
+struct AxialGridHead {
+    cell_proj: Linear,
+    blocks: Vec<AxialBlock>,
+    merge_r: Linear,
+    merge_d: Linear,
+    hdr: Linear,
+    d: usize,
+}
+
+impl AxialGridHead {
+    /// `grid_feats`: [R * C, x_dim + 7]. Returns `(merge_r [R*(C-1)], merge_d [(R-1)*C], hdr [R*C])`.
+    fn forward(
+        &self,
+        grid_feats: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let total = n_rows * n_cols;
+        let d = self.d;
+        let mut h = self.cell_proj.forward(grid_feats, total);
+        for blk in &self.blocks {
+            blk.forward(&mut h, n_rows, n_cols, d);
+        }
+        // merge_r: cat(h[r, c], h[r, c+1]) -> [R * (C-1), 2*d]
+        let nr = n_rows * (n_cols - 1);
+        let mut cat_r = vec![0f32; nr * 2 * d];
+        for r in 0..n_rows {
+            for c in 0..(n_cols - 1) {
+                let dst = (r * (n_cols - 1) + c) * 2 * d;
+                let a = (r * n_cols + c) * d;
+                let b = (r * n_cols + c + 1) * d;
+                cat_r[dst..dst + d].copy_from_slice(&h[a..a + d]);
+                cat_r[dst + d..dst + 2 * d].copy_from_slice(&h[b..b + d]);
+            }
+        }
+        let mr = self.merge_r.forward(&cat_r, nr);
+        // merge_d: cat(h[r, c], h[r+1, c]) -> [(R-1) * C, 2*d]
+        let nd = (n_rows - 1) * n_cols;
+        let mut cat_d = vec![0f32; nd * 2 * d];
+        for r in 0..(n_rows - 1) {
+            for c in 0..n_cols {
+                let dst = (r * n_cols + c) * 2 * d;
+                let a = (r * n_cols + c) * d;
+                let b = ((r + 1) * n_cols + c) * d;
+                cat_d[dst..dst + d].copy_from_slice(&h[a..a + d]);
+                cat_d[dst + d..dst + 2 * d].copy_from_slice(&h[b..b + d]);
+            }
+        }
+        let md = self.merge_d.forward(&cat_d, nd);
+        let hd = self.hdr.forward(&h, total);
+        (mr, md, hd)
+    }
+}
+
 pub struct TableNet {
     pub cfg: NetConfig,
     pub feat_dim: usize,
@@ -346,11 +913,26 @@ pub struct TableNet {
     pair_geo: Linear,
     /// block class head (layout models)
     cls: Option<Linear>,
+    /// optional reading-order head (asymmetric pair channel: own q.k + pair geometry)
+    ord_qk: Option<Linear>,
+    ord_geo: Option<Linear>,
+    /// 2D pair-geometry attention bias MLP: (attn_geo.0, attn_geo.2)
+    attn_geo: Option<(Linear, Linear)>,
+    /// Evoformer-lite triangular pair refiner
+    pair_ref: Option<PairRefiner>,
+    /// Optional embedded 2D axial grid head for table cell spans & headers (tn14_axial)
+    axial: Option<AxialGridHead>,
     img: Option<ImgBranch>,
     /// The same model exported to ONNX, run through ONNX Runtime when the model package ships it
     /// (see [`TableNet::attach_onnx`]); `forward` falls back to the Rust implementation otherwise.
     #[cfg(feature = "ocria-nano")]
     onnx: Option<OnnxBackend>,
+    /// The ONNX export on tract (WebAssembly, `ocria-tract`): [`TableNet::from_onnx_bytes`].
+    #[cfg(any(
+        all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+        feature = "ocria-tract"
+    ))]
+    tract: Option<super::tract::TractNet>,
 }
 
 /// LayoutNet through ONNX Runtime: idle single-threaded sessions, one per concurrent page (pages
@@ -371,7 +953,7 @@ impl OnnxBackend {
             "feats" => Tensor::from_array(([1usize, n, fd], feats.to_vec())).ok()?,
             "mask" => Tensor::from_array(([1usize, n], vec![true; n])).ok()?,
             "pairf" => Tensor::from_array(([1usize, n, n, 2], pairf.to_vec())).ok()?,
-            "image" => Tensor::from_array(([1usize, 1, IMG_SIDE, IMG_SIDE], img.canvas.clone())).ok()?,
+            "image" => Tensor::from_array(([1usize, 1, img.side, img.side], img.canvas.clone())).ok()?,
             "boxes" => Tensor::from_array(([1usize, n, 4], img.boxes.iter().flatten().copied().collect::<Vec<f32>>())).ok()?,
             "valid" => Tensor::from_array(([1usize, 2], vec![img.valid.0, img.valid.1])).ok()?,
         ];
@@ -385,6 +967,16 @@ impl OnnxBackend {
             let (_, node) = out["node"].try_extract_tensor::<f32>().ok()?;
             let (pshape, pair) = out["pair"].try_extract_tensor::<f32>().ok()?;
             let (cshape, cls) = out["cls"].try_extract_tensor::<f32>().ok()?;
+            let order_vec = out
+                .get("order")
+                .and_then(|v| v.try_extract_tensor::<f32>().ok())
+                .map(|(_, s)| s.to_vec())
+                .unwrap_or_default();
+            let x_vec = out
+                .get("x")
+                .and_then(|v| v.try_extract_tensor::<f32>().ok())
+                .map(|(_, s)| s.to_vec())
+                .unwrap_or_default();
             Some(Logits {
                 n,
                 node: node.to_vec(),
@@ -392,6 +984,8 @@ impl OnnxBackend {
                 cls: cls.to_vec(),
                 n_cls: cshape[2] as usize,
                 n_pair: pshape[1] as usize,
+                order: order_vec,
+                x: x_vec,
             })
         })();
         if let Ok(mut idle) = self.idle.lock() {
@@ -411,6 +1005,10 @@ pub struct Logits {
     pub n_cls: usize,
     /// pair heads present in `pair`: 4, or 5 with same_block (layout blocks)
     pub n_pair: usize,
+    /// reading-order logits [n, n] (unit i before unit j); empty without the order head
+    pub order: Vec<f32>,
+    /// contextualized unit embeddings [n, d]; populated only when the model carries `axial`
+    pub x: Vec<f32>,
 }
 
 impl Logits {
@@ -421,6 +1019,15 @@ impl Logits {
     #[inline]
     pub fn pair(&self, k: usize, i: usize, j: usize) -> f32 {
         self.pair[(k * self.n + i) * self.n + j]
+    }
+    /// reading-order logit: unit i before unit j (0 without the order head)
+    #[inline]
+    pub fn order(&self, i: usize, j: usize) -> f32 {
+        if self.order.is_empty() {
+            0.0
+        } else {
+            self.order[i * self.n + j]
+        }
     }
 }
 
@@ -478,6 +1085,109 @@ impl TableNet {
         } else {
             None
         };
+        let ord_qk = t.linear("ord_qk").ok();
+        let ord_geo = t.linear("ord_geo").ok();
+        let attn_geo = if header.cfg.pair_bias {
+            Some((t.linear("attn_geo.0")?, t.linear("attn_geo.2")?))
+        } else {
+            None
+        };
+        let pair_ref = if header.cfg.pair_ref {
+            let inp0 = t.linear("pair_ref.inp.0")?;
+            let inp1 = t.norm("pair_ref.inp.1")?;
+            let mut blocks = Vec::new();
+            let mut b = 0;
+            while t
+                .0
+                .contains_key(&format!("pair_ref.blocks.{b}.norm1.weight"))
+            {
+                let p = format!("pair_ref.blocks.{b}");
+                let incoming = if t.0.contains_key(&format!("{p}.norm1_in.weight")) {
+                    Some(TriIn {
+                        norm1: t.norm(&format!("{p}.norm1_in"))?,
+                        proj_a: t.linear(&format!("{p}.proj_a_in"))?,
+                        proj_b: t.linear(&format!("{p}.proj_b_in"))?,
+                        norm_t: t.norm(&format!("{p}.norm_t_in"))?,
+                        out_proj: t.linear(&format!("{p}.out_proj_in"))?,
+                        out_gate: t.linear(&format!("{p}.out_gate_in"))?,
+                    })
+                } else {
+                    None
+                };
+                blocks.push(TriPairBlock {
+                    norm1: t.norm(&format!("{p}.norm1"))?,
+                    proj_a: t.linear(&format!("{p}.proj_a"))?,
+                    proj_b: t.linear(&format!("{p}.proj_b"))?,
+                    norm_t: t.norm(&format!("{p}.norm_t"))?,
+                    out_proj: t.linear(&format!("{p}.out_proj"))?,
+                    out_gate: t.linear(&format!("{p}.out_gate"))?,
+                    incoming,
+                    norm2: t.norm(&format!("{p}.norm2"))?,
+                    mlp0: t.linear(&format!("{p}.mlp.0"))?,
+                    mlp2: t.linear(&format!("{p}.mlp.2"))?,
+                });
+                b += 1;
+            }
+            let norm = t.norm("pair_ref.norm")?;
+            let out = t.linear("pair_ref.out")?;
+            Some(PairRefiner {
+                inp0,
+                inp1,
+                blocks,
+                norm,
+                out,
+            })
+        } else {
+            None
+        };
+        let axial = if t.0.contains_key("axial.cell_proj.weight") {
+            let cell_proj = t.linear("axial.cell_proj")?;
+            let d = cell_proj.n_out;
+            let mut blocks = Vec::new();
+            let mut b = 0;
+            while t.0.contains_key(&format!("axial.blocks.{b}.rn.weight")) {
+                let p = format!("axial.blocks.{b}");
+                let (ws, w) = t.take(&format!("{p}.ra.in_proj_weight"))?;
+                let (_, bi) = t.take(&format!("{p}.ra.in_proj_bias"))?;
+                let ra_in = Linear {
+                    w,
+                    b: bi,
+                    n_out: ws[0],
+                    n_in: ws[1],
+                };
+                let (cws, cw) = t.take(&format!("{p}.ca.in_proj_weight"))?;
+                let (_, cbi) = t.take(&format!("{p}.ca.in_proj_bias"))?;
+                let ca_in = Linear {
+                    w: cw,
+                    b: cbi,
+                    n_out: cws[0],
+                    n_in: cws[1],
+                };
+                blocks.push(AxialBlock {
+                    rn: t.norm(&format!("{p}.rn"))?,
+                    ra_in,
+                    ra_out: t.linear(&format!("{p}.ra.out_proj"))?,
+                    cn: t.norm(&format!("{p}.cn"))?,
+                    ca_in,
+                    ca_out: t.linear(&format!("{p}.ca.out_proj"))?,
+                    fn_norm: t.norm(&format!("{p}.fn"))?,
+                    ff0: t.linear(&format!("{p}.ff.0"))?,
+                    ff2: t.linear(&format!("{p}.ff.2"))?,
+                    heads: 4,
+                });
+                b += 1;
+            }
+            Some(AxialGridHead {
+                cell_proj,
+                blocks,
+                merge_r: t.linear("axial.merge_r")?,
+                merge_d: t.linear("axial.merge_d")?,
+                hdr: t.linear("axial.hdr")?,
+                d,
+            })
+        } else {
+            None
+        };
         let mut layers = Vec::new();
         for l in 0..header.cfg.layers {
             let p = format!("enc.layers.{l}");
@@ -506,13 +1216,30 @@ impl TableNet {
         let img = match &header.cfg.img {
             None => None,
             Some(ic) => {
-                // tablenet.py ImgBranch.cnn: [conv 8x8/8, BN, ReLU, (3x3/1), (3x3/2), (3x3/1)]
-                let convs = vec![
-                    t.conv_bn("img.cnn.0", "img.cnn.1", 8, 0)?,
-                    t.conv_bn("img.cnn.3.0", "img.cnn.3.1", 1, 1)?,
-                    t.conv_bn("img.cnn.4.0", "img.cnn.4.1", 2, 1)?,
-                    t.conv_bn("img.cnn.5.0", "img.cnn.5.1", 1, 1)?,
-                ];
+                let (convs, fpn) = if ic.fpn {
+                    let fpn_bb = FpnBackbone {
+                        s2: t.conv_bn("img.s2.0", "img.s2.1", 2, 1)?,
+                        s4: t.dwsep("img.s4", 2)?,
+                        s8_0: t.dwsep("img.s8.0", 2)?,
+                        s8_1: t.dwsep("img.s8.1", 1)?,
+                        s16_0: t.dwsep("img.s16.0", 2)?,
+                        s16_1: t.dwsep("img.s16.1", 1)?,
+                        lat16: t.conv1x1_raw("img.lat16")?,
+                        strip_h: t.conv1x1_raw("img.strip_h")?,
+                        strip_v: t.conv1x1_raw("img.strip_v")?,
+                        fuse: t.dwsep("img.fuse", 1)?,
+                    };
+                    (Vec::new(), Some(fpn_bb))
+                } else {
+                    // tablenet.py ImgBranch.cnn: [conv 8x8/8, BN, ReLU, (3x3/1), (3x3/2), (3x3/1)]
+                    let convs = vec![
+                        t.conv_bn("img.cnn.0", "img.cnn.1", 8, 0)?,
+                        t.conv_bn("img.cnn.3.0", "img.cnn.3.1", 1, 1)?,
+                        t.conv_bn("img.cnn.4.0", "img.cnn.4.1", 2, 1)?,
+                        t.conv_bn("img.cnn.5.0", "img.cnn.5.1", 1, 1)?,
+                    ];
+                    (convs, None)
+                };
                 let mut attn = Vec::new();
                 let mut norms = Vec::new();
                 for i in 0..ic.xattn {
@@ -529,6 +1256,7 @@ impl TableNet {
                 }
                 Some(ImgBranch {
                     convs,
+                    fpn,
                     c: ic.c,
                     unit0: t.linear("img.unit.0")?,
                     unit2: t.linear("img.unit.2")?,
@@ -552,9 +1280,19 @@ impl TableNet {
             qk,
             pair_geo,
             cls,
+            ord_qk,
+            ord_geo,
+            attn_geo,
+            pair_ref,
+            axial,
             img,
             #[cfg(feature = "ocria-nano")]
             onnx: None,
+            #[cfg(any(
+                all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+                feature = "ocria-tract"
+            ))]
+            tract: None,
         })
     }
 
@@ -582,7 +1320,7 @@ impl TableNet {
     }
 
     /// Self-attention block (pre-norm input `h`), returns the attention output [n, d].
-    fn attention(&self, l: &Layer, h: &[f32], n: usize) -> Vec<f32> {
+    fn attention(&self, l: &Layer, h: &[f32], n: usize, bias: Option<&[f32]>) -> Vec<f32> {
         let d = self.cfg.d;
         let heads = self.cfg.heads;
         let hd = d / heads;
@@ -610,6 +1348,12 @@ impl TableNet {
                     n as isize,
                     1,
                 );
+            }
+            if let Some(b) = bias {
+                let bh = &b[hh * n * n..(hh + 1) * n * n];
+                for (s, &bv) in scores.iter_mut().zip(bh) {
+                    *s += bv;
+                }
             }
             for row in scores.chunks_exact_mut(n) {
                 let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -651,23 +1395,131 @@ impl TableNet {
         self.img.is_some() || self.cfg.img.is_some()
     }
 
+    fn load_axial_only(bytes: &[u8]) -> Result<Option<AxialGridHead>, String> {
+        if bytes.len() < 8 || &bytes[..4] != b"TNET" {
+            return Err("not a TNET axial file".into());
+        }
+        let hlen = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let header: Header = serde_json::from_slice(&bytes[8..8 + hlen])
+            .map_err(|e| format!("axial header: {e}"))?;
+        let data = &bytes[8 + hlen..];
+        let mut t: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+        for tm in &header.tensors {
+            let n: usize = tm.shape.iter().product();
+            let raw = &data[tm.offset..tm.offset + n * 4];
+            let vals: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            t.insert(tm.name.clone(), (tm.shape.clone(), vals));
+        }
+        let mut t = Tensors(t);
+        if !t.0.contains_key("axial.cell_proj.weight") {
+            return Ok(None);
+        }
+        let cell_proj = t.linear("axial.cell_proj")?;
+        let d = cell_proj.n_out;
+        let mut blocks = Vec::new();
+        let mut b = 0;
+        while t.0.contains_key(&format!("axial.blocks.{b}.rn.weight")) {
+            let p = format!("axial.blocks.{b}");
+            let (ws, w) = t.take(&format!("{p}.ra.in_proj_weight"))?;
+            let (_, bi) = t.take(&format!("{p}.ra.in_proj_bias"))?;
+            let ra_in = Linear {
+                w,
+                b: bi,
+                n_out: ws[0],
+                n_in: ws[1],
+            };
+            let (cws, cw) = t.take(&format!("{p}.ca.in_proj_weight"))?;
+            let (_, cbi) = t.take(&format!("{p}.ca.in_proj_bias"))?;
+            let ca_in = Linear {
+                w: cw,
+                b: cbi,
+                n_out: cws[0],
+                n_in: cws[1],
+            };
+            blocks.push(AxialBlock {
+                rn: t.norm(&format!("{p}.rn"))?,
+                ra_in,
+                ra_out: t.linear(&format!("{p}.ra.out_proj"))?,
+                cn: t.norm(&format!("{p}.cn"))?,
+                ca_in,
+                ca_out: t.linear(&format!("{p}.ca.out_proj"))?,
+                fn_norm: t.norm(&format!("{p}.fn"))?,
+                ff0: t.linear(&format!("{p}.ff.0"))?,
+                ff2: t.linear(&format!("{p}.ff.2"))?,
+                heads: 4,
+            });
+            b += 1;
+        }
+        Ok(Some(AxialGridHead {
+            cell_proj,
+            blocks,
+            merge_r: t.linear("axial.merge_r")?,
+            merge_d: t.linear("axial.merge_d")?,
+            hdr: t.linear("axial.hdr")?,
+            d,
+        }))
+    }
+
     /// The model from its ONNX export alone (a package without `tablenet.bin`): the header comes from
     /// the ONNX metadata ([`ONNX_HEADER_KEY`]) and every page runs through ONNX Runtime, loaded from
     /// the package in `package_dir`. `None` when the runtime, the file or its header is missing.
-    #[cfg(feature = "ocria-nano")]
+    #[cfg(all(feature = "ocria-nano", not(feature = "ocria-tract")))]
     pub fn from_onnx(model: &std::path::Path, package_dir: &std::path::Path) -> Option<TableNet> {
         if !model.exists() || !crate::ocr::ocria::runtime_for_package(package_dir) {
             return None;
         }
         let sess = crate::ocr::ocria::pool::open(model, Some(1)).ok()?;
-        let header = {
-            let meta = sess.metadata().ok()?;
-            meta.custom(ONNX_HEADER_KEY)?
-        };
-        let header: Header = serde_json::from_str(&header).ok()?;
+        let header = sess.metadata().ok()?.custom(ONNX_HEADER_KEY)?;
+        // an unreadable axial head leaves the model without it
+        let axial = std::fs::read(model.with_file_name("tablenet_axial.bin"))
+            .ok()
+            .filter(|b| Self::load_axial_only(b).is_ok());
+        let mut net = Self::onnx_only(&header, axial.as_deref()).ok()?;
+        net.onnx = Some(OnnxBackend {
+            path: model.to_path_buf(),
+            idle: std::sync::Mutex::new(vec![sess]),
+        });
+        Some(net)
+    }
+
+    /// `ocria-tract`: the export runs on tract, as in the WebAssembly build (parity checks).
+    #[cfg(feature = "ocria-tract")]
+    pub fn from_onnx(model: &std::path::Path, _package_dir: &std::path::Path) -> Option<TableNet> {
+        let axial = std::fs::read(model.with_file_name("tablenet_axial.bin")).ok();
+        Self::from_onnx_bytes(&std::fs::read(model).ok()?, axial.as_deref()).ok()
+    }
+
+    /// The model from its ONNX export `onnx` (and `tablenet_axial.bin`, when the package ships it)
+    /// run on tract: the WebAssembly build's LayoutNet.
+    #[cfg(any(
+        all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+        feature = "ocria-tract"
+    ))]
+    pub fn from_onnx_bytes(onnx: &[u8], axial: Option<&[u8]>) -> Result<TableNet, String> {
+        let (tract, header) = super::tract::TractNet::from_bytes(onnx)?;
+        let mut net = Self::onnx_only(&header, axial)?;
+        net.tract = Some(tract);
+        Ok(net)
+    }
+
+    /// A model whose every page runs from its ONNX export: no Rust layers, the header from the
+    /// export's metadata, and the axial grid head from `tablenet_axial.bin` (which runs in Rust).
+    #[cfg(any(feature = "ocria-nano", feature = "ocria-nano-wasm"))]
+    fn onnx_only(header: &str, axial: Option<&[u8]>) -> Result<TableNet, String> {
+        let header: Header =
+            serde_json::from_str(header).map_err(|e| format!("tablenet header: {e}"))?;
         // the export takes the page image; a model without the image branch ships as `.bin`
-        header.cfg.img.as_ref()?;
-        Some(TableNet {
+        if header.cfg.img.is_none() {
+            return Err("tablenet ONNX export without an image branch".into());
+        }
+        let axial = match axial {
+            Some(b) => Self::load_axial_only(b)?,
+            None => None,
+        };
+        Ok(TableNet {
             cfg: header.cfg,
             feat_dim: header.feat_dim,
             inp0: Linear::empty(),
@@ -677,11 +1529,19 @@ impl TableNet {
             qk: Linear::empty(),
             pair_geo: Linear::empty(),
             cls: None,
+            ord_qk: None,
+            ord_geo: None,
+            attn_geo: None,
+            pair_ref: None,
+            axial,
             img: None,
-            onnx: Some(OnnxBackend {
-                path: model.to_path_buf(),
-                idle: std::sync::Mutex::new(vec![sess]),
-            }),
+            #[cfg(feature = "ocria-nano")]
+            onnx: None,
+            #[cfg(any(
+                all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+                feature = "ocria-tract"
+            ))]
+            tract: None,
         })
     }
 
@@ -696,6 +1556,8 @@ impl TableNet {
             cls: Vec::new(),
             n_cls: 0,
             n_pair: 4,
+            order: Vec::new(),
+            x: Vec::new(),
         }
     }
 
@@ -714,30 +1576,39 @@ impl TableNet {
         // unmasked tokens lie inside it, so the result equals the full-canvas pass. Unit boxes can
         // reach past the page (text placed off the page's edge); blank canvas there still has
         // non-zero CNN features, so the region must cover them too.
-        const MARGIN: usize = 96;
-        let crop = |v: f32| -> usize {
-            (((v * IMG_SIDE as f32).ceil() as usize + MARGIN).div_ceil(16) * 16).min(IMG_SIDE)
+        let (fm_unit, uh, uw, u_full, fm_tok, th, tw, t_c) = if let Some(fpn) = &ib.fpn {
+            // FPN uses global H/V strip pooling across the canvas -> run on full IMG_SIDE x IMG_SIDE
+            let (f8, h8, w8, f16, h16, w16) = fpn.forward(&im.canvas, IMG_SIDE, IMG_SIDE);
+            (f8, h8, w8, IMG_SIDE / 8, f16, h16, w16, 96usize)
+        } else {
+            const MARGIN: usize = 96;
+            let crop = |v: f32| -> usize {
+                (((v * IMG_SIDE as f32).ceil() as usize + MARGIN).div_ceil(16) * 16).min(IMG_SIDE)
+            };
+            let (bx1, by1) = im
+                .boxes
+                .iter()
+                .take(n)
+                .fold((0f32, 0f32), |(x, y), b| (x.max(b[2]), y.max(b[3])));
+            let (cw, ch0) = (crop(im.valid.0.max(bx1)), crop(im.valid.1.max(by1)));
+            let mut fm = vec![0f32; ch0 * cw];
+            for y in 0..ch0 {
+                fm[y * cw..(y + 1) * cw]
+                    .copy_from_slice(&im.canvas[y * IMG_SIDE..y * IMG_SIDE + cw]);
+            }
+            let (mut h, mut w) = (ch0, cw);
+            for cv in &ib.convs {
+                let (y, ho, wo) = cv.forward(&fm, h, w);
+                fm = y;
+                h = ho;
+                w = wo;
+            }
+            let fm_clone = fm.clone();
+            (fm, h, w, IMG_SIDE / 16, fm_clone, h, w, ib.c)
         };
-        let (bx1, by1) = im
-            .boxes
-            .iter()
-            .take(n)
-            .fold((0f32, 0f32), |(x, y), b| (x.max(b[2]), y.max(b[3])));
-        let (cw, ch0) = (crop(im.valid.0.max(bx1)), crop(im.valid.1.max(by1)));
-        let mut fm = vec![0f32; ch0 * cw];
-        for y in 0..ch0 {
-            fm[y * cw..(y + 1) * cw].copy_from_slice(&im.canvas[y * IMG_SIDE..y * IMG_SIDE + cw]);
-        }
-        let (mut h, mut w) = (ch0, cw);
         let full = IMG_SIDE / 16;
-        for cv in &ib.convs {
-            let (y, ho, wo) = cv.forward(&fm, h, w);
-            fm = y;
-            h = ho;
-            w = wo;
-        }
         let c = ib.c;
-        let plane = h * w;
+        let plane = uh * uw;
         let per = c * IMG_GH * IMG_GW;
         let mut s = vec![0f32; n * per];
         for (i, b) in im.boxes.iter().enumerate().take(n) {
@@ -746,8 +1617,15 @@ impl TableNet {
                 for gw in 0..IMG_GW {
                     let fx = b[0] + (b[2] - b[0]) * (gw as f32 + 0.5) / IMG_GW as f32;
                     for ch in 0..c {
-                        s[i * per + ch * IMG_GH * IMG_GW + gh * IMG_GW + gw] =
-                            bilinear(&fm[ch * plane..(ch + 1) * plane], h, w, full, full, fx, fy);
+                        s[i * per + ch * IMG_GH * IMG_GW + gh * IMG_GW + gw] = bilinear(
+                            &fm_unit[ch * plane..(ch + 1) * plane],
+                            uh,
+                            uw,
+                            u_full,
+                            u_full,
+                            fx,
+                            fy,
+                        );
                     }
                 }
             }
@@ -770,20 +1648,23 @@ impl TableNet {
                     (tx as f32 + 0.5) / gtw as f32,
                     (ty as f32 + 0.5) / gth as f32,
                 );
-                if px <= im.valid.0 && py <= im.valid.1 && 2 * ty + 1 < h && 2 * tx + 1 < w {
+                if px <= im.valid.0 && py <= im.valid.1 && 2 * ty + 1 < th && 2 * tx + 1 < tw {
                     cells.push((ty, tx, px, py));
                 }
             }
         }
         let nt = cells.len();
-        let mut t = vec![0f32; nt * c];
+        let t_plane = th * tw;
+        let mut t = vec![0f32; nt * t_c];
         for (k, &(ty, tx, _, _)) in cells.iter().enumerate() {
             let (y, x) = (2 * ty, 2 * tx);
-            for ch in 0..c {
-                let m = &fm[ch * plane..(ch + 1) * plane];
-                t[k * c + ch] =
-                    (m[y * w + x] + m[y * w + x + 1] + m[(y + 1) * w + x] + m[(y + 1) * w + x + 1])
-                        / 4.0;
+            for ch in 0..t_c {
+                let m = &fm_tok[ch * t_plane..(ch + 1) * t_plane];
+                t[k * t_c + ch] = (m[y * tw + x]
+                    + m[y * tw + x + 1]
+                    + m[(y + 1) * tw + x]
+                    + m[(y + 1) * tw + x + 1])
+                    / 4.0;
             }
         }
         let mut tok = tok_lin.forward(&t, nt);
@@ -917,6 +1798,15 @@ impl TableNet {
         n: usize,
         img: Option<&ImgInput>,
     ) -> Logits {
+        #[cfg(any(
+            all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+            feature = "ocria-tract"
+        ))]
+        if let (Some(t), Some(im)) = (&self.tract, img)
+            && let Some(l) = t.forward(feats, pairf, n, im)
+        {
+            return l;
+        }
         #[cfg(feature = "ocria-nano")]
         if let (Some(o), Some(im)) = (&self.onnx, img)
             && let Some(l) = o.forward(feats, pairf, n, im)
@@ -947,9 +1837,50 @@ impl TableNet {
         }
         let xa = self.img.as_ref().map_or(0, |ib| ib.attn.len());
         let nl = self.layers.len();
+        let n_heads = self.cfg.heads;
+        let ng = self.pair_geo.n_in;
+        let geo_all: Option<Vec<f32>> = if self.attn_geo.is_some() || self.pair_ref.is_some() {
+            let nn = n * n;
+            let mut ga = vec![0f32; nn * ng];
+            for i in 0..n {
+                for j in 0..n {
+                    self.pair_geometry(
+                        feats,
+                        pairf,
+                        n,
+                        i,
+                        j,
+                        &mut ga[(i * n + j) * ng..(i * n + j + 1) * ng],
+                    );
+                }
+            }
+            Some(ga)
+        } else {
+            None
+        };
+        let attn_bias: Option<Vec<f32>> = self.attn_geo.as_ref().map(|(ag0, ag2)| {
+            let nn = n * n;
+            let mut h0 = ag0.forward(geo_all.as_deref().unwrap(), nn);
+            for v in h0.iter_mut() {
+                *v = v.max(0.0);
+            }
+            let raw = ag2.forward(&h0, nn); // [nn, nl * n_heads]
+            let lh = nl * n_heads;
+            let mut out = vec![0f32; lh * nn];
+            for idx in 0..nn {
+                let row = &raw[idx * lh..(idx + 1) * lh];
+                for c in 0..lh {
+                    out[c * nn + idx] = row[c];
+                }
+            }
+            out
+        });
         for (li, l) in self.layers.iter().enumerate() {
             let h = l.norm1.forward(&x, n);
-            let a = self.attention(l, &h, n);
+            let lb = attn_bias
+                .as_ref()
+                .map(|ab| &ab[li * n_heads * n * n..(li + 1) * n_heads * n * n]);
+            let a = self.attention(l, &h, n, lb);
             for (xv, av) in x.iter_mut().zip(a) {
                 *xv += av;
             }
@@ -1010,15 +1941,63 @@ impl TableNet {
                 }
             }
         }
+        // reading-order head (asymmetric q_o k_o^T * scale + pairwise geometry)
+        let mut order = Vec::new();
+        if let (Some(oq), Some(_)) = (&self.ord_qk, &self.ord_geo) {
+            let oqk = oq.forward(&x, n); // [n, 2 * pd]: (q | k)
+            order = vec![0f32; n * n];
+            let orow = (2 * pd) as isize;
+            // SAFETY: q = columns 0..pd, k = columns pd..2pd of oqk (n x 2pd) into order (n x n)
+            unsafe {
+                gemm(
+                    n,
+                    pd,
+                    n,
+                    scale,
+                    oqk.as_ptr(),
+                    orow,
+                    1,
+                    oqk.as_ptr().add(pd),
+                    1,
+                    orow,
+                    0.0,
+                    order.as_mut_ptr(),
+                    n as isize,
+                    1,
+                );
+            }
+        }
         // + linear term over pairwise geometry
-        let ng = self.pair_geo.n_in;
-        let mut g = vec![0f32; ng];
-        for i in 0..n {
-            for j in 0..n {
-                self.pair_geometry(feats, pairf, n, i, j, &mut g);
-                for h in 0..nh {
-                    let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
-                    pair[(h * n + i) * n + j] += dot(&g, w) + self.pair_geo.b[h];
+        if let Some(ga) = geo_all.as_deref() {
+            for i in 0..n {
+                for j in 0..n {
+                    let g = &ga[(i * n + j) * ng..(i * n + j + 1) * ng];
+                    for h in 0..nh {
+                        let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
+                        pair[(h * n + i) * n + j] += dot(g, w) + self.pair_geo.b[h];
+                    }
+                    if !order.is_empty() {
+                        let og = self.ord_geo.as_ref().unwrap();
+                        order[i * n + j] += dot(g, &og.w[..ng]) + og.b[0];
+                    }
+                }
+            }
+            if let Some(pr) = &self.pair_ref {
+                pr.refine(&mut pair, ga, n, nh, ng);
+            }
+        } else {
+            let mut g = vec![0f32; ng];
+            for i in 0..n {
+                for j in 0..n {
+                    self.pair_geometry(feats, pairf, n, i, j, &mut g);
+                    for h in 0..nh {
+                        let w = &self.pair_geo.w[h * ng..(h + 1) * ng];
+                        pair[(h * n + i) * n + j] += dot(&g, w) + self.pair_geo.b[h];
+                    }
+                    if !order.is_empty() {
+                        let og = self.ord_geo.as_ref().unwrap();
+                        order[i * n + j] += dot(&g, &og.w[..ng]) + og.b[0];
+                    }
                 }
             }
         }
@@ -1026,6 +2005,7 @@ impl TableNet {
             Some(c) => (c.forward(&x, n), c.n_out),
             None => (Vec::new(), 0),
         };
+        let x_out = if self.axial.is_some() { x } else { Vec::new() };
         Logits {
             n,
             node,
@@ -1033,7 +2013,34 @@ impl TableNet {
             cls,
             n_cls,
             n_pair: nh,
+            order,
+            x: x_out,
         }
+    }
+
+    /// Canvas side length expected by this model's image branch (default 1024).
+    pub fn img_side(&self) -> usize {
+        self.cfg.img.as_ref().map(|c| c.side).unwrap_or(IMG_SIDE)
+    }
+
+    /// Whether the loaded model carries the embedded 2D axial grid head (`tn14_axial`).
+    pub fn has_axial(&self) -> bool {
+        self.axial.is_some()
+    }
+
+    /// Run the embedded 2D axial grid head on `[n_rows * n_cols, d + 7]` grid features.
+    /// Returns `(merge_r [R*(C-1)], merge_d [(R-1)*C], hdr [R*C])`.
+    pub fn axial_grid(
+        &self,
+        grid_feats: &[f32],
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let ax = self.axial.as_ref()?;
+        if n_rows < 2 || n_cols < 2 {
+            return None;
+        }
+        Some(ax.forward(grid_feats, n_rows, n_cols))
     }
 
     /// Pair inputs of tablenet.py `pair_geometry` for (i, j), into `g`.
@@ -1171,5 +2178,61 @@ mod accelerate {
             c: *mut f32,
             ldc: i32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zero_lin(n_in: usize, n_out: usize, bias: f32) -> Linear {
+        Linear {
+            w: vec![0.0; n_out * n_in],
+            b: vec![bias; n_out],
+            n_out,
+            n_in,
+        }
+    }
+
+    fn unit_ln(d: usize) -> LayerNorm {
+        LayerNorm {
+            g: vec![1.0; d],
+            b: vec![0.0; d],
+        }
+    }
+
+    #[test]
+    fn axial_grid_head_shapes_and_finite() {
+        let d = 8;
+        let x_dim = 16;
+        let blk = AxialBlock {
+            rn: unit_ln(d),
+            ra_in: zero_lin(d, 3 * d, 0.1),
+            ra_out: zero_lin(d, d, 0.0),
+            cn: unit_ln(d),
+            ca_in: zero_lin(d, 3 * d, -0.1),
+            ca_out: zero_lin(d, d, 0.0),
+            fn_norm: unit_ln(d),
+            ff0: zero_lin(d, 2 * d, 0.2),
+            ff2: zero_lin(2 * d, d, 0.0),
+            heads: 2,
+        };
+        let head = AxialGridHead {
+            cell_proj: zero_lin(x_dim + 7, d, 0.5),
+            blocks: vec![blk],
+            merge_r: zero_lin(2 * d, 1, 1.25),
+            merge_d: zero_lin(2 * d, 1, -0.75),
+            hdr: zero_lin(d, 1, 0.5),
+            d,
+        };
+        let (r, c) = (3, 4);
+        let feats = vec![0.25f32; r * c * (x_dim + 7)];
+        let (mr, md, hd) = head.forward(&feats, r, c);
+        assert_eq!(mr.len(), r * (c - 1));
+        assert_eq!(md.len(), (r - 1) * c);
+        assert_eq!(hd.len(), r * c);
+        assert!(mr.iter().all(|v| (*v - 1.25).abs() < 1e-5));
+        assert!(md.iter().all(|v| (*v + 0.75).abs() < 1e-5));
+        assert!(hd.iter().all(|v| (*v - 0.5).abs() < 1e-5));
     }
 }

@@ -33,6 +33,7 @@ export interface PoolOptions {
   poolSize?: number;
   /**
    * Hard per-parse deadline in milliseconds. Requires `poolSize`.
+   * Must be finite, greater than 0, and at most 2,147,483,647 (Node's timer limit).
    * The pool enforces the deadline by SIGKILLing the worker. On expiry
    * the parse rejects with {@link ParseTimeoutError} (naming the document)
    * and a fresh worker replaces the killed one.
@@ -84,6 +85,8 @@ export interface LiteParseConfig {
   tableModel?: string;
   /** Keep text hidden by rectangular clips (e.g. overflow from a fixed-height table cell) instead of dropping it (default: false). */
   keepClippedText: boolean;
+  /** Fold native typographic quotes and dashes to ASCII (default: true). */
+  normalizePunctuation: boolean;
   /** Extract all PDF annotations into each parsed page (default: false). */
   extractAnnotations: boolean;
   /** Extract AcroForm widget fields and values (default: false). */
@@ -494,10 +497,23 @@ export interface ExtractedImage {
   bytes: Buffer;
 }
 
+/** One bookmark with a destination in the source document. */
+export interface OutlineTarget {
+  /** One-based nesting depth. */
+  level: number;
+  title: string;
+  /** Zero-based source-document page index. */
+  pageIndex: number;
+  /** Optional vertical destination in PDF coordinates (bottom-left origin). */
+  yPdf?: number;
+}
+
 export interface ParseResult {
   /** Total source-document pages before `targetPages` or `maxPages` filtering. */
   totalPages: number;
   pages: ParsedPage[];
+  /** Document bookmarks in tree order, including pages outside any selection. */
+  outline: OutlineTarget[];
   /** Page-level PDFium extraction failures when tolerance is enabled. */
   pageErrors: Array<{ pageNum: number; message: string }>;
   text: string;
@@ -715,6 +731,7 @@ export class LiteParse {
       keepHeadersFooters: userConfig.keepHeadersFooters,
       tableModel: userConfig.tableModel,
       keepClippedText: userConfig.keepClippedText,
+      normalizePunctuation: userConfig.normalizePunctuation,
       extractAnnotations: userConfig.extractAnnotations,
       extractFormFields: userConfig.extractFormFields,
       extractStructureTree: userConfig.extractStructureTree,
@@ -782,6 +799,7 @@ export class LiteParse {
       keepHeadersFooters: resolved.keepHeadersFooters ?? false,
       tableModel: resolved.tableModel ?? undefined,
       keepClippedText: resolved.keepClippedText ?? false,
+      normalizePunctuation: resolved.normalizePunctuation ?? true,
       extractAnnotations: resolved.extractAnnotations ?? false,
       extractFormFields: resolved.extractFormFields ?? false,
       extractStructureTree: resolved.extractStructureTree ?? false,
@@ -989,6 +1007,7 @@ export function toParseResult(result: NativeParseResult): ParseResult {
   return {
     totalPages: result.totalPages,
     pages: result.pages.map(toPage),
+    outline: result.outline ?? [],
     pageErrors: result.pageErrors ?? [],
     text: result.text,
     images: (result.images ?? []).map(toImage),

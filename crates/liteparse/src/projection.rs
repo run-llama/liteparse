@@ -138,7 +138,69 @@ fn join_in_reading_order(left: &mut String, right: &str, sep: &str) {
     }
 }
 
-fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f32) {
+/// Join the pieces of a rotated label that extraction cut at a word space.
+///
+/// Extraction cuts a vertical run at a wide word space, as it cuts a horizontal one. Line
+/// assembly puts the pieces of a restacked block back side by side, but a label kept inline
+/// (an axis title) is placed as the one item it arrives as: pieces that share its column
+/// would each take the label's row. `dead` marks the pieces folded into another.
+fn join_inline_label_pieces(items: &mut [ProjectedTextItem], group: &[usize], dead: &mut [bool]) {
+    let rot = canonical_rotation(items[group[0]].item.rotation);
+    for &i in group {
+        // Only a piece cut at a space continues: neighbouring tick labels in one column
+        // ("MoCo", "BYOL") are items of their own.
+        while !dead[i] && items[i].item.followed_by_space {
+            let cur = &items[i].item;
+            // Same column (a vertical item's width is its line height), starting within one
+            // line height of where `cur` ends. Rotation 90 reads down the page, 270 up.
+            let tol = 0.25 * cur.width;
+            let next = group.iter().copied().find(|&j| {
+                let o = &items[j].item;
+                let gap = if rot == 90 {
+                    o.y - (cur.y + cur.height)
+                } else {
+                    cur.y - (o.y + o.height)
+                };
+                j != i
+                    && !dead[j]
+                    && (o.x - cur.x).abs() <= tol
+                    && (o.width - cur.width).abs() <= tol
+                    && gap > -tol
+                    && gap < cur.width
+            });
+            let Some(j) = next else { break };
+            dead[j] = true;
+            let (text, followed_by_space, mut words) = (
+                std::mem::take(&mut items[j].item.text),
+                items[j].item.followed_by_space,
+                std::mem::take(&mut items[j].item.words),
+            );
+            let (px, py, pw, ph) = (
+                items[j].item.x,
+                items[j].item.y,
+                items[j].item.width,
+                items[j].item.height,
+            );
+            let head = &mut items[i].item;
+            if !head.text.ends_with(' ') {
+                head.text.push(' ');
+            }
+            head.text.push_str(&text);
+            head.followed_by_space = followed_by_space;
+            head.words.append(&mut words);
+            let (x2, y2) = (
+                (head.x + head.width).max(px + pw),
+                (head.y + head.height).max(py + ph),
+            );
+            head.x = head.x.min(px);
+            head.y = head.y.min(py);
+            head.width = x2 - head.x;
+            head.height = y2 - head.y;
+        }
+    }
+}
+
+fn handle_rotation_reading_order(items: &mut Vec<ProjectedTextItem>, page_height: f32) {
     if !items
         .iter()
         .any(|b| canonical_rotation(b.item.rotation) != 0)
@@ -204,6 +266,9 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
             .then_with(|| a[0].cmp(&b[0]))
     });
 
+    // Pieces of an inline label folded into their neighbour, dropped at the end.
+    let mut dead = vec![false; items.len()];
+
     for group_idx in 0..bbox_groups.len() {
         let group = bbox_groups[group_idx].clone();
         if group.is_empty() {
@@ -267,6 +332,8 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
             // group's average vertical midpoint so all labels land on one row.
             // Keep original w/h to preserve x-spacing between labels.
             if group_rotation == 90 || group_rotation == 270 {
+                join_inline_label_pieces(items, &group, &mut dead);
+                let group: Vec<usize> = group.iter().copied().filter(|i| !dead[*i]).collect();
                 let avg_cy: f32 = group
                     .iter()
                     .map(|idx| items[*idx].item.y + items[*idx].item.height / 2.0)
@@ -313,9 +380,24 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
             }
 
             if group_rotation == 90 {
+                // Text turned 90° clockwise reads top to bottom and stacks its lines
+                // right to left, so the rightmost column is the first line. Mirror x
+                // inside the group's span; mapping x straight to y reversed the lines.
+                let group_min_x = group
+                    .iter()
+                    .map(|idx| items[*idx].item.x)
+                    .fold(f32::INFINITY, f32::min);
+                // Lines start at the group's top edge, as the 270° branch starts
+                // them at its bottom edge.
+                let group_min_y = group
+                    .iter()
+                    .map(|idx| items[*idx].item.y)
+                    .fold(f32::INFINITY, f32::min);
                 for idx in &group {
-                    let new_x = items[*idx].item.y.round();
-                    let new_y = items[*idx].item.x + delta_y;
+                    let new_x = (items[*idx].item.y - group_min_y).round();
+                    let new_y =
+                        group_min_x + group_max_x - items[*idx].item.x - items[*idx].item.width
+                            + delta_y;
                     let new_w = items[*idx].item.height;
                     let new_h = items[*idx].item.width;
                     items[*idx].item.x = new_x;
@@ -390,6 +472,10 @@ fn handle_rotation_reading_order(items: &mut [ProjectedTextItem], page_height: f
         }
     }
 
+    if dead.contains(&true) {
+        let mut keep = dead.iter().map(|d| !d);
+        items.retain(|_| keep.next().unwrap_or(true));
+    }
     items.sort_by(|a, b| a.item.y.total_cmp(&b.item.y));
 }
 
@@ -2039,12 +2125,11 @@ fn project_to_grid(
     });
 
     if dot_count > 100 && (dot_count as f64) > (projection_boxes.len() as f64) * 0.05 {
+        // A lone `•` is a list bullet, not leader residue: leader-heavy forms
+        // (IRS 1040) otherwise lose every bullet along with the leaders.
         projection_boxes.retain(|item| {
-            !item
-                .item
-                .text
-                .chars()
-                .all(|c| c == '.' || c == '·' || c == '•')
+            let t = item.item.text.as_str();
+            t == "•" || !t.chars().all(|c| c == '.' || c == '·' || c == '•')
         });
     }
 
@@ -2349,28 +2434,44 @@ fn project_to_grid(
                 left_anchor_info.insert(*left_ak, (total, right_snapped));
             }
 
+            // The fixup's target: a left-only item in a right-column anchor group whose
+            // members are mostly right-snapped.
+            let fixup_target = |m: &BoxMeta| -> Option<(i32, usize, usize)> {
+                if m.snap != Some(SnapKind::Left) {
+                    return None;
+                }
+                // Only fix items with no right anchor (short lines)
+                if m.right_anchor.is_some() {
+                    return None;
+                }
+                let left_key = m.left_anchor?;
+                // Only apply to items past the page midpoint (right column)
+                if left_key < page_mid_key {
+                    return None;
+                }
+                let (total, right_snapped) =
+                    left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
+                // Require a meaningful group where most members are right-snapped
+                if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
+                    return None;
+                }
+                Some((left_key, total, right_snapped))
+            };
+
             for line_idx in block.start..block.end {
-                for (box_idx, m) in meta[line_idx].iter_mut().enumerate() {
-                    if m.snap != Some(SnapKind::Left) {
-                        continue;
-                    }
-                    // Only fix items with no right anchor (short lines)
-                    if m.right_anchor.is_some() {
-                        continue;
-                    }
-                    let Some(left_key) = m.left_anchor else {
+                // A force-unsnapped item is rendered only after every snapped item, so a
+                // snapped item later on its line would be written first and push it to the
+                // end of the line ("Hong Kong" -> "Kong Hong"). Walk the line right to left
+                // and only unsnap items that no snapped item follows: the short right-column
+                // lines the fixup is for.
+                let mut later_snapped = false;
+                for box_idx in (0..meta[line_idx].len()).rev() {
+                    let target = fixup_target(&meta[line_idx][box_idx]);
+                    let Some((left_key, total, right_snapped)) = target.filter(|_| !later_snapped)
+                    else {
+                        later_snapped |= meta[line_idx][box_idx].snap.is_some();
                         continue;
                     };
-                    // Only apply to items past the page midpoint (right column)
-                    if left_key < page_mid_key {
-                        continue;
-                    }
-                    let (total, right_snapped) =
-                        left_anchor_info.get(&left_key).copied().unwrap_or((0, 0));
-                    // Require a meaningful group where most members are right-snapped
-                    if total < 4 || (right_snapped as f64 / total as f64) < 0.5 {
-                        continue;
-                    }
                     if debug {
                         let preview: String = lines[line_idx]
                             .get(box_idx)
@@ -2381,6 +2482,7 @@ fn project_to_grid(
                             line_idx, left_key, total, right_snapped, preview
                         );
                     }
+                    let m = &mut meta[line_idx][box_idx];
                     m.snap = None;
                     m.left_anchor = None;
                     m.force_unsnapped = true;
@@ -3298,6 +3400,7 @@ fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
                 // page (and whole-document signals) to run.
                 blocks: None,
                 ocr_deskew: page.ocr_deskew,
+                auto_upright_turns: page.auto_upright_turns,
             }
         })
         .collect()
@@ -3708,6 +3811,84 @@ fn is_formula_fragment(text: &str) -> bool {
         }
     }
     !text.trim().is_empty()
+}
+
+/// A piece of inline math that never starts a column line: a math span, a
+/// sub/superscript glyph, or an operator-led fragment ("- φ", "= k", ")").
+/// Math splits a prose line into such pieces with wide gaps between them, and
+/// sub/superscripts sit off the baseline in a y-band of their own, so as
+/// column-start votes they stack into a phantom column inside the prose
+/// (issue #728). A script is smaller than body text *and* hangs off a taller
+/// glyph it touches: short cells of a small-font table or a column of line
+/// numbers are small but have same-size neighbours, and a body-size glyph
+/// beside tall display math is not small.
+/// Signed numbers ("-3.1%", "+1,204") and a lone dash (an empty cell) still
+/// vote: they start value columns.
+///
+/// `by_y` is the region's items sorted by `y`.
+fn is_inline_math_piece(
+    items: &[ProjectedTextItem],
+    by_y: &[usize],
+    idx: usize,
+    median_h: f32,
+) -> bool {
+    let it = &items[idx].item;
+    if it.math {
+        return true;
+    }
+    let t = it.text.trim();
+    let n_chars = t.chars().count();
+    if n_chars <= 3
+        && it.height > 0.0
+        && it.height < median_h * 0.8
+        && touches_taller_glyph(items, by_y, idx)
+    {
+        return true;
+    }
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let closing = matches!(first, ')' | ']' | '}');
+    let operator = matches!(
+        first,
+        '=' | '+' | '-' | '−' | '×' | '·' | '÷' | '±' | '<' | '>' | '≤' | '≥'
+    );
+    if !(closing || operator && n_chars > 1) {
+        return false;
+    }
+    let signed_number = matches!(first, '+' | '-' | '−' | '±')
+        && chars
+            .clone()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.');
+    !signed_number && is_formula_fragment(t)
+}
+
+/// Whether a glyph at least 1.25× taller than `idx` overlaps it vertically and
+/// abuts or covers it horizontally (within 2pt): the base a sub/superscript
+/// hangs off.
+fn touches_taller_glyph(items: &[ProjectedTextItem], by_y: &[usize], idx: usize) -> bool {
+    let it = &items[idx].item;
+    let (top, bottom) = (it.y, it.y + it.height);
+    let (left, right) = (it.x - 2.0, it.x + it.width.max(0.0) + 2.0);
+    let min_h = it.height * 1.25;
+    // A taller base starts at most its own height above the script's bottom;
+    // bound the scan by the tallest plausible base.
+    let reach = min_h.max(it.height) * 4.0;
+    let from = by_y.partition_point(|&j| items[j].item.y < top - reach);
+    by_y[from..]
+        .iter()
+        .take_while(|&&j| items[j].item.y <= bottom)
+        .any(|&j| {
+            let o = &items[j].item;
+            j != idx
+                && o.height >= min_h
+                && o.y < bottom
+                && o.y + o.height > top
+                && o.x <= right
+                && o.x + o.width.max(0.0) >= left
+        })
 }
 
 /// A peak whose band count is below this fraction of the most-banded column's
@@ -4191,7 +4372,7 @@ fn xy_find_column_cut(
         let mut prev_right = f32::NEG_INFINITY;
         for &idx in &band_items {
             let it = &items[idx].item;
-            if it.x.is_finite() {
+            if it.x.is_finite() && !is_inline_math_piece(items, &sorted, idx, median_h) {
                 let gap = it.x - prev_right;
                 if gap > gutter_gap {
                     line_starts.push(it.x);
@@ -5928,6 +6109,7 @@ mod tests {
     fn project_to_grid_handles_text_sparse_zero_width_items() {
         let page = Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -5977,6 +6159,49 @@ mod tests {
             orig_height: h,
             orig_rotation: 0.0,
         }
+    }
+
+    #[test]
+    fn left_unsnap_fixup_keeps_items_before_their_snapped_right_neighbours() {
+        // Issue #614: the right column of an English paragraph starts at x≈276 on four
+        // lines, and two of them are right-snapped, so the multi-column fixup treated
+        // "Hong" and "described" as short right-column lines and deferred them. The
+        // snapped words to their right were written first and the deferred words ended up
+        // at the end of the line ("with Kong Hong").
+        let page = Page {
+            ocr_deskew: None,
+            auto_upright_turns: 0,
+            page_number: 1,
+            page_label: None,
+            page_width: 595.276,
+            page_height: 807.874,
+            content_bounds: None,
+            graphics: Vec::new(),
+            vector_graphics: None,
+            text_items: Vec::new(),
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+        };
+        let projection_boxes = vec![
+            item_at("Hong", 276.28, 130.75, 23.38, 10.45),
+            item_at("Kong", 305.99, 130.75, 22.88, 10.45),
+            item_at("Our", 313.84, 145.75, 15.0, 10.45),
+            item_at("described", 276.75, 160.75, 39.17, 10.45),
+            item_at("in", 321.43, 160.75, 7.33, 10.45),
+            item_at("Consolidated", 275.59, 175.75, 53.29, 10.45),
+            item_at("independent", 277.88, 190.75, 51.04, 10.45),
+            item_at("for", 317.34, 205.75, 11.5, 10.45),
+        ];
+
+        let (_, text) = project_to_grid(&page, projection_boxes, false);
+
+        let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lines: Vec<String> = text.lines().map(words).collect();
+        assert!(lines.iter().any(|l| l == "Hong Kong"), "{text}");
+        assert!(lines.iter().any(|l| l == "described in"), "{text}");
     }
 
     #[test]
@@ -6178,6 +6403,95 @@ mod tests {
             }
             _ => panic!("expected a vertical split, got {:?}", region.kind),
         }
+    }
+
+    #[test]
+    fn xy_cut_keeps_prose_broken_by_inline_math_in_one_column() {
+        // Issue #728: one prose column whose lines are interrupted by inline
+        // math. Operator fragments ("- φ") and off-baseline subscripts ("F")
+        // follow wide gaps at scattered x's; counted as column starts they
+        // merged into a phantom peak and a V-cut tore words out of sentences.
+        let mut items = Vec::new();
+        for row in 0..18 {
+            let y = 100.0 + row as f32 * 11.5;
+            let x = 190.0 + ((row * 23) % 100) as f32;
+            items.push(item_at("prose before the formula", 48.0, y, x - 60.0, 9.0));
+            if row % 2 == 0 {
+                items.push(item_at("- φ", x, y, 12.0, 9.0));
+            } else {
+                // A subscript hangs off its base glyph, below the baseline.
+                items.push(item_at("(φml0", x - 10.0, y - 1.0, 20.0, 10.5));
+                items.push(item_at("F", x - 4.0, y + 5.5, 4.5, 6.0));
+            }
+            if x + 20.0 < 290.0 {
+                items.push(item_at("prose", x + 16.0, y, 294.0 - x - 16.0, 9.0));
+            }
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            matches!(region.kind, RegionKind::Leaf { .. }),
+            "inline math must not split the column: {:?}",
+            region.kind
+        );
+    }
+
+    #[test]
+    fn xy_cut_still_splits_a_column_of_signed_numbers() {
+        // Signed numbers start their lines with '-' / '+' like an operator
+        // fragment, but they are a real (value) column and still vote.
+        let mut items = Vec::new();
+        for row in 0..10 {
+            let y = 100.0 + row as f32 * 14.0;
+            items.push(item_at("a label for this row", 50.0, y, 200.0, 10.0));
+            let v = if row % 2 == 0 { "-3.1%" } else { "+12.5%" };
+            items.push(item_at(v, 350.0, y, 30.0, 10.0));
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            matches!(
+                region.kind,
+                RegionKind::Split {
+                    axis: CutAxis::Vertical,
+                    ..
+                }
+            ),
+            "expected a vertical split, got {:?}",
+            region.kind
+        );
+    }
+
+    #[test]
+    fn xy_cut_still_splits_a_small_font_column_of_short_cells() {
+        // Short cells in a font smaller than the page's body text are not
+        // sub/superscripts: nothing taller sits beside them, so they still vote.
+        let mut items = Vec::new();
+        for row in 0..30 {
+            items.push(item_at(
+                "body text of the page",
+                50.0,
+                60.0 + row as f32 * 12.0,
+                500.0,
+                10.0,
+            ));
+        }
+        for row in 0..10 {
+            let y = 450.0 + row as f32 * 9.0;
+            items.push(item_at("Sydney area", 50.0, y, 60.0, 6.5));
+            items.push(item_at("160", 330.0, y, 12.0, 6.5));
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        fn has_v_split(r: &Region) -> bool {
+            match &r.kind {
+                RegionKind::Split { axis, children } => {
+                    *axis == CutAxis::Vertical || children.iter().any(has_v_split)
+                }
+                RegionKind::Leaf { .. } => false,
+            }
+        }
+        assert!(
+            has_v_split(&region),
+            "expected the cell column to split: {region:?}"
+        );
     }
 
     #[test]
@@ -6631,6 +6945,7 @@ mod tests {
     fn project_pages_to_grid_handles_page_with_no_text_items() {
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6658,6 +6973,7 @@ mod tests {
         let y = 50.25;
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6711,6 +7027,7 @@ mod tests {
         let y = 50.25;
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6772,6 +7089,7 @@ mod tests {
     fn project_pages_to_grid_unions_original_bbox_when_continuous_items_merge() {
         let pages = vec![Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 612.0,
@@ -6824,6 +7142,7 @@ mod tests {
             page_width: 612.0,
             page_height: 792.0,
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_label: None,
             content_bounds: None,
             text_items: Vec::new(),
@@ -7044,6 +7363,61 @@ mod tests {
     }
 
     #[test]
+    fn clockwise_block_keeps_its_line_order() {
+        // Text turned 90° clockwise stacks its lines right to left: the rightmost column
+        // is the first line. Text turned the other way stacks them left to right.
+        for (rotation, xs) in [
+            (90.0, [300.0, 282.0, 264.0]),
+            (270.0, [100.0, 118.0, 136.0]),
+        ] {
+            let mut items: Vec<_> = ["first", "second", "third"]
+                .into_iter()
+                .zip(xs)
+                .map(|(text, x)| {
+                    let mut item = item_at(text, x, 100.0, 14.0, 200.0);
+                    item.item.rotation = rotation;
+                    item
+                })
+                .collect();
+
+            handle_rotation_reading_order(&mut items, 800.0);
+
+            let order: Vec<_> = items.iter().map(|p| p.item.text.as_str()).collect();
+            assert_eq!(order, ["first", "second", "third"], "rotation {rotation}");
+        }
+    }
+
+    #[test]
+    fn inline_rotated_label_cut_at_a_space_is_one_item() {
+        // An axis title beside upright tick labels, cut by extraction at its word space,
+        // reads bottom to top: "Exact" ends where "Match" begins, further up the page.
+        let mut exact = item_at("Exact", 100.0, 330.0, 7.0, 20.0);
+        exact.item.rotation = 270.0;
+        exact.item.followed_by_space = true;
+        let mut matched = item_at("Match", 100.0, 308.0, 7.0, 20.0);
+        matched.item.rotation = 270.0;
+        // Tick labels of a neighbouring axis are items of their own, however close.
+        let mut tick_a = item_at("MoCo", 300.0, 330.0, 7.0, 20.0);
+        tick_a.item.rotation = 270.0;
+        let mut tick_b = item_at("BYOL", 300.0, 308.0, 7.0, 20.0);
+        tick_b.item.rotation = 270.0;
+        let mut items = vec![
+            matched,
+            exact,
+            tick_a,
+            tick_b,
+            item_at("42", 104.0, 325.0, 10.0, 8.0),
+            item_at("0.5", 304.0, 325.0, 12.0, 8.0),
+        ];
+
+        handle_rotation_reading_order(&mut items, 800.0);
+
+        let mut texts: Vec<_> = items.iter().map(|p| p.item.text.as_str()).collect();
+        texts.sort_unstable();
+        assert_eq!(texts, ["0.5", "42", "BYOL", "Exact Match", "MoCo"]);
+    }
+
+    #[test]
     fn restacked_rotated_groups_do_not_compound_canvas_offsets() {
         // Restacked 90° labels alternating with off-axis markers (map exports) must
         // grow the canvas linearly, not double per label.
@@ -7146,6 +7520,7 @@ mod tests {
             form_fields: None,
             structure_tree: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         };
         let page = project_pages_to_grid(vec![page]).remove(0);
         let mut seen = Vec::new();
