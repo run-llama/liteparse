@@ -246,10 +246,7 @@ fn cut(chars: &[(Ch, [f64; 4])], h: f64) -> Vec<Unit> {
         {
             is_cut = true;
         }
-        if !is_cut
-            && spaced
-            && gut.is_none()
-            && prev.is_some_and(|p| b[0] - p > SHORT_RUN_GAP * h)
+        if !is_cut && spaced && gut.is_none() && prev.is_some_and(|p| b[0] - p > SHORT_RUN_GAP * h)
         {
             is_cut = true;
         }
