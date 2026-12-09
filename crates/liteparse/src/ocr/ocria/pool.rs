@@ -238,31 +238,155 @@ mod native {
 
 #[cfg(any(target_arch = "wasm32", feature = "ocria-tract"))]
 mod wasm {
-    use std::collections::HashMap;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     use tract_onnx::prelude::*;
+    use tract_onnx::tract_core::internal::bail;
     use web_time::Instant;
 
     use super::{OcriaError, Output, Outputs, PoolStats};
 
     type Plan = Arc<TypedRunnableModel>;
 
-    /// One model on tract. Models whose graph tract can optimize for symbolic input dims
-    /// (the recognizers and router: any batch, any width) get one plan; the detector's
-    /// feature pyramid needs concrete sizes, so it gets one plan per input shape, built on
-    /// first use (page sizes are multiples of 32, so few distinct shapes occur).
+    /// One model on tract, with one plan per input shape, built on first use. A plan for
+    /// symbolic dims (any batch, any width) runs the recognizers about 3x slower than plans for
+    /// concrete shapes, so every shape gets its own; the batch is padded to a power of two
+    /// (`infer`) to keep their number down. Line widths come in 128 px buckets and page sizes in
+    /// multiples of 32, so few distinct shapes occur. A plan holds its own copy of the weights
+    /// (~13 MB for a recognizer), so at most [`MAX_PLANS`] are kept, the least recently used
+    /// dropped first.
     pub struct SessionPool {
-        model: InferenceModel,
+        model: Source,
         outputs: Vec<String>,
-        symbolic: Option<Plan>,
-        fixed: Mutex<HashMap<[usize; 4], Plan>>,
+        /// least recently used first
+        plans: Mutex<Vec<([usize; 4], Plan)>>,
+        built: std::sync::atomic::AtomicUsize,
         stats: PoolStats,
+    }
+
+    /// Plans kept per model.
+    const MAX_PLANS: usize = 2;
+
+    /// What a plan is built from (only one is kept: each holds the weights).
+    enum Source {
+        /// The model typed and decluttered once, its input dims left symbolic (any batch, any
+        /// width): a plan for a shape only substitutes them and optimizes (~13 ms for a
+        /// recognizer, against ~260 ms from the ONNX graph).
+        Decluttered(TypedModel),
+        /// The ONNX graph, for a model that doesn't declutter with symbolic dims.
+        Onnx(InferenceModel),
     }
 
     fn err(e: impl std::fmt::Display) -> OcriaError {
         OcriaError::Model(format!("tract: {e}"))
+    }
+
+    /// A plan for `shape` from the decluttered model `m`: its symbolic input dims set to `shape`.
+    fn concrete(m: &TypedModel, shape: [usize; 4]) -> TractResult<Plan> {
+        let input = m.input_outlets()?[0];
+        let mut subs = std::collections::HashMap::new();
+        for (dim, &v) in m.outlet_fact(input)?.shape.iter().zip(&shape) {
+            if let TDim::Sym(sym) = dim {
+                subs.insert(sym.clone(), TDim::Val(v as i64));
+            } else if dim.to_i64()? != v as i64 {
+                bail!("input dim {dim} != {v}");
+            }
+        }
+        m.set_symbols(&subs)?.into_optimized()?.into_runnable()
+    }
+
+    /// tract (0.23.11 and earlier) folds a `DequantizeLinear -> .. -> QuantizeLinear` chain into
+    /// a 256-entry lookup table when every op between looks element-wise by its axes mapping,
+    /// and Softmax's maps each axis to itself: `DQ -> Softmax -> Q` becomes a table built from a
+    /// softmax across the 256 input codes, not along the model's axis. The H=48 recognizers'
+    /// attention is that chain, and reads garbage. Rewrite `Softmax(x)` fed by a
+    /// `DequantizeLinear` as `Softmax(x - ReduceMax(x))`: the same values (softmax is shift
+    /// invariant, and tract's subtracts the max itself), but `x` now has two consumers, so the
+    /// fold no longer applies. Remove once <https://github.com/sonos/tract/issues/3779> is fixed.
+    fn guard_quantized_softmax(proto: &mut tract_onnx::pb::ModelProto) {
+        use tract_onnx::pb::{AttributeProto, NodeProto, TensorProto, attribute_proto};
+        let opset = proto
+            .opset_import
+            .iter()
+            .find(|o| o.domain.is_empty() || o.domain == "ai.onnx")
+            .map_or(0, |o| o.version);
+        // Softmax is per-axis from opset 13 on (before, it flattened to 2-D)
+        let Some(graph) = proto.graph.as_mut().filter(|_| opset >= 13) else {
+            return;
+        };
+        let dequantized: std::collections::HashSet<String> = graph
+            .node
+            .iter()
+            .filter(|n| n.op_type == "DequantizeLinear")
+            .flat_map(|n| n.output.clone())
+            .collect();
+        let ints = |name: &str, v: Vec<i64>| AttributeProto {
+            name: name.into(),
+            r#type: attribute_proto::AttributeType::Ints as i32,
+            ints: v,
+            ..Default::default()
+        };
+        let mut nodes = Vec::with_capacity(graph.node.len());
+        for (k, mut n) in std::mem::take(&mut graph.node).into_iter().enumerate() {
+            if n.op_type != "Softmax" || !n.input.first().is_some_and(|i| dequantized.contains(i)) {
+                nodes.push(n);
+                continue;
+            }
+            let axis = n
+                .attribute
+                .iter()
+                .find(|a| a.name == "axis")
+                .map_or(-1, |a| a.i);
+            let x = n.input[0].clone();
+            let tag = format!("liteparse_softmax_guard_{k}");
+            let mut max = NodeProto {
+                name: format!("{tag}_max"),
+                op_type: "ReduceMax".into(),
+                input: vec![x.clone()],
+                output: vec![format!("{tag}_max")],
+                attribute: vec![AttributeProto {
+                    name: "keepdims".into(),
+                    r#type: attribute_proto::AttributeType::Int as i32,
+                    i: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            // ReduceMax takes its axes as an input from opset 18 on
+            if opset >= 18 {
+                nodes.push(NodeProto {
+                    name: format!("{tag}_axes"),
+                    op_type: "Constant".into(),
+                    output: vec![format!("{tag}_axes")],
+                    attribute: vec![AttributeProto {
+                        name: "value".into(),
+                        r#type: attribute_proto::AttributeType::Tensor as i32,
+                        t: Some(TensorProto {
+                            dims: vec![1],
+                            data_type: 7, // INT64
+                            int64_data: vec![axis],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                max.input.push(format!("{tag}_axes"));
+            } else {
+                max.attribute.push(ints("axes", vec![axis]));
+            }
+            let sub = NodeProto {
+                name: format!("{tag}_sub"),
+                op_type: "Sub".into(),
+                input: vec![x, format!("{tag}_max")],
+                output: vec![format!("{tag}_sub")],
+                ..Default::default()
+            };
+            n.input[0] = format!("{tag}_sub");
+            nodes.extend([max, sub, n]);
+        }
+        graph.node = nodes;
     }
 
     impl SessionPool {
@@ -270,11 +394,14 @@ mod wasm {
         pub fn from_bytes(bytes: &[u8]) -> Result<Self, OcriaError> {
             // exports may declare output / intermediate shapes tract can't reconcile with
             // the graph; let it infer them
-            let model = tract_onnx::onnx()
+            let onnx = tract_onnx::onnx()
                 .with_ignore_output_shapes(true)
-                .with_ignore_value_info(true)
-                .model_for_read(&mut std::io::Cursor::new(bytes))
+                .with_ignore_value_info(true);
+            let mut proto = onnx
+                .proto_model_for_read(&mut std::io::Cursor::new(bytes))
                 .map_err(err)?;
+            guard_quantized_softmax(&mut proto);
+            let model = onnx.model_for_proto_model(&proto).map_err(err)?;
             let outputs = model
                 .output_outlets()
                 .map_err(err)?
@@ -286,16 +413,19 @@ mod wasm {
                         .unwrap_or_else(|| model.node(o.node).name.clone())
                 })
                 .collect();
-            let symbolic = model
+            let model = match model
                 .clone()
-                .into_optimized()
-                .and_then(|m| m.into_runnable())
-                .ok();
+                .into_typed()
+                .and_then(|m| m.into_decluttered())
+            {
+                Ok(m) => Source::Decluttered(m),
+                Err(_) => Source::Onnx(model),
+            };
             Ok(SessionPool {
                 model,
                 outputs,
-                symbolic,
-                fixed: Mutex::new(HashMap::new()),
+                plans: Mutex::new(Vec::new()),
+                built: Default::default(),
                 stats: PoolStats::default(),
             })
         }
@@ -312,33 +442,56 @@ mod wasm {
             Self::from_bytes(&bytes)
         }
 
+        /// Plans built so far, rebuilds of dropped ones included.
+        pub fn plans(&self) -> usize {
+            self.built.load(Ordering::Relaxed)
+        }
+
         fn plan(&self, shape: [usize; 4]) -> Result<Plan, OcriaError> {
-            if let Some(p) = &self.symbolic {
-                return Ok(p.clone());
+            let mut plans = self.plans.lock().unwrap();
+            if let Some(i) = plans.iter().position(|(s, _)| *s == shape) {
+                let hit = plans.remove(i);
+                let p = hit.1.clone();
+                plans.push(hit);
+                return Ok(p);
             }
-            let mut fixed = self.fixed.lock().unwrap();
-            if let Some(p) = fixed.get(&shape) {
-                return Ok(p.clone());
+            if plans.len() >= MAX_PLANS {
+                plans.remove(0);
             }
-            let p = self
-                .model
-                .clone()
-                .with_input_fact(0, f32::fact(shape).into())
-                .and_then(|m| m.into_optimized())
-                .and_then(|m| m.into_runnable())
-                .map_err(err)?;
-            fixed.insert(shape, p.clone());
+            let p = match &self.model {
+                Source::Decluttered(m) => concrete(m, shape),
+                Source::Onnx(m) => m
+                    .clone()
+                    .with_input_fact(0, f32::fact(shape).into())
+                    .and_then(|m| m.into_optimized())
+                    .and_then(|m| m.into_runnable()),
+            }
+            .map_err(err)?;
+            self.built.fetch_add(1, Ordering::Relaxed);
+            plans.push((shape, p.clone()));
             Ok(p)
         }
 
-        /// Run the model on `x` (input `x`, NCHW `shape`) and return the outputs `outs`.
+        /// Run the model on `x` (input `x`, NCHW `shape`) and return the outputs `outs`. The batch
+        /// runs padded to a power of two (repeating its last item: items don't interact), and
+        /// outputs whose first dim is the batch come back trimmed to it.
         pub fn infer(
             &self,
             shape: [usize; 4],
-            x: Vec<f32>,
+            mut x: Vec<f32>,
             outs: &[&str],
         ) -> Result<Outputs, OcriaError> {
             let t0 = Instant::now();
+            let n = shape[0];
+            let padded = n.next_power_of_two();
+            let item = shape[1] * shape[2] * shape[3];
+            if padded > n && n > 0 {
+                let last = x[(n - 1) * item..n * item].to_vec();
+                for _ in n..padded {
+                    x.extend_from_slice(&last);
+                }
+            }
+            let shape = [padded, shape[1], shape[2], shape[3]];
             let plan = self.plan(shape)?;
             let t1 = Instant::now();
             let input = tract_ndarray::ArrayD::from_shape_vec(shape.to_vec(), x).map_err(err)?;
@@ -350,13 +503,21 @@ mod wasm {
                         OcriaError::Model(format!("model has no output `{name}`"))
                     })?;
                 let t = &res[i];
-                let shape = t.shape().to_vec();
+                let mut shape = t.shape().to_vec();
+                // the padding items' rows come last: keep the first n
+                let keep = if padded > n && shape.first() == Some(&padded) {
+                    shape[0] = n;
+                    shape.iter().product()
+                } else {
+                    usize::MAX
+                };
                 let out = if t.datum_type() == i64::datum_type() {
                     Output::I64(
                         shape,
                         t.to_plain_array_view::<i64>()
                             .map_err(err)?
                             .iter()
+                            .take(keep)
                             .copied()
                             .collect(),
                     )
@@ -366,6 +527,7 @@ mod wasm {
                         t.to_plain_array_view::<f32>()
                             .map_err(err)?
                             .iter()
+                            .take(keep)
                             .copied()
                             .collect(),
                     )
@@ -399,5 +561,27 @@ mod tests {
         assert_eq!(o.f32("conf").unwrap(), (vec![1, 2], vec![0.5, 0.25]));
         assert!(o.f32("conf").is_err(), "each output is taken once");
         assert!(o.i64("missing").is_err());
+    }
+
+    /// `x -> Q(u8) -> DQ -> Softmax(axis -1) -> Q(u8, 1/255) -> DQ -> y`: unguarded, tract folds
+    /// the softmax into a lookup table and every value comes out 1.0 (`guard_quantized_softmax`).
+    #[cfg(feature = "ocria-tract")]
+    #[test]
+    fn quantized_softmax_runs_along_its_axis() {
+        let pool = super::SessionPool::from_bytes(include_bytes!(
+            "../../../tests/fixtures/softmax_qdq.onnx"
+        ))
+        .unwrap();
+        let x = vec![1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0];
+        let (_, y) = pool
+            .infer([1, 1, 2, 4], x, &["y"])
+            .unwrap()
+            .f32("y")
+            .unwrap();
+        // onnxruntime: [0.031 0.086 0.235 0.643], [0.251 0.251 0.251 0.251]
+        let want = [0.031, 0.086, 0.235, 0.643, 0.251, 0.251, 0.251, 0.251];
+        for (g, w) in y.iter().zip(want) {
+            assert!((g - w).abs() < 0.005, "{y:?}");
+        }
     }
 }
