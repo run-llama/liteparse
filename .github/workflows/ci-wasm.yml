@@ -209,6 +209,16 @@ jobs:
           EXPECT_LAYOUT: "1"
         run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt.png
 
+      - name: Run edge runtime OCR test with OCR previews (ocria-nano, onOcrPage)
+        env:
+          OCRIA_MODELS: ocria-models
+          # with onOcrPage the final result reuses each preview page's layout: LayoutNet must
+          # still run ("# SHOP")
+          EXPECT_TEXT: "SUM|# SHOP"
+          EXPECT_LAYOUT: "1"
+          OCR_PREVIEW: "1"
+        run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt_scan.pdf
+
   # The one check branch protection requires for this workflow. Skipped jobs
   # (a PR outside the paths above) count as passing; failed or cancelled ones
   # fail it.
