@@ -95,7 +95,7 @@ struct Header {
 
 /// ONNX metadata key holding the model's header (`{"cfg": .., "feat_dim": ..}`, as in the `.bin`), so
 /// a package can ship LayoutNet as ONNX only.
-#[cfg(feature = "ocria-nano")]
+#[cfg(any(feature = "ocria-nano", feature = "ocria-nano-wasm"))]
 pub const ONNX_HEADER_KEY: &str = "liteparse.tablenet";
 
 /// A row-major weight matrix [out, in] with its bias.
@@ -107,8 +107,8 @@ struct Linear {
 }
 
 impl Linear {
-    /// No weights: the layers of a model that runs through ONNX Runtime only.
-    #[cfg(feature = "ocria-nano")]
+    /// No weights: the layers of a model that runs from its ONNX export only.
+    #[cfg(any(feature = "ocria-nano", feature = "ocria-nano-wasm"))]
     fn empty() -> Linear {
         Linear {
             w: Vec::new(),
@@ -927,6 +927,12 @@ pub struct TableNet {
     /// (see [`TableNet::attach_onnx`]); `forward` falls back to the Rust implementation otherwise.
     #[cfg(feature = "ocria-nano")]
     onnx: Option<OnnxBackend>,
+    /// The ONNX export on tract (WebAssembly, `ocria-tract`): [`TableNet::from_onnx_bytes`].
+    #[cfg(any(
+        all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+        feature = "ocria-tract"
+    ))]
+    tract: Option<super::tract::TractNet>,
 }
 
 /// LayoutNet through ONNX Runtime: idle single-threaded sessions, one per concurrent page (pages
@@ -1282,6 +1288,11 @@ impl TableNet {
             img,
             #[cfg(feature = "ocria-nano")]
             onnx: None,
+            #[cfg(any(
+                all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+                feature = "ocria-tract"
+            ))]
+            tract: None,
         })
     }
 
@@ -1455,27 +1466,60 @@ impl TableNet {
     /// The model from its ONNX export alone (a package without `tablenet.bin`): the header comes from
     /// the ONNX metadata ([`ONNX_HEADER_KEY`]) and every page runs through ONNX Runtime, loaded from
     /// the package in `package_dir`. `None` when the runtime, the file or its header is missing.
-    #[cfg(feature = "ocria-nano")]
+    #[cfg(all(feature = "ocria-nano", not(feature = "ocria-tract")))]
     pub fn from_onnx(model: &std::path::Path, package_dir: &std::path::Path) -> Option<TableNet> {
         if !model.exists() || !crate::ocr::ocria::runtime_for_package(package_dir) {
             return None;
         }
         let sess = crate::ocr::ocria::pool::open(model, Some(1)).ok()?;
-        let header = {
-            let meta = sess.metadata().ok()?;
-            meta.custom(ONNX_HEADER_KEY)?
-        };
-        let header: Header = serde_json::from_str(&header).ok()?;
+        let header = sess.metadata().ok()?.custom(ONNX_HEADER_KEY)?;
+        // an unreadable axial head leaves the model without it
+        let axial = std::fs::read(model.with_file_name("tablenet_axial.bin"))
+            .ok()
+            .filter(|b| Self::load_axial_only(b).is_ok());
+        let mut net = Self::onnx_only(&header, axial.as_deref()).ok()?;
+        net.onnx = Some(OnnxBackend {
+            path: model.to_path_buf(),
+            idle: std::sync::Mutex::new(vec![sess]),
+        });
+        Some(net)
+    }
+
+    /// `ocria-tract`: the export runs on tract, as in the WebAssembly build (parity checks).
+    #[cfg(feature = "ocria-tract")]
+    pub fn from_onnx(model: &std::path::Path, _package_dir: &std::path::Path) -> Option<TableNet> {
+        let axial = std::fs::read(model.with_file_name("tablenet_axial.bin")).ok();
+        Self::from_onnx_bytes(&std::fs::read(model).ok()?, axial.as_deref()).ok()
+    }
+
+    /// The model from its ONNX export `onnx` (and `tablenet_axial.bin`, when the package ships it)
+    /// run on tract: the WebAssembly build's LayoutNet.
+    #[cfg(any(
+        all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+        feature = "ocria-tract"
+    ))]
+    pub fn from_onnx_bytes(onnx: &[u8], axial: Option<&[u8]>) -> Result<TableNet, String> {
+        let (tract, header) = super::tract::TractNet::from_bytes(onnx)?;
+        let mut net = Self::onnx_only(&header, axial)?;
+        net.tract = Some(tract);
+        Ok(net)
+    }
+
+    /// A model whose every page runs from its ONNX export: no Rust layers, the header from the
+    /// export's metadata, and the axial grid head from `tablenet_axial.bin` (which runs in Rust).
+    #[cfg(any(feature = "ocria-nano", feature = "ocria-nano-wasm"))]
+    fn onnx_only(header: &str, axial: Option<&[u8]>) -> Result<TableNet, String> {
+        let header: Header =
+            serde_json::from_str(header).map_err(|e| format!("tablenet header: {e}"))?;
         // the export takes the page image; a model without the image branch ships as `.bin`
-        header.cfg.img.as_ref()?;
-        let axial = model
-            .with_file_name("tablenet_axial.bin")
-            .exists()
-            .then(|| std::fs::read(model.with_file_name("tablenet_axial.bin")).ok())
-            .flatten()
-            .and_then(|bytes| Self::load_axial_only(&bytes).ok())
-            .flatten();
-        Some(TableNet {
+        if header.cfg.img.is_none() {
+            return Err("tablenet ONNX export without an image branch".into());
+        }
+        let axial = match axial {
+            Some(b) => Self::load_axial_only(b)?,
+            None => None,
+        };
+        Ok(TableNet {
             cfg: header.cfg,
             feat_dim: header.feat_dim,
             inp0: Linear::empty(),
@@ -1491,10 +1535,13 @@ impl TableNet {
             pair_ref: None,
             axial,
             img: None,
-            onnx: Some(OnnxBackend {
-                path: model.to_path_buf(),
-                idle: std::sync::Mutex::new(vec![sess]),
-            }),
+            #[cfg(feature = "ocria-nano")]
+            onnx: None,
+            #[cfg(any(
+                all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+                feature = "ocria-tract"
+            ))]
+            tract: None,
         })
     }
 
@@ -1751,6 +1798,15 @@ impl TableNet {
         n: usize,
         img: Option<&ImgInput>,
     ) -> Logits {
+        #[cfg(any(
+            all(feature = "ocria-nano-wasm", target_arch = "wasm32"),
+            feature = "ocria-tract"
+        ))]
+        if let (Some(t), Some(im)) = (&self.tract, img)
+            && let Some(l) = t.forward(feats, pairf, n, im)
+        {
+            return l;
+        }
         #[cfg(feature = "ocria-nano")]
         if let (Some(o), Some(im)) = (&self.onnx, img)
             && let Some(l) = o.forward(feats, pairf, n, im)

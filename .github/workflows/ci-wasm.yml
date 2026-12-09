@@ -181,13 +181,13 @@ jobs:
       - name: Run edge runtime parse test
         run: node scripts/edge-compat/wasm-test.mjs
 
-      - name: Download ocria-nano models (Latin, + LayoutNet when the release has it)
+      - name: Download ocria-nano models (Latin + LayoutNet)
         # The release this build pins (package.rs), so CI runs the models users get.
         run: |
           mkdir -p ocria-models
           pkg=crates/liteparse/src/ocr/ocria/package.rs
           base=$(sed -n 's/.*MODEL_BASE_URL: &str = "\(.*\)";/\1/p' "$pkg")
-          files=$(grep -oE 'name: "(det\.onnx|det\.meta\.json|router\.onnx|rec_latin\.(onnx|charset\.json|meta\.json)|tablenet\.bin)"' "$pkg" | cut -d'"' -f2)
+          files=$(grep -oE 'name: "(det\.onnx|det\.meta\.json|router\.onnx|rec_latin\.(onnx|charset\.json|meta\.json)|tablenet(\.onnx|_axial\.bin|\.bin))"' "$pkg" | cut -d'"' -f2)
           test -n "$base" && echo "$files" | grep -qx rec_latin.onnx
           for f in $files; do
             curl -fsSL --retry 3 "$base/$f" -o "ocria-models/$f"
@@ -196,13 +196,17 @@ jobs:
       - name: Run edge runtime OCR test (ocria-nano)
         env:
           OCRIA_MODELS: ocria-models
-          EXPECT_TEXT: SUM
+          # SUM: the OCR read; "# SHOP": LayoutNet ran (it makes the store name a heading)
+          EXPECT_TEXT: "SUM|# SHOP"
+          EXPECT_LAYOUT: "1"
         run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt_scan.pdf
 
       - name: Run edge runtime OCR test on an image (ocria-nano, PNG input)
         env:
           OCRIA_MODELS: ocria-models
-          EXPECT_TEXT: SUM
+          # SUM: the OCR read; "# SHOP": LayoutNet ran (it makes the store name a heading)
+          EXPECT_TEXT: "SUM|# SHOP"
+          EXPECT_LAYOUT: "1"
         run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt.png
 
   # The one check branch protection requires for this workflow. Skipped jobs
