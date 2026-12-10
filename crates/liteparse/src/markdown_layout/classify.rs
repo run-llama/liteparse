@@ -20,7 +20,7 @@ use super::paragraphs::{
     continues_list_item, continues_paragraph, ends_hyphenated, ends_open_hyphen,
     ends_sentence_final, is_soft_hyphen_break,
 };
-use super::repetition::is_header_or_footer;
+use super::repetition::{is_running_footer, is_running_header};
 use super::tables::{detect_ruled_tables, detect_tables_banded, merge_table_runs};
 
 fn table_column_count(block: &Block) -> usize {
@@ -243,6 +243,52 @@ pub(super) fn classify_page(page: &ParsedPage, heading_map: &[(f32, u8)]) -> Vec
     )
 }
 
+/// The lines to take off a page as running headers and footers: the single-page
+/// chrome, and the lines repeated across pages (`compute_header_footer_set`) peeled
+/// from each edge inward. A repeated line with a kept line of the page's own
+/// between it and its edge is that page's text, not its header or footer: an
+/// agenda's "Hall B, doors open 08:30" under each day's heading, or a section's
+/// first lines that recur near the top of several pages.
+fn running_lines_from_the_edges(
+    page: &ParsedPage,
+    header_footer: &std::collections::HashSet<String>,
+    chrome_indices: &std::collections::HashSet<usize>,
+) -> std::collections::HashSet<usize> {
+    let lines = &page.projected_lines;
+    let mut dropped = chrome_indices.clone();
+    if header_footer.is_empty() {
+        return dropped;
+    }
+    let shows_text = |i: usize| !lines[i].text.trim().is_empty();
+    let top = |i: usize| lines[i].bbox.y;
+    let bottom = |i: usize| lines[i].bbox.y + lines[i].bbox.height;
+    // From the top down: a running header goes when every line wholly above it went too.
+    let mut headers: Vec<usize> = (0..lines.len())
+        .filter(|&i| !dropped.contains(&i) && is_running_header(&lines[i], page, header_footer))
+        .collect();
+    headers.sort_by(|&a, &b| top(a).total_cmp(&top(b)));
+    for i in headers {
+        let kept_above =
+            (0..lines.len()).any(|j| shows_text(j) && !dropped.contains(&j) && bottom(j) <= top(i));
+        if !kept_above {
+            dropped.insert(i);
+        }
+    }
+    // From the bottom up, the same for running footers.
+    let mut footers: Vec<usize> = (0..lines.len())
+        .filter(|&i| !dropped.contains(&i) && is_running_footer(&lines[i], page, header_footer))
+        .collect();
+    footers.sort_by(|&a, &b| bottom(b).total_cmp(&bottom(a)));
+    for i in footers {
+        let kept_below =
+            (0..lines.len()).any(|j| shows_text(j) && !dropped.contains(&j) && top(j) >= bottom(i));
+        if !kept_below {
+            dropped.insert(i);
+        }
+    }
+    dropped
+}
+
 /// Same as `classify_page` but also strips lines matching a precomputed
 /// running header/footer set. Use this when emitting a whole document so
 /// repeating chrome (titles, page numbers) doesn't show up in every page.
@@ -320,12 +366,11 @@ pub fn classify_page_with_filters(
     let filtered_owned: Vec<ProjectedLine> = if !need_filter {
         Vec::new()
     } else {
+        let dropped = running_lines_from_the_edges(page, header_footer, chrome_indices);
         page.projected_lines
             .iter()
             .enumerate()
-            .filter(|(idx, l)| {
-                !chrome_indices.contains(idx) && !is_header_or_footer(l, page, header_footer)
-            })
+            .filter(|(idx, _)| !dropped.contains(idx))
             .map(|(_, l)| l.clone())
             .collect()
     };
@@ -1942,6 +1987,89 @@ mod tests {
     };
     use super::*;
     use crate::types::TextItem;
+
+    /// A page 100pt tall (header band to 12pt, footer band from 88pt) holding
+    /// `(text, y)` lines, 3pt high each.
+    fn banded_page(n: usize, lines: &[(&str, f32)]) -> ParsedPage {
+        let mut p = page(
+            lines
+                .iter()
+                .map(|&(t, y)| line(t, 50.0, y, 3.0, 3.0))
+                .collect(),
+        );
+        p.page_number = n;
+        p.page_height = 100.0;
+        p
+    }
+
+    fn peeled(pages: &[ParsedPage], page: usize) -> Vec<String> {
+        let set = compute_header_footer_set(pages);
+        let dropped = running_lines_from_the_edges(&pages[page], &set, &Default::default());
+        let mut texts: Vec<String> = dropped
+            .iter()
+            .map(|&i| pages[page].projected_lines[i].text.clone())
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn a_repeated_line_under_a_pages_own_heading_is_kept() {
+        let days = ["Monday", "Tuesday", "Wednesday"];
+        let pages: Vec<_> = days
+            .iter()
+            .enumerate()
+            .map(|(n, day)| {
+                banded_page(
+                    n + 1,
+                    &[
+                        ("Spring Forum", 1.0),
+                        (day, 5.0),
+                        ("Hall B, doors open at nine", 9.0),
+                        ("Talks, lunch and workshops.", 50.0),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(peeled(&pages, 1), ["Spring Forum"]);
+    }
+
+    #[test]
+    fn a_two_line_running_header_goes_whole() {
+        let pages: Vec<_> = (1..=3)
+            .map(|n| {
+                banded_page(
+                    n,
+                    &[
+                        ("Spring Forum", 1.0),
+                        ("Programme", 5.0),
+                        ("Talks, lunch and workshops.", 50.0),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(peeled(&pages, 2), ["Programme", "Spring Forum"]);
+    }
+
+    #[test]
+    fn a_repeated_line_above_a_pages_own_last_line_is_kept() {
+        let pages: Vec<_> = ["Monday", "Tuesday", "Wednesday"]
+            .iter()
+            .enumerate()
+            .map(|(n, day)| {
+                banded_page(
+                    n + 1,
+                    &[
+                        ("Talks, lunch and workshops.", 50.0),
+                        ("Contact the info desk", 89.0),
+                        (&format!("Printed for {day}"), 93.0),
+                        ("Spring Forum handout", 97.0),
+                    ],
+                )
+            })
+            .collect();
+        assert_eq!(peeled(&pages, 0), ["Spring Forum handout"]);
+    }
 
     // Hand-built multi-sibling paths exercise cache collisions. The binary
     // control uses the child indices emitted by the current XY-cut projector;
