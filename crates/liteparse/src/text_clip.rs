@@ -167,8 +167,6 @@ fn leader_runs(glyphs: &[(i32, Option<char>, bool)]) -> Vec<bool> {
     marks
 }
 
-/// Only objects whose complete path stack is understood have an entry.
-/// Bounds are y-up page coordinates; inverted bounds mean an empty intersection.
 /// The rectangles rectangular clips leave visible of the page's image objects,
 /// by object id, in page space. An image under a clip that is not a rectangle,
 /// or under an unknown transform, is absent: it counts as unclipped.
@@ -186,6 +184,8 @@ pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
     clips.objects
 }
 
+/// Only objects whose complete path stack is understood have an entry.
+/// Bounds are y-up page coordinates; inverted bounds mean an empty intersection.
 struct ObjectClips {
     objects: HashMap<usize, RectF>,
     known_objects: HashSet<usize>,

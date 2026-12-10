@@ -1344,12 +1344,8 @@ fn extract_page_image_refs(
     // Measured by what their clips leave visible: a photo cropped by a clip
     // reports its whole picture's bounds, which can run off the page.
     let clips = crate::text_clip::image_clips(page);
-    let extracted = page.image_objects(
-        IMAGE_MIN_SIZE_PT,
-        IMAGE_MAX_COVERAGE,
-        include_data,
-        Some(&clips),
-    );
+    let extracted =
+        page.image_objects_clipped(IMAGE_MIN_SIZE_PT, IMAGE_MAX_COVERAGE, include_data, &clips);
     let refs = extracted
         .images
         .into_iter()
