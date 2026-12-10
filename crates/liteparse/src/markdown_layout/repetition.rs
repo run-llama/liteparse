@@ -77,6 +77,8 @@ pub fn compute_header_footer_set(pages: &[ParsedPage]) -> std::collections::Hash
     struct KeyStats {
         pages_seen: std::collections::HashSet<usize>,
         is_chrome_pattern: bool,
+        /// The line's numbers on each page it was seen on, first sighting per page.
+        numbers: Vec<PageNumbers>,
     }
     // Two counters keyed by `(band, normalized_text)` — band is `'h'` or `'f'`.
     let mut counts: HashMap<(char, String), KeyStats> = HashMap::new();
@@ -106,8 +108,18 @@ pub fn compute_header_footer_set(pages: &[ParsedPage]) -> std::collections::Hash
                 let stats = counts.entry((band, norm.clone())).or_insert(KeyStats {
                     pages_seen: HashSet::new(),
                     is_chrome_pattern: false,
+                    numbers: Vec::new(),
                 });
-                stats.pages_seen.insert(page.page_number);
+                if stats.pages_seen.insert(page.page_number) {
+                    stats.numbers.push(PageNumbers {
+                        page_number: page.page_number,
+                        page_label: page
+                            .page_label
+                            .as_deref()
+                            .and_then(|l| l.trim().parse().ok()),
+                        numbers: digit_runs(text),
+                    });
+                }
                 stats.is_chrome_pattern |= is_pattern;
             }
         }
@@ -118,7 +130,11 @@ pub fn compute_header_footer_set(pages: &[ParsedPage]) -> std::collections::Hash
     // Qualify keys per band, then apply the letterhead guard per band.
     let mut qualified: HashMap<char, Vec<(String, bool)>> = HashMap::new();
     for ((band, norm), stats) in counts {
-        if stats.pages_seen.len() >= threshold {
+        // Digits are folded into the key, so a pattern-less line also has to
+        // change only in its page's number: "Day 1 - 13 May" over "Day 2 - 14 May"
+        // is each page's own heading, not a running line.
+        let runs = stats.is_chrome_pattern || numbers_follow_the_page(&stats.numbers);
+        if stats.pages_seen.len() >= threshold && runs {
             qualified
                 .entry(band)
                 .or_default()
@@ -139,6 +155,60 @@ pub fn compute_header_footer_set(pages: &[ParsedPage]) -> std::collections::Hash
         }
     }
     set
+}
+
+/// A line's numbers as seen on one page.
+struct PageNumbers {
+    page_number: usize,
+    /// The page label the document declares, when it is a number.
+    page_label: Option<i64>,
+    numbers: Vec<String>,
+}
+
+/// The runs of ASCII digits in `text`, in order: the numbers `normalize_for_repetition`
+/// folds into `#`.
+fn digit_runs(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a line whose digits were folded away is one running line: its numbers
+/// are the same on every page, or only one of them changes and that one is the
+/// page's number (its declared label, or its position plus one fixed offset, as
+/// a document numbered from its second page has).
+fn numbers_follow_the_page(sightings: &[PageNumbers]) -> bool {
+    let Some(first) = sightings.first() else {
+        return true;
+    };
+    let changing: Vec<usize> = (0..first.numbers.len())
+        .filter(|&i| {
+            sightings
+                .iter()
+                .any(|s| s.numbers.get(i) != first.numbers.get(i))
+        })
+        .collect();
+    let [index] = changing[..] else {
+        return changing.is_empty();
+    };
+    let Some(values) = sightings
+        .iter()
+        .map(|s| s.numbers.get(index)?.parse::<i64>().ok())
+        .collect::<Option<Vec<i64>>>()
+    else {
+        return false;
+    };
+    let is_label = sightings
+        .iter()
+        .zip(&values)
+        .all(|(s, &value)| s.page_label == Some(value));
+    let offsets: Vec<i64> = sightings
+        .iter()
+        .zip(&values)
+        .map(|(s, &value)| value - s.page_number as i64)
+        .collect();
+    is_label || offsets.iter().all(|&offset| offset == offsets[0])
 }
 
 /// Fraction of page height treated as the top band for the single-page
@@ -606,6 +676,58 @@ mod tests {
     }
 
     use super::super::test_helpers::{line, page};
+
+    fn dated_page(n: usize, heading: String) -> ParsedPage {
+        header_footer_page(n, &heading, "", "Talks, lunch and workshops.")
+    }
+
+    #[test]
+    fn a_heading_whose_numbers_are_not_the_pages_is_not_running() {
+        // each day's heading sits in the top band, and normalizes to "day # - # may"
+        let pages: Vec<_> = (1..=4)
+            .map(|n| dated_page(n, format!("Day {n} - {} May", 12 + n)))
+            .collect();
+        let set = compute_header_footer_set(&pages);
+        assert!(!set.contains("h:day # - # may"), "{set:?}");
+    }
+
+    #[test]
+    fn a_header_carrying_the_page_number_is_running() {
+        let pages: Vec<_> = (1..=4)
+            .map(|n| dated_page(n, format!("Spring Forum 2026 - {n}")))
+            .collect();
+        let set = compute_header_footer_set(&pages);
+        assert!(set.contains("h:spring forum # - #"), "{set:?}");
+    }
+
+    #[test]
+    fn a_page_number_offset_from_the_position_or_from_the_label_still_runs() {
+        // numbered from the second page: the header says one less than the position
+        let pages: Vec<_> = (2..=5)
+            .map(|n| dated_page(n, format!("Annual report 2025 | {}", n - 1)))
+            .collect();
+        assert!(compute_header_footer_set(&pages).contains("h:annual report # | #"));
+
+        // declared labels that do not follow the position at a fixed offset
+        let mut pages: Vec<_> = [3, 9, 20]
+            .iter()
+            .enumerate()
+            .map(|(i, label)| dated_page(i + 1, format!("Annual report 2025 | {label}")))
+            .collect();
+        for (page, label) in pages.iter_mut().zip([3, 9, 20]) {
+            page.page_label = Some(label.to_string());
+        }
+        assert!(compute_header_footer_set(&pages).contains("h:annual report # | #"));
+    }
+
+    #[test]
+    fn a_line_with_two_changing_numbers_runs_only_as_a_chrome_pattern() {
+        // "Page N of M" is matched by its pattern, whatever its numbers do
+        let pages: Vec<_> = (1..=3)
+            .map(|n| header_footer_page(n, "", &format!("Page {n} of {}", 10 + n), "Body."))
+            .collect();
+        assert!(compute_header_footer_set(&pages).contains("f:page # of #"));
+    }
 
     /// Build a page (height 792, header band ≤95pt) whose header band holds
     /// `header_lines` and whose body holds one unique line per page.
