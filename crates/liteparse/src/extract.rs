@@ -331,7 +331,12 @@ fn extract_single_page(
         .extract_vector_graphics
         .then(|| build_vector_graphics(&paths, content_bounds.as_ref()));
     let struct_nodes = extract_page_struct_nodes(&page, &view_box);
-    let extracted_refs = extract_page_image_refs(&page, page_number, output_options.extract_images);
+    let extracted_refs = extract_page_image_refs(
+        &page,
+        page_number,
+        (page_width, page_height),
+        output_options.extract_images,
+    );
     let mut image_refs = extracted_refs.refs;
     image_error_count += extracted_refs.error_count;
     let pdf_annotations =
@@ -1127,6 +1132,13 @@ const IMAGE_MIN_SIZE_PT: f32 = 25.0;
 /// images (scanned pages, watermarks).
 const IMAGE_MAX_COVERAGE: f32 = 0.9;
 
+/// Whether an image of `width` x `height` covers a `page_width` x
+/// `page_height` page on both axes, as a background or a scan does. Both sizes
+/// in the same (viewport) space.
+pub(crate) fn covers_page(width: f32, height: f32, page_width: f32, page_height: f32) -> bool {
+    width > page_width * IMAGE_MAX_COVERAGE && height > page_height * IMAGE_MAX_COVERAGE
+}
+
 /// Extract every image referenced in `refs`, preserving valid JPEG streams and
 /// rendering other images to PNG. Returns one `ExtractedImage` per ref. Used
 /// when embedded-image extraction is explicitly enabled. Failures for
@@ -1336,12 +1348,33 @@ struct ExtractedImageRefs {
     error_count: u32,
 }
 
+/// Whether the page's text layer holds any visible character.
+fn page_has_text(page: &Page) -> bool {
+    page.text().is_ok_and(|text| {
+        text.chars().any(|c| {
+            char::from_u32(c.unicode()).is_some_and(|c| !c.is_whitespace() && !c.is_control())
+        })
+    })
+}
+
+/// The page's images, `page_size` its viewport size. A page-sized image (see
+/// [`covers_page`]) is a background or the scan behind the page's own text and
+/// is left out; on a page with no text of its own (one image per page, a scan
+/// without a text layer) it is all the page shows, and kept. Markdown never
+/// places one either way (see `classify`).
 fn extract_page_image_refs(
     page: &Page,
     page_number: u32,
+    page_size: (f32, f32),
     include_data: bool,
 ) -> ExtractedImageRefs {
-    let extracted = page.image_objects(IMAGE_MIN_SIZE_PT, IMAGE_MAX_COVERAGE, include_data);
+    let mut extracted = page.image_objects(IMAGE_MIN_SIZE_PT, f32::INFINITY, include_data);
+    let page_sized =
+        |b: &pdfium::ImageBounds| covers_page(b.width, b.height, page_size.0, page_size.1);
+    // The text layer is read only for a page that has such an image.
+    if extracted.images.iter().any(|i| page_sized(&i.bounds)) && page_has_text(page) {
+        extracted.images.retain(|i| !page_sized(&i.bounds));
+    }
     let refs = extracted
         .images
         .into_iter()
