@@ -121,25 +121,41 @@ flowchart LR
 ### With OCRia-nano
 
 With its optional models (`lit models pull ocria-nano`), LiteParse runs a full OCR and multimodal
-table/layout pipeline on CPU on pages that need it.
+table/layout pipeline on CPU on pages that need it. OCRia-nano-1.5 is 32M parameters (55 MB) in total.
 
-| System (CPU) | OmniParseBench 1.7 | ParseBench-2 (13/13) | ParseBench-1 | olmOCR-bench |
+| | LiteParse + OCRia-nano-1.5 | LiteParse + OCRia-nano-1.0 | PaddleOCR-VL-1.8 *(GPU reference)* | Granite-Docling-v2-500M *(GPU reference)* |
 |---|---:|---:|---:|---:|
-| **LiteParse + OCRia-nano v1.5** | **79.43** | **62.64** | **55.75** | 64.1* |
-| Indra 1.2.0 | 78.74 | 58.73 | 48.37 | **67.1** |
-| LiteParse + OCRia-nano v1.0 | 74.80 | 59.20 | 52.72 | 60.9 |
-| Indra 1.1.2 | 70.90 | 55.10 | 42.60 | 60.8 |
-| Marker 2.2.0 (fast) | 69.80 | 52.50 | 40.40 | 60.8 |
-| LiteParse (Tesseract, default) | 42.30 | 48.70 | 40.50 | 45.7 |
+| Runs on | CPU | CPU | GPU | GPU |
+| Parameters | 32M | 8.2M | 0.99B | 577M |
+| ParseBench-2 | **63.14** | 60.76 | 74.54 | 62.64 |
+| OmniParseBench | **78.31** | 74.06 | 84.25 | 72.51 |
+| olmOCR-Bench | **64.0**\* | 61.2 | 81.7 | 71.5 |
 
-*\*OCRia-nano v1.5 does not yet include a scanned-math LaTeX recognizer (`old_scans_math` = `0.0%` vs Indra 1.2.0 `29.0%`); across the other 7/8 olmOCR-bench categories, OCRia-nano v1.5 leads Indra 1.2.0 (`73.2%` vs `72.6%`).*
+Bold marks the best CPU score. The VLMs are 18–31x larger and run on GPUs; they are a reference
+point for what much larger models reach, not like-for-like competitors.
 
-ParseBench-2 with the official `parse-bench` scorer (`parse-bench run liteparse_ocria_nano`),
-OmniParseBench v1.7.0, and olmOCR-bench with their own harnesses. On Modal CPU (`exa_bench_500`,
-500 mixed PDFs with `--with-tiling`), OCRia-nano v1.5 reaches **16.95 pages/s** on 8 vCPU (`$8.28 / 1M pages`)
-and **20.63 pages/s** on 32 vCPU, or **$7.33 / 1M pages** on 2 vCPU / 4 GiB (`4.78 pages/s`).
+*\*LiteParse writes math as LaTeX by reading a PDF's embedded fonts, so it does not yet recognize
+math on scanned pages (`old_scans_math` = `0.0%`).*
+
+Benchmarks: ParseBench-2 (dataset v2.11, official `parse-bench` scorer), OmniParseBench v1.10.11 and
+olmOCR-Bench (olmocr 0.4.27), each with its official LiteParse adapter on a desktop CPU. The
+OCRia-nano-1.0 column is LiteParse 2.22, the release that shipped it. PaddleOCR-VL-1.8 and
+Granite-Docling-v2-500M scores on ParseBench-2 are their official published outputs, re-scored on the
+same data; on OmniParseBench and olmOCR-Bench they were served on NVIDIA L4 GPUs, with failed pages
+counted as zero.
+
+Throughput on Modal CPU containers (500 documents, half needing OCR and half born-digital):
+
+| Modal container | Workers | Pages/s | $ per 1M pages |
+|---|---:|---:|---:|
+| 2 vCPU / 4 GiB | 4 | 5.24 | $6.70 |
+| 4 vCPU / 8 GiB | 8 | 12.28 | $5.71 |
+| 8 vCPU / 16 GiB | 16 | 18.48 | $7.59 |
+| 16 vCPU / 32 GiB | 32 | 26.40 | $10.63 |
+
 See [`examples/modal_service/`](examples/modal_service/README.md) for a ready-to-deploy Modal service
-and the [OCRia-nano v1.0 technical report](https://arxiv.org/abs/2611.38018) for earlier baselines.
+the [launch blog](https://www.llamaindex.ai/blog/introducing-ocria-nano-1-5) for more results and examples, and the
+[technical report](https://arxiv.org/abs/2611.38018) for the architecture.
 
 ### Without ML models
 
@@ -570,7 +586,7 @@ lit models list                                         Show installed model pac
 lit models rm <name>                                    Remove an installed model package
 ```
 
-The one package is `ocria-nano` (see [OCRia-nano-1](#optional-ocria-nano-1-liteparses-own-models)).
+The one package is `ocria-nano` (see [OCRia-nano-1.5](#optional-ocria-nano-liteparses-own-models)).
 
 #### Batch Parse Command
 
@@ -663,20 +679,20 @@ in the docs, the [model card on Hugging Face](https://huggingface.co/llamaindex/
 [Modal CPU serving example](examples/modal_service/README.md).
 
 ```bash
-lit models pull ocria-nano     # once: models + ONNX Runtime, checked against pinned sha256 (60-75 MB)
-lit parse scan.pdf             # OCRia-nano-1 is now the OCR backend
+lit models pull ocria-nano     # once: models + ONNX Runtime, checked against pinned sha256 (about 60 MB of models, plus ONNX Runtime)
+lit parse scan.pdf             # OCRia-nano-1.5 is now the OCR backend
 lit parse scan.pdf --ocr-backend tesseract   # back to Tesseract for one run
 lit models list                # installed packages
 lit models rm ocria-nano       # remove
 ```
 
-- Once pulled, OCRia-nano-1 is the default backend and pages are rendered at 250 dpi (150 with
-  Tesseract); `--dpi` overrides it. LayoutNet runs whenever OCRia-nano-1 is the backend, also with
+- Once pulled, OCRia-nano-1.5 is the default backend and pages are rendered at 250 dpi (150 with
+  Tesseract); `--dpi` overrides it. LayoutNet runs whenever OCRia-nano-1.5 is the backend, also with
   `--no-ocr`.
 - Offline / air-gapped machines: `lit models pull ocria-nano --from <dir>` installs from a directory
   holding the package files. `LITEPARSE_MODEL_DIR` moves the model directory (default
   `~/.cache/liteparse/models`), and `ORT_DYLIB_PATH` points at an existing ONNX Runtime library.
-- `--ocr-language` applies to Tesseract only: OCRia-nano-1 detects the script of each line itself.
+- `--ocr-language` applies to Tesseract only: OCRia-nano-1.5 detects the script of each line itself.
 - From Python and Node.js:
 
 ```python
@@ -692,7 +708,7 @@ await new LiteParse({ ocrBackend: "ocria-nano" }).parse("scan.pdf");
 ```
 
 - In the browser and on edge runtimes, the WASM package runs the same models: see
-  [`packages/wasm`](packages/wasm/README.md#built-in-ocr-ocria-nano-1).
+  [`packages/wasm`](packages/wasm/README.md#built-in-ocr-ocria-nano-15).
 
 ### Optional: HTTP OCR Servers
 
@@ -756,7 +772,7 @@ does not change OCR output or the filtering of decorative dot leaders/bullets.
 |----------|-------------|
 | `TESSDATA_PREFIX` | Path to a directory containing Tesseract `.traineddata` files. Used for offline/air-gapped environments. |
 | `LITEPARSE_MODEL_DIR` | Directory for optional model packages (`lit models`); default `~/.cache/liteparse/models` (`%LOCALAPPDATA%\liteparse\models` on Windows). |
-| `ORT_DYLIB_PATH` | An ONNX Runtime shared library to use for OCRia-nano-1 instead of the one `lit models pull` installs. |
+| `ORT_DYLIB_PATH` | An ONNX Runtime shared library to use for OCRia-nano-1.5 instead of the one `lit models pull` installs. |
 | `HF_TOKEN` | Hugging Face token, sent only to huggingface.co when pulling models (needed for a private mirror only). |
 
 ## Development
