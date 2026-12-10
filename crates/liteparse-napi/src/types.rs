@@ -681,6 +681,7 @@ impl JsPageInput {
     pub fn to_rust(&self) -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: self.page_number as usize,
             // Externally supplied pages carry no source PDF, so there is no
             // /PageLabels tree to read a label from.

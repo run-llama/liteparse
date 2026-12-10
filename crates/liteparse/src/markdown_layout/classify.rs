@@ -982,6 +982,7 @@ fn classify_region(
     // the cells, so such a run is read as text: every value kept, no grid.
     let (table_runs, vetoed): (Vec<_>, Vec<_>) = merge_table_runs(ruled_runs, borderless_runs)
         .into_iter()
+        .filter(|run| run.start < run.end && run.end <= lines.len())
         .filter(|run| super::tables::run_text_kept(run, lines).is_none_or(|kept| kept >= 0.7))
         .partition(|run| {
             heuristic != HeuristicTables::Smart
@@ -3152,7 +3153,7 @@ fn model_heading(page: &ParsedPage, line: &ProjectedLine) -> Option<(f32, f32, f
 /// A projected (upright-frame) box mapped back to page space through the page's
 /// `projected_item_frames`: the union of the original boxes of the items whose projected
 /// centres fall inside it. None when no item does.
-fn frame_page_box(b: &Rect, frames: &[(Rect, Rect)]) -> Option<Rect> {
+pub(crate) fn frame_page_box(b: &Rect, frames: &[(Rect, Rect)]) -> Option<Rect> {
     let mut out: Option<Rect> = None;
     for (proj, orig) in frames {
         let (cx, cy) = (proj.x + proj.width / 2.0, proj.y + proj.height / 2.0);

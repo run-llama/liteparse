@@ -220,6 +220,60 @@ struct PageExtraction {
     flattened_form_widgets: bool,
 }
 
+/// If >= 70% of the page's non-whitespace native glyphs share one non-zero
+/// visual quarter-turn rotation (90°, 180°, or 270°), return the CW quarter
+/// turns (1, 2, or 3) needed to bring the page upright.
+fn detect_native_page_rotation(page: &pdfium::Page) -> u8 {
+    let page_rotation = page.rotation();
+    // Only auto-upright pages that actually carry a non-zero PDF /Rotate;
+    // portrait pages (/Rotate 0) with a sideways landscape table are handled
+    // downstream without rotating the whole page.
+    if page_rotation == 0 {
+        return 0;
+    }
+    let Ok(text_page) = page.text() else {
+        return 0;
+    };
+    let count = text_page.char_count();
+    if count < 20 {
+        return 0;
+    }
+    let mut chars = [0usize; 4];
+    let mut total = 0usize;
+    for i in 0..count {
+        let ch = text_page.char_at_unchecked(i);
+        let u = ch.unicode();
+        if u <= 0x20 || char::from_u32(u).is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let angle = ch.angle();
+        if angle < 0.0 {
+            continue;
+        }
+        let visual = if ch.font_size() < 0.0 {
+            angle + std::f32::consts::PI
+        } else {
+            angle
+        };
+        let deg = adjust_angle_for_rotation(visual, page_rotation).to_degrees();
+        let q = ((deg.rem_euclid(360.0) / 90.0).round() as usize) % 4;
+        chars[q] += 1;
+        total += 1;
+        if total >= 400 {
+            break;
+        }
+    }
+    if total < 20 {
+        return 0;
+    }
+    let (q, &top) = chars.iter().enumerate().max_by_key(|&(_, c)| *c).unwrap();
+    if q != 0 && (top as f32) >= (total as f32) * 0.7 {
+        ((4 - q) % 4) as u8
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_single_page(
     document: &Document,
@@ -234,7 +288,14 @@ fn extract_single_page(
     let mut images = Vec::new();
     let mut image_error_count = 0u32;
     let mut flattened_form_widgets = false;
-    let page = document.page(page_index)?;
+    let mut page = document.page(page_index)?;
+    let auto_upright_turns = detect_native_page_rotation(&page);
+    if auto_upright_turns != 0 {
+        let new_rot = (page.rotation() + auto_upright_turns as i32).rem_euclid(4);
+        page.set_rotation(new_rot);
+        drop(page);
+        page = document.page(page_index)?;
+    }
     let raw_page_width = page.width();
     let raw_page_height = page.height();
     let view_box = page.view_box().unwrap_or(RectF {
@@ -416,6 +477,7 @@ fn extract_single_page(
     Ok(PageExtraction {
         page: LitePage {
             ocr_deskew: None,
+            auto_upright_turns,
             page_number: page_number as usize,
             page_label: document.page_label(page_index),
             page_width,
@@ -2405,6 +2467,15 @@ fn extract_page_text_items_pass(
             let (x, y) = vp_xform.transform_point(ox as f32, oy as f32);
             frame.y_of(x, y)
         });
+        // A font whose own metrics make its line box several ems tall: every glyph of it gets a
+        // normal line box on its baseline (#529).
+        let vp_loose = normalize_tall_font_box(
+            &vp_loose,
+            &vp_strict,
+            baseline,
+            obj_meta.meta_for(&ch, cv.text_object()).font_em_metrics,
+        )
+        .unwrap_or(vp_loose);
 
         if seg.has_content {
             // Use viewport-space coordinates for gap/overlap checks
@@ -2871,7 +2942,9 @@ fn page_math_spans(
                     })
             })
         });
-        let text = if let Some(c) = named.or_else(|| {
+        let text = if crate::tex_math::always_use_char_code(&font_name) {
+            RawText::Code(cv.char_code())
+        } else if let Some(c) = named.or_else(|| {
             glyph_decoder
                 .decode(&cv, unicode)
                 .and_then(|d| d.chars().next())
@@ -3932,6 +4005,8 @@ struct ObjTextMeta {
     /// fallback size).
     font_ascent: Option<f32>,
     font_descent: Option<f32>,
+    /// The font's ascent and descent per em, independent of any size or scale.
+    font_em_metrics: Option<(f32, f32)>,
     /// Vertical scale of the char matrix (font_height = font_size * scale_y).
     scale_y: Option<f32>,
     /// Mirrors the pre-cache logic: only probed when the font has a base
@@ -3961,6 +4036,8 @@ struct FontMeta {
     is_embedded: bool,
     name_is_buggy: bool,
     space_width_per_em: Option<f32>,
+    /// The font's own ascent and descent per em (descriptor metrics at size 1).
+    em_metrics: Option<(f32, f32)>,
 }
 
 #[derive(Default)]
@@ -4018,6 +4095,7 @@ impl ObjMetaCache {
         let mut font_name_is_buggy = false;
         let mut font_ascent = None;
         let mut font_descent = None;
+        let mut font_em_metrics = None;
         match &font {
             Some(f) => {
                 let handle = f.handle() as usize;
@@ -4048,6 +4126,10 @@ impl ObjMetaCache {
                         is_embedded,
                         name_is_buggy,
                         space_width_per_em,
+                        em_metrics: match (f.ascent(1.0), f.descent(1.0)) {
+                            (Some(a), Some(d)) if a.is_finite() && d.is_finite() => Some((a, d)),
+                            _ => None,
+                        },
                     }
                 });
                 font_name = fm.base_name.clone().or_else(|| fm.info_name.clone());
@@ -4056,6 +4138,7 @@ impl ObjMetaCache {
                 font_is_embedded = fm.is_embedded;
                 font_name_is_buggy = fm.name_is_buggy;
                 font_space_width = fm.space_width_per_em;
+                font_em_metrics = fm.em_metrics;
                 if fs > 0.0 {
                     let (ascent, descent) = *self
                         .metrics
@@ -4089,6 +4172,7 @@ impl ObjMetaCache {
             font_size: fs,
             font_ascent,
             font_descent,
+            font_em_metrics,
             scale_y,
             font_is_embedded,
             font_name_is_buggy,
@@ -4308,6 +4392,65 @@ fn prescan_page_batched(
         .map(|(key, _)| key)
         .collect();
     (skip_invisible, garbage_fonts)
+}
+
+/// A font's own line box (ascent − descent, per em) above which its vertical metrics are treated
+/// as pathological. Text fonts sit between about 1.0 and 1.6 em. TeX symbol fonts that also hold
+/// big delimiters reach about 4 em (MnSymbol10 in the CI set's trouble_docs_3: 4.01 em) and lay
+/// out correctly with their own boxes, so the bar sits above them. Cambria Math carries 5.58 em
+/// (`/Ascent 3116 /Descent -2463`), and WPS Office and other producers embed those metrics in the
+/// Cambria subsets they use for digits, Latin letters and leader dots (#529).
+const TALL_FONT_LINE_BOX_EM: f32 = 5.0;
+
+/// Ascent and descent, per em, of the line box such a font's glyphs get instead.
+const NORMAL_ASCENT_EM: f32 = 0.8;
+const NORMAL_DESCENT_EM: f32 = 0.2;
+
+/// The loose box a glyph gets when its font's own line box is pathological (#529): one em on the
+/// glyph's baseline, `NORMAL_ASCENT_EM` above and `NORMAL_DESCENT_EM` below, grown to the glyph's
+/// ink where the ink reaches further. `None` keeps the loose box as it is.
+///
+/// A font with Cambria Math's metrics can still draw a glyph taller than one em (a big
+/// delimiter); taking the ink into account keeps such a glyph as tall as it is drawn, while a
+/// digit or a leader dot (ink well inside one em) gets the plain one-em box.
+///
+/// Decided per font, not per glyph, and applied to every glyph of the font, a run's first
+/// included: then a lone period lines up with its neighbours instead of falling out of the line
+/// their boxes define (the problem 2f644f2 fixed for the per-glyph #486 clamp), while short
+/// runs no longer reach over the lines around them. Scale-free like that clamp: the font's em
+/// on the page is the loose height over the font's own line box, so no `Tf`/`Tm` size enters.
+///
+/// Only upright glyphs: the baseline must split the loose box the way the font's ascent and
+/// descent do. A rotated glyph's vertical extent is its advance, which fails that check.
+fn normalize_tall_font_box(
+    vp_loose: &RectF,
+    vp_ink: &RectF,
+    baseline: Option<f32>,
+    em_metrics: Option<(f32, f32)>,
+) -> Option<RectF> {
+    let (ascent, descent) = em_metrics?;
+    let line_box = ascent - descent;
+    if line_box <= TALL_FONT_LINE_BOX_EM {
+        return None;
+    }
+    let baseline = baseline?;
+    let top = vp_loose.top.min(vp_loose.bottom);
+    let em = (vp_loose.bottom - vp_loose.top).abs() / line_box;
+    if em <= 0.0 || ((baseline - top) - ascent * em).abs() > 0.25 * em {
+        return None;
+    }
+    let mut top = baseline - NORMAL_ASCENT_EM * em;
+    let mut bottom = baseline + NORMAL_DESCENT_EM * em;
+    if vp_ink.bottom > vp_ink.top {
+        top = top.min(vp_ink.top);
+        bottom = bottom.max(vp_ink.bottom);
+    }
+    Some(RectF {
+        left: vp_loose.left,
+        top,
+        right: vp_loose.right,
+        bottom,
+    })
 }
 
 /// Maximum loose-box height as a multiple of the INK height before the
@@ -4715,7 +4858,19 @@ impl SegmentBuilder {
             return 5.0;
         }
         if self.text_width > 0.0 {
-            self.text_width / self.char_count as f32
+            // `text_width` is summed from `font.glyph_width(..., self.font_size)`, which is in
+            // unscaled text-space units when the font size is baked into Tm/CTM (`Tf ≈ 1.0`).
+            // Scale to viewport points using the rendered em height when it is materially larger
+            // than `font_size`, matching the viewport-space `gap` comparisons.
+            let raw = self.text_width / self.char_count as f32;
+            let em_h = self
+                .last_char_loose_height
+                .max((self.vp_bottom - self.vp_top).abs());
+            if self.font_size > 0.0 && self.font_size <= 2.5 && em_h > self.font_size * 2.5 {
+                raw * (em_h / self.font_size)
+            } else {
+                raw
+            }
         } else {
             (self.vp_right - self.vp_left) / self.char_count as f32
         }
@@ -5067,6 +5222,62 @@ impl SegmentBuilder {
         self.break_word();
         if self.extract_text_metadata {
             self.char_codes.append(&mut self.pending_space_char_codes);
+        }
+        // Visual-order RTL PDFs emit Hebrew/Arabic glyphs left-to-right (increasing x)
+        // within a word/run. Logical RTL always advances right-to-left (decreasing x).
+        // When every RTL letter pair in a pure-RTL segment strictly increases in x,
+        // reverse grapheme clusters (keeping combining marks attached to their base).
+        if self.dir_rtl == Some(true)
+            && self.rtl_spans.len() >= 2
+            && !self
+                .text
+                .chars()
+                .any(|c| c.is_alphabetic() && !is_rtl_char(c))
+        {
+            let mut ltr_steps = 0usize;
+            let mut rtl_steps = 0usize;
+            for w in self.rtl_spans.windows(2) {
+                let cx0 = 0.5 * (w[0].1 + w[0].2);
+                let cx1 = 0.5 * (w[1].1 + w[1].2);
+                if cx1 > cx0 + 0.5 {
+                    ltr_steps += 1;
+                } else if cx1 < cx0 - 0.5 {
+                    rtl_steps += 1;
+                }
+            }
+            if ltr_steps > 0 && rtl_steps == 0 {
+                let mut clusters: Vec<String> = Vec::new();
+                for ch in self.text.chars() {
+                    if is_combining_mark(ch) {
+                        if let Some(last) = clusters.last_mut() {
+                            last.push(ch);
+                        } else {
+                            clusters.push(ch.to_string());
+                        }
+                    } else {
+                        clusters.push(ch.to_string());
+                    }
+                }
+                clusters.reverse();
+                self.text = clusters.concat();
+                for wb in &mut self.words {
+                    let mut wcl: Vec<String> = Vec::new();
+                    for ch in wb.text.chars() {
+                        if is_combining_mark(ch) {
+                            if let Some(last) = wcl.last_mut() {
+                                last.push(ch);
+                            } else {
+                                wcl.push(ch.to_string());
+                            }
+                        } else {
+                            wcl.push(ch.to_string());
+                        }
+                    }
+                    wcl.reverse();
+                    wb.text = wcl.concat();
+                }
+                self.words.reverse();
+            }
         }
         let trimmed = self.text.trim();
         if !trimmed.is_empty() {
@@ -6111,6 +6322,7 @@ mod tests {
     fn page_with(items: Vec<TextItem>) -> LitePage {
         LitePage {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,
