@@ -452,7 +452,10 @@ pub(super) fn line_uniform_style(line: &ProjectedLine) -> Option<SpanStyle> {
     // path in `render_line_inline`. A link on part of an item lives on its
     // pieces, so the pieces are what is checked.
     let spans = styled_spans(line);
-    if spans.iter().any(|s| s.link.is_some()) {
+    if spans
+        .iter()
+        .any(|s| !s.text.trim().is_empty() && s.link.is_some())
+    {
         return None;
     }
     let mut iter = spans.into_iter().map(SpanStyle::from_item);

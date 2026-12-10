@@ -675,10 +675,10 @@ fn rect_from_pdfium(rect: RectF) -> Rect {
 /// `assign_text_decorations` splits it into `style_pieces`. An item without
 /// word boxes (OCR text) is matched by its own center.
 ///
-/// A link rect taller than `MULTILINE_DROP_FACTOR`x the height of the text it
+/// A link rect taller than `MULTILINE_DROP_FACTOR`× the height of the text it
 /// covers is a multi-line annotation given to us as a single *union* box (no
-/// per-line quad points). Its true anchor - which words on the intervening
-/// lines are actually linked - is unrecoverable, so we drop it rather than
+/// per-line quad points). Its true anchor — which words on the intervening
+/// lines are actually linked — is unrecoverable, so we drop it rather than
 /// wrap a whole sentence in a misleading link. Well-formed multi-line links
 /// expose quad points and arrive here as one single-line rect per line.
 ///
