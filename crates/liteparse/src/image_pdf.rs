@@ -212,7 +212,12 @@ fn read_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32, u8)> {
 
 /// Rasterizes an SVG file to RGBA8 bytes + dimensions using resvg.
 fn rasterize_svg(data: &[u8]) -> Result<(Vec<u8>, u32, u32), LiteParseError> {
-    let opt = Options::default();
+    #[allow(unused_mut)]
+    let mut opt = Options::default();
+    // `Options::default()` has an empty font database, so `<text>` would be
+    // silently dropped. wasm32 has no filesystem to scan.
+    #[cfg(not(target_arch = "wasm32"))]
+    opt.fontdb_mut().load_system_fonts();
     let tree =
         Tree::from_data(data, &opt).map_err(|e| LiteParseError::Conversion(e.to_string()))?;
 
@@ -877,5 +882,31 @@ mod tests {
         );
         let junk = b"not a document".to_vec();
         assert_eq!(pdf_or_image_to_pdf(junk.clone()).unwrap(), junk);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_rasterize_svg_renders_text() {
+        // An SVG whose only content is <text>: without system fonts loaded
+        // resvg drops the text and the page comes out fully transparent.
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        let Some(family) = db
+            .faces()
+            .find_map(|f| f.families.first().map(|(name, _)| name.clone()))
+        else {
+            eprintln!("no system fonts available; skipping");
+            return;
+        };
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60">
+            <text x="10" y="40" font-family="{family}" font-size="32" fill="#000000">Hello</text>
+        </svg>"##
+        );
+        let (rgba, _w, _h) = rasterize_svg(svg.as_bytes()).expect("svg should rasterize");
+        assert!(
+            rgba.chunks_exact(4).any(|px| px[3] != 0),
+            "SVG <text> was not rendered (system fonts not loaded?)"
+        );
     }
 }
