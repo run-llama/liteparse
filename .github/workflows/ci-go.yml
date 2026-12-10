@@ -1,0 +1,52 @@
+name: CI - Go Bindings
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/go/**"
+      - ".github/workflows/ci-go.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "packages/go/**"
+      - ".github/workflows/ci-go.yml"
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Go vet and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: packages/go/liteparse/go.mod
+
+      - name: Check formatting
+        working-directory: packages/go/liteparse
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Vet
+        working-directory: packages/go/liteparse
+        run: go vet ./...
+
+      # Hermetic: the tests drive a fake lit binary, so no Rust build or
+      # pdfium is needed here. The real-binary test is opt-in via
+      # LITEPARSE_INTEGRATION=1 (see liteparse_test.go).
+      - name: Test
+        working-directory: packages/go/liteparse
+        run: go test ./...

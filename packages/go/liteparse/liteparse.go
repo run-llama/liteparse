@@ -1,4 +1,10 @@
-// Package liteparse provides Go support for LiteParse by wrapping the lit CLI.
+// Package liteparse provides Go support for LiteParse by wrapping the lit
+// CLI and decoding its JSON output into typed values.
+//
+// The lit binary must be installed and on PATH (or pointed to with
+// WithCLIPath or the LITEPARSE_CLI_PATH environment variable). This package
+// never builds anything itself: each call is one `lit` subprocess, so a
+// Client is safe for concurrent use and parses run in parallel.
 package liteparse
 
 import (
@@ -7,77 +13,83 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/png"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
-	"sync"
 )
 
-// Config holds LiteParse options. Fields map to CLI flags.
+// Config holds LiteParse options. Every field maps to a `lit parse` flag;
+// zero values leave the CLI default in effect. The pointer bools distinguish
+// "unset" from an explicit false where the CLI default is true.
 type Config struct {
-	OCREnabled              *bool
-	OCRLanguage             string
-	OCRServerURL            string
-	OCRServerHeaders        map[string]string
-	TessdataPath            string
-	MaxPages                int
-	TargetPages             string
-	ExtractScreenshots      bool
-	ContinueOnPageError     bool
-	DPI                     float64
-	OutputFormat            string
-	PreserveVerySmallText   *bool
-	Password                string
-	Quiet                   bool
-	NumWorkers              int
-	ImageMode               string
-	ExtractImages           bool
-	ImageOutputDir          string
-	ExtractLinks            *bool
-	KeepHeadersFooters      bool
-	ExtractAnnotations      bool
-	ExtractFormFields       bool
-	ExtractStructureTree    bool
-	ExtractBlocks           bool
-	ExtractXFA              bool
-	ExtractDocumentMetadata bool
-	ExtractContentBounds    bool
-	DetectScreenshotRects   bool
-	ExtractVectorGraphics   bool
-	ExtractTextMetadata     bool
-	EmitWordBoxes           bool
-	SkipDiagonalText        bool
-	IncludeComplexity       bool
+	cliPath string
+
+	OCREnabled            *bool
+	OCRLanguage           string
+	OCRServerURL          string
+	OCRServerHeaders      map[string]string
+	OCRBackend            string // "", "tesseract", or "ocria-nano"
+	OCRTiling             bool
+	TessdataPath          string
+	MaxPages              int
+	TargetPages           string
+	ContinueOnPageError   bool
+	DPI                   float64
+	PreserveVerySmallText *bool
+	Password              string
+	Quiet                 bool
+	NumWorkers            int
+	ImageMode             string // "", "off", "placeholder", or "embed"
+	ExtractImages         bool
+	ImageOutputDir        string
+	ExtractLinks          *bool
+	KeepHeadersFooters    bool
+	TableModel            string
+	KeepClippedText       bool
+	ExtractAnnotations    bool
+	ExtractFormFields     bool
+	ExtractStructureTree  bool
+	ExtractBlocks         bool
+	ExtractXFA            bool
+	ExtractContentBounds  bool
+	IncludeComplexity     bool
+	ExtractTextMetadata   bool
+	ExtractVectorGraphics bool
 }
 
 // Option configures a Client.
 type Option func(*Config)
 
+// WithCLIPath sets the path to the lit binary, overriding the
+// LITEPARSE_CLI_PATH environment variable and PATH lookup.
+func WithCLIPath(path string) Option { return func(c *Config) { c.cliPath = path } }
+
 func WithOCREnabled(v bool) Option {
-	return func(c *Config) { b := v; c.OCREnabled = &b }
+	return func(c *Config) { c.OCREnabled = &v }
 }
 func WithOCRLanguage(lang string) Option { return func(c *Config) { c.OCRLanguage = lang } }
 func WithOCRServerURL(url string) Option { return func(c *Config) { c.OCRServerURL = url } }
 func WithOCRServerHeaders(h map[string]string) Option {
 	return func(c *Config) { c.OCRServerHeaders = h }
 }
-func WithTessdataPath(p string) Option { return func(c *Config) { c.TessdataPath = p } }
-func WithMaxPages(n int) Option        { return func(c *Config) { c.MaxPages = n } }
-func WithTargetPages(s string) Option  { return func(c *Config) { c.TargetPages = s } }
-func WithPassword(pw string) Option    { return func(c *Config) { c.Password = pw } }
-func WithQuiet(q bool) Option          { return func(c *Config) { c.Quiet = q } }
-func WithOutputFormat(f string) Option { return func(c *Config) { c.OutputFormat = f } }
-func WithDPI(d float64) Option         { return func(c *Config) { c.DPI = d } }
-func WithNumWorkers(n int) Option      { return func(c *Config) { c.NumWorkers = n } }
-func WithImageMode(m string) Option    { return func(c *Config) { c.ImageMode = m } }
-func WithExtractImages(v bool) Option  { return func(c *Config) { c.ExtractImages = v } }
+func WithOCRBackend(backend string) Option { return func(c *Config) { c.OCRBackend = backend } }
+func WithOCRTiling(v bool) Option          { return func(c *Config) { c.OCRTiling = v } }
+func WithTessdataPath(p string) Option     { return func(c *Config) { c.TessdataPath = p } }
+func WithMaxPages(n int) Option            { return func(c *Config) { c.MaxPages = n } }
+func WithTargetPages(s string) Option      { return func(c *Config) { c.TargetPages = s } }
+func WithPassword(pw string) Option        { return func(c *Config) { c.Password = pw } }
+func WithQuiet(q bool) Option              { return func(c *Config) { c.Quiet = q } }
+func WithDPI(d float64) Option             { return func(c *Config) { c.DPI = d } }
+func WithNumWorkers(n int) Option          { return func(c *Config) { c.NumWorkers = n } }
+func WithImageMode(m string) Option        { return func(c *Config) { c.ImageMode = m } }
+func WithExtractImages(v bool) Option      { return func(c *Config) { c.ExtractImages = v } }
 func WithImageOutputDir(d string) Option {
 	return func(c *Config) { c.ImageOutputDir = d }
 }
-func WithExtractLinks(v bool) Option { return func(c *Config) { b := v; c.ExtractLinks = &b } }
+func WithExtractLinks(v bool) Option { return func(c *Config) { c.ExtractLinks = &v } }
 func WithKeepHeadersFooters(v bool) Option {
 	return func(c *Config) { c.KeepHeadersFooters = v }
 }
@@ -107,306 +119,215 @@ func WithExtractTextMetadata(v bool) Option {
 func WithExtractVectorGraphics(v bool) Option {
 	return func(c *Config) { c.ExtractVectorGraphics = v }
 }
-func WithSkipDiagonalText(v bool) Option {
-	return func(c *Config) { c.SkipDiagonalText = v }
+func WithTableModel(p string) Option { return func(c *Config) { c.TableModel = p } }
+func WithKeepClippedText(v bool) Option {
+	return func(c *Config) { c.KeepClippedText = v }
 }
-func WithEmitWordBoxes(v bool) Option { return func(c *Config) { c.EmitWordBoxes = v } }
 func WithPreserveVerySmallText(v bool) Option {
-	return func(c *Config) { b := v; c.PreserveVerySmallText = &b }
+	return func(c *Config) { c.PreserveVerySmallText = &v }
 }
 
-// Client wraps the liteparse CLI.
+// Client wraps the lit CLI. It is safe for concurrent use: every call runs
+// its own subprocess.
 type Client struct {
 	cfg Config
-	cli string
-	mu  sync.Mutex
 }
 
-// LiteParse is an alias for Client.
-type LiteParse = Client
-
-// Parser is an alias for Client.
-type Parser = Client
-
+// New returns a Client. The lit binary is resolved at call time:
+// WithCLIPath, then LITEPARSE_CLI_PATH, then "lit" on PATH.
 func New(opts ...Option) *Client {
-	c := &Client{cfg: Config{MaxPages: 1000, OCRLanguage: "eng", OutputFormat: "json"}}
+	c := &Client{cfg: Config{MaxPages: 1000, OCRLanguage: "eng"}}
 	for _, o := range opts {
 		o(&c.cfg)
 	}
-	c.cli = resolveCLI()
+	if c.cfg.cliPath == "" {
+		if v := os.Getenv("LITEPARSE_CLI_PATH"); v != "" {
+			c.cfg.cliPath = v
+		} else {
+			c.cfg.cliPath = "lit"
+		}
+	}
 	return c
 }
 
-// NewLiteParse is an alias for New.
-func NewLiteParse(opts ...Option) *Client { return New(opts...) }
+func (c *Client) cli() string { return c.cfg.cliPath }
 
-func resolveCLI() string {
-	if v := os.Getenv("LITEPARSE_CLI_PATH"); v != "" {
-		return v
-	}
-	if p := buildFromSource(); p != "" {
-		return p
-	}
-	for _, p := range []string{
-		"./target/release/lit",
-		"./target/debug/lit",
-		"../target/release/lit",
-		"../target/debug/lit",
-		"../../target/release/lit",
-		"../../target/debug/lit",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	// Fall back to a lit on PATH only if it looks like the Rust CLI.
-	if p, err := exec.LookPath("lit"); err == nil {
-		out, _ := exec.Command(p, "parse", "--help").Output()
-		if strings.Contains(string(out), "extract-xfa-packets") {
-			return p
-		}
-	}
-	return "lit"
-}
-
-var buildOnce sync.Once
-var builtPath string
-
-func buildFromSource() string {
-	buildOnce.Do(func() {
-		dir, _ := os.Getwd()
-		for {
-			if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
-				b, _ := os.ReadFile(filepath.Join(dir, "Cargo.toml"))
-				if strings.Contains(string(b), "members = [") {
-					cmd := exec.Command("cargo", "build", "-p", "liteparse")
-					cmd.Dir = dir
-					cmd.Stdout = os.Stderr
-					cmd.Stderr = os.Stderr
-					if err := cmd.Run(); err == nil {
-						for _, prof := range []string{"debug", "release"} {
-							p := filepath.Join(dir, "target", prof, "lit")
-							if _, err := os.Stat(p); err == nil {
-								builtPath = p
-								return
-							}
-						}
-					}
-					return
-				}
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				return
-			}
-			dir = parent
-		}
-	})
-	return builtPath
-}
-
-// Parse accepts a file path (string) or raw bytes ([]byte).
-func (c *Client) Parse(input interface{}) (ParseResult, error) {
+// Parse parses a file path (string) or raw document bytes ([]byte).
+func (c *Client) Parse(input any) (ParseResult, error) {
 	return c.ParseContext(context.Background(), input)
 }
 
-// ParseFile parses a document at the given path.
+// ParseContext is Parse with a context; cancelling it kills the subprocess.
+func (c *Client) ParseContext(ctx context.Context, input any) (ParseResult, error) {
+	path, cleanup, err := toPath(input)
+	if err != nil {
+		return ParseResult{}, err
+	}
+	defer cleanup()
+	return c.runParse(ctx, path)
+}
+
+// ParseFile parses the document at path.
 func (c *Client) ParseFile(path string) (ParseResult, error) {
 	return c.ParseFileContext(context.Background(), path)
 }
 
-// ParseFileContext parses a document at the given path with context.
+// ParseFileContext is ParseFile with a context.
 func (c *Client) ParseFileContext(ctx context.Context, path string) (ParseResult, error) {
 	return c.runParse(ctx, path)
 }
 
-// ParseContext parses input with context.
-func (c *Client) ParseContext(ctx context.Context, input interface{}) (ParseResult, error) {
-	switch v := input.(type) {
-	case string:
-		return c.runParse(ctx, v)
-	case []byte:
-		tmp, err := os.CreateTemp("", "liteparse-*.pdf")
-		if err != nil {
-			return ParseResult{}, err
-		}
-		defer os.Remove(tmp.Name())
-		if _, err := tmp.Write(v); err != nil {
-			tmp.Close()
-			return ParseResult{}, err
-		}
-		tmp.Close()
-		return c.runParse(ctx, tmp.Name())
-	default:
-		return ParseResult{}, fmt.Errorf("unsupported input type %T", input)
-	}
+// ParseBytes parses raw document bytes.
+func (c *Client) ParseBytes(data []byte) (ParseResult, error) {
+	return c.ParseContext(context.Background(), data)
 }
 
-// ParseBytes parses raw PDF bytes written to a temp file.
-func (c *Client) ParseBytes(data []byte) (ParseResult, error) {
-	tmp, err := os.CreateTemp("", "liteparse-*.pdf")
+// ParseBytesContext is ParseBytes with a context.
+func (c *Client) ParseBytesContext(ctx context.Context, data []byte) (ParseResult, error) {
+	return c.ParseContext(ctx, data)
+}
+
+// ParseMarkdown parses input and returns the document rendered as Markdown
+// (`lit parse --format markdown`).
+func (c *Client) ParseMarkdown(input any) (string, error) {
+	return c.ParseMarkdownContext(context.Background(), input)
+}
+
+// ParseMarkdownContext is ParseMarkdown with a context.
+func (c *Client) ParseMarkdownContext(ctx context.Context, input any) (string, error) {
+	path, cleanup, err := toPath(input)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	out, err := c.run(ctx, c.parseArgs(path, "markdown"))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+func (c *Client) parseArgs(file, format string) []string {
+	args := []string{"parse", file, "--format", format}
+	cfg := &c.cfg
+	if cfg.Quiet {
+		args = append(args, "--quiet")
+	}
+	if cfg.MaxPages > 0 {
+		args = append(args, "--max-pages", strconv.Itoa(cfg.MaxPages))
+	}
+	if cfg.TargetPages != "" {
+		args = append(args, "--target-pages", cfg.TargetPages)
+	}
+	if cfg.Password != "" {
+		args = append(args, "--password", cfg.Password)
+	}
+	if cfg.OCRLanguage != "" {
+		args = append(args, "--ocr-language", cfg.OCRLanguage)
+	}
+	if ptrBool(cfg.OCREnabled, true) == false {
+		args = append(args, "--no-ocr")
+	}
+	if cfg.OCRServerURL != "" {
+		args = append(args, "--ocr-server-url", cfg.OCRServerURL)
+	}
+	if len(cfg.OCRServerHeaders) > 0 {
+		keys := make([]string, 0, len(cfg.OCRServerHeaders))
+		for k := range cfg.OCRServerHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "--ocr-server-header", k+": "+cfg.OCRServerHeaders[k])
+		}
+	}
+	if cfg.OCRBackend != "" {
+		args = append(args, "--ocr-backend", cfg.OCRBackend)
+	}
+	if cfg.OCRTiling {
+		args = append(args, "--with-tiling")
+	}
+	if cfg.TessdataPath != "" {
+		args = append(args, "--tessdata-path", cfg.TessdataPath)
+	}
+	if cfg.DPI > 0 {
+		args = append(args, "--dpi", strconv.FormatFloat(cfg.DPI, 'g', -1, 64))
+	}
+	if ptrBool(cfg.PreserveVerySmallText, false) {
+		args = append(args, "--preserve-small-text")
+	}
+	if cfg.NumWorkers > 0 {
+		args = append(args, "--num-workers", strconv.Itoa(cfg.NumWorkers))
+	}
+	if cfg.ImageMode != "" {
+		args = append(args, "--image-mode", cfg.ImageMode)
+	}
+	if cfg.ExtractImages {
+		args = append(args, "--extract-images")
+	}
+	if cfg.ImageOutputDir != "" {
+		args = append(args, "--image-output-dir", cfg.ImageOutputDir)
+	}
+	if ptrBool(cfg.ExtractLinks, true) == false {
+		args = append(args, "--no-links")
+	}
+	if cfg.KeepHeadersFooters {
+		args = append(args, "--keep-headers-footers")
+	}
+	if cfg.TableModel != "" {
+		args = append(args, "--table-model", cfg.TableModel)
+	}
+	if cfg.KeepClippedText {
+		args = append(args, "--keep-clipped-text")
+	}
+	if cfg.ContinueOnPageError {
+		args = append(args, "--continue-on-page-error")
+	}
+	if cfg.ExtractAnnotations {
+		args = append(args, "--extract-annotations")
+	}
+	if cfg.ExtractFormFields {
+		args = append(args, "--extract-form-fields")
+	}
+	if cfg.ExtractStructureTree {
+		args = append(args, "--extract-structure-tree")
+	}
+	if cfg.ExtractBlocks {
+		args = append(args, "--extract-blocks")
+	}
+	if cfg.ExtractXFA {
+		args = append(args, "--extract-xfa-packets")
+	}
+	if cfg.ExtractContentBounds {
+		args = append(args, "--extract-content-bounds")
+	}
+	if cfg.IncludeComplexity {
+		args = append(args, "--complexity")
+	}
+	if cfg.ExtractTextMetadata {
+		args = append(args, "--extract-text-metadata")
+	}
+	if cfg.ExtractVectorGraphics {
+		args = append(args, "--extract-vector-graphics")
+	}
+	return args
+}
+
+func (c *Client) runParse(ctx context.Context, file string) (ParseResult, error) {
+	out, err := c.run(ctx, c.parseArgs(file, "json"))
 	if err != nil {
 		return ParseResult{}, err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return ParseResult{}, err
-	}
-	tmp.Close()
-	return c.runParse(context.Background(), tmp.Name())
-}
-
-// ParseInput is an alias.
-func (c *Client) ParseInput(input interface{}) (ParseResult, error) { return c.Parse(input) }
-func (c *Client) ParsePath(path string) (ParseResult, error)        { return c.ParseFile(path) }
-
-func (c *Client) runParse(ctx context.Context, file string) (ParseResult, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	args := []string{"parse", file, "--format", "json"}
-	if c.cfg.Quiet {
-		args = append(args, "--quiet")
-	}
-	if c.cfg.MaxPages > 0 {
-		args = append(args, "--max-pages", fmt.Sprintf("%d", c.cfg.MaxPages))
-	}
-	if c.cfg.TargetPages != "" {
-		args = append(args, "--target-pages", c.cfg.TargetPages)
-	}
-	if c.cfg.Password != "" {
-		args = append(args, "--password", c.cfg.Password)
-	}
-	if c.cfg.OCRLanguage != "" {
-		args = append(args, "--ocr-language", c.cfg.OCRLanguage)
-	}
-	if ptrBool(c.cfg.OCREnabled, true) == false {
-		args = append(args, "--no-ocr")
-	}
-	if c.cfg.OCRServerURL != "" {
-		args = append(args, "--ocr-server-url", c.cfg.OCRServerURL)
-	}
-	for k, v := range c.cfg.OCRServerHeaders {
-		args = append(args, "--ocr-server-header", k+": "+v)
-	}
-	if c.cfg.TessdataPath != "" {
-		args = append(args, "--tessdata-path", c.cfg.TessdataPath)
-	}
-	if c.cfg.DPI > 0 {
-		args = append(args, "--dpi", fmt.Sprintf("%.0f", c.cfg.DPI))
-	}
-	if ptrBool(c.cfg.PreserveVerySmallText, false) {
-		args = append(args, "--preserve-small-text")
-	}
-	if c.cfg.NumWorkers > 0 {
-		args = append(args, "--num-workers", fmt.Sprintf("%d", c.cfg.NumWorkers))
-	}
-	if c.cfg.ImageMode != "" {
-		args = append(args, "--image-mode", c.cfg.ImageMode)
-	}
-	if c.cfg.ExtractImages {
-		args = append(args, "--extract-images")
-	}
-	if c.cfg.ImageOutputDir != "" {
-		args = append(args, "--image-output-dir", c.cfg.ImageOutputDir)
-	}
-	if ptrBool(c.cfg.ExtractLinks, true) == false {
-		args = append(args, "--no-links")
-	}
-	if c.cfg.KeepHeadersFooters {
-		args = append(args, "--keep-headers-footers")
-	}
-	if c.cfg.ContinueOnPageError {
-		args = append(args, "--continue-on-page-error")
-	}
-	if c.cfg.ExtractAnnotations {
-		args = append(args, "--extract-annotations")
-	}
-	if c.cfg.ExtractFormFields {
-		args = append(args, "--extract-form-fields")
-	}
-	if c.cfg.ExtractStructureTree {
-		args = append(args, "--extract-structure-tree")
-	}
-	if c.cfg.ExtractBlocks {
-		args = append(args, "--extract-blocks")
-	}
-	if c.cfg.ExtractXFA {
-		args = append(args, "--extract-xfa-packets")
-	}
-	if c.cfg.ExtractContentBounds {
-		args = append(args, "--extract-content-bounds")
-	}
-	if c.cfg.IncludeComplexity {
-		args = append(args, "--complexity")
-	}
-	if c.cfg.ExtractTextMetadata {
-		args = append(args, "--extract-text-metadata")
-	}
-	if c.cfg.ExtractVectorGraphics {
-		args = append(args, "--extract-vector-graphics")
-	}
-	if c.cfg.SkipDiagonalText {
-		args = append(args, "--skip-diagonal-text")
-	}
-	if c.cfg.EmitWordBoxes {
-		args = append(args, "--emit-word-boxes")
-	}
-
-	cmd := exec.CommandContext(ctx, c.cli, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return ParseResult{}, fmt.Errorf("liteparse: %w: %s", err, stderr.String())
-	}
-
-	raw := stdout.Bytes()
-	idx := bytes.IndexByte(raw, '{')
+	idx := bytes.IndexByte(out, '{')
 	if idx < 0 {
-		return ParseResult{}, fmt.Errorf("no JSON output: %s", string(raw))
+		return ParseResult{}, fmt.Errorf("liteparse: no JSON output: %s", strings.TrimSpace(string(out)))
 	}
-	raw = raw[idx:]
-
-	var cli struct {
-		TotalPages int `json:"total_pages"`
-		Pages      []struct {
-			Page       int        `json:"page"`
-			PageLabel  *string    `json:"page_label"`
-			Width      float64    `json:"width"`
-			Height     float64    `json:"height"`
-			Text       string     `json:"text"`
-			Markdown   string     `json:"markdown"`
-			TextItems  []TextItem `json:"text_items"`
-			TextItemsC []TextItem `json:"textItems"`
-			Complexity *any       `json:"complexity"`
-		} `json:"pages"`
+	var res ParseResult
+	if err := json.Unmarshal(out[idx:], &res); err != nil {
+		return ParseResult{}, fmt.Errorf("liteparse: parse json: %w", err)
 	}
-	if err := json.Unmarshal(raw, &cli); err != nil {
-		return ParseResult{}, fmt.Errorf("parse json: %w", err)
-	}
-
-	res := ParseResult{TotalPages: cli.TotalPages}
 	var textBuf strings.Builder
-	for _, p := range cli.Pages {
-		page := ParsedPage{
-			Page:      p.Page,
-			PageNum:   p.Page,
-			PageLabel: p.PageLabel,
-			Width:     p.Width,
-			Height:    p.Height,
-			Text:      p.Text,
-			Markdown:  p.Markdown,
-			TextItems: func() []TextItem {
-				if len(p.TextItems) > 0 {
-					return p.TextItems
-				}
-				return p.TextItemsC
-			}(),
-			Complexity: p.Complexity,
-		}
-		res.Pages = append(res.Pages, page)
+	for _, p := range res.Pages {
 		textBuf.WriteString(p.Text)
 		textBuf.WriteString("\n")
 	}
@@ -417,15 +338,26 @@ func (c *Client) runParse(ctx context.Context, file string) (ParseResult, error)
 	return res, nil
 }
 
-func (c *Config) NoOCR() bool {
-	if c.OCREnabled != nil {
-		return !*c.OCREnabled
+// run executes the CLI and returns stdout, or a descriptive error carrying
+// the child's stderr.
+func (c *Client) run(ctx context.Context, args []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.cli(), args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("liteparse: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	return false
+	return stdout.Bytes(), nil
 }
 
-// IsComplex runs the is-complex command.
-func (c *Client) IsComplex(input interface{}) ([]PageComplexity, error) {
+// IsComplex runs the is-complex command and returns per-page signals.
+func (c *Client) IsComplex(input any) ([]PageComplexity, error) {
+	return c.IsComplexContext(context.Background(), input)
+}
+
+// IsComplexContext is IsComplex with a context.
+func (c *Client) IsComplexContext(ctx context.Context, input any) ([]PageComplexity, error) {
 	path, cleanup, err := toPath(input)
 	if err != nil {
 		return nil, err
@@ -434,7 +366,7 @@ func (c *Client) IsComplex(input interface{}) ([]PageComplexity, error) {
 
 	args := []string{"is-complex", path}
 	if c.cfg.MaxPages > 0 {
-		args = append(args, "--max-pages", fmt.Sprintf("%d", c.cfg.MaxPages))
+		args = append(args, "--max-pages", strconv.Itoa(c.cfg.MaxPages))
 	}
 	if c.cfg.TargetPages != "" {
 		args = append(args, "--target-pages", c.cfg.TargetPages)
@@ -445,32 +377,33 @@ func (c *Client) IsComplex(input interface{}) ([]PageComplexity, error) {
 	if c.cfg.Quiet {
 		args = append(args, "--quiet")
 	}
-	cmd := exec.Command(c.cli, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("liteparse: %w: %s", err, stderr.String())
+	out, err := c.run(ctx, args)
+	if err != nil {
+		return nil, err
 	}
-	raw := stdout.Bytes()
-	idx := bytes.IndexByte(raw, '[')
+	idx := bytes.IndexByte(out, '[')
 	if idx < 0 {
-		return nil, nil
+		return nil, fmt.Errorf("liteparse: no JSON output from is-complex: %s", strings.TrimSpace(string(out)))
 	}
-	raw = raw[idx:]
-	end := bytes.LastIndexByte(raw, ']')
-	if end >= 0 {
+	raw := out[idx:]
+	if end := bytes.LastIndexByte(raw, ']'); end >= 0 {
 		raw = raw[:end+1]
 	}
 	var res []PageComplexity
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, fmt.Errorf("parse json: %w", err)
+		return nil, fmt.Errorf("liteparse: parse json: %w", err)
 	}
 	return res, nil
 }
 
-// Screenshot renders pages to PNG and returns their bytes.
-func (c *Client) Screenshot(input interface{}, pageNumbers []int) ([]ScreenshotResult, error) {
+// Screenshot renders the given pages (all pages when pageNumbers is empty)
+// to PNG and returns their bytes, sorted by page number.
+func (c *Client) Screenshot(input any, pageNumbers []int) ([]ScreenshotResult, error) {
+	return c.ScreenshotContext(context.Background(), input, pageNumbers)
+}
+
+// ScreenshotContext is Screenshot with a context.
+func (c *Client) ScreenshotContext(ctx context.Context, input any, pageNumbers []int) ([]ScreenshotResult, error) {
 	path, cleanup, err := toPath(input)
 	if err != nil {
 		return nil, err
@@ -487,7 +420,7 @@ func (c *Client) Screenshot(input interface{}, pageNumbers []int) ([]ScreenshotR
 	if len(pageNumbers) > 0 {
 		parts := make([]string, len(pageNumbers))
 		for i, n := range pageNumbers {
-			parts[i] = fmt.Sprintf("%d", n)
+			parts[i] = strconv.Itoa(n)
 		}
 		args = append(args, "--target-pages", strings.Join(parts, ","))
 	}
@@ -495,17 +428,13 @@ func (c *Client) Screenshot(input interface{}, pageNumbers []int) ([]ScreenshotR
 		args = append(args, "--password", c.cfg.Password)
 	}
 	if c.cfg.DPI > 0 {
-		args = append(args, "--dpi", fmt.Sprintf("%.0f", c.cfg.DPI))
+		args = append(args, "--dpi", strconv.FormatFloat(c.cfg.DPI, 'g', -1, 64))
 	}
 	if c.cfg.Quiet {
 		args = append(args, "--quiet")
 	}
-
-	cmd := exec.Command(c.cli, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("liteparse: %w: %s", err, stderr.String())
+	if _, err := c.run(ctx, args); err != nil {
+		return nil, err
 	}
 
 	entries, err := os.ReadDir(outDir)
@@ -521,28 +450,175 @@ func (c *Client) Screenshot(input interface{}, pageNumbers []int) ([]ScreenshotR
 		if !strings.HasPrefix(name, "page_") || !strings.HasSuffix(name, ".png") {
 			continue
 		}
-		numStr := strings.TrimPrefix(name, "page_")
-		numStr = strings.TrimSuffix(numStr, ".png")
-		n, _ := strconv.Atoi(numStr)
-		data, err := os.ReadFile(filepath.Join(outDir, name))
+		numStr := strings.TrimSuffix(strings.TrimPrefix(name, "page_"), ".png")
+		n, err := strconv.Atoi(numStr)
 		if err != nil {
 			continue
+		}
+		data, err := os.ReadFile(filepath.Join(outDir, name))
+		if err != nil {
+			return nil, err
 		}
 		w, h := 0, 0
 		if cfg, err := png.DecodeConfig(bytes.NewReader(data)); err == nil {
 			w, h = cfg.Width, cfg.Height
 		}
-		results = append(results, ScreenshotResult{
-			PageNum:    n,
-			Width:      w,
-			Height:     h,
-			ImageBytes: data,
-		})
+		results = append(results, ScreenshotResult{PageNum: n, Width: w, Height: h, ImageBytes: data})
 	}
+	sort.Slice(results, func(i, j int) bool { return results[i].PageNum < results[j].PageNum })
 	return results, nil
 }
 
-func toPath(input interface{}) (string, func(), error) {
+// ParseBatches parses a document in page batches of batchSize pages. The
+// first batch's result reports the document's total page count, so no
+// throwaway full parse is needed.
+func (c *Client) ParseBatches(input any, batchSize int) ([]ParseBatch, error) {
+	return c.ParseBatchesContext(context.Background(), input, batchSize)
+}
+
+// ParseBatchesContext is ParseBatches with a context.
+func (c *Client) ParseBatchesContext(ctx context.Context, input any, batchSize int) ([]ParseBatch, error) {
+	if batchSize <= 0 {
+		batchSize = 25
+	}
+	var batches []ParseBatch
+	for start := 1; ; start += batchSize {
+		end := start + batchSize - 1
+		cfg := c.cfg
+		cfg.TargetPages = strconv.Itoa(start) + "-" + strconv.Itoa(end)
+		client := &Client{cfg: cfg}
+		res, err := client.ParseContext(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		if res.TotalPages == 0 {
+			res.TotalPages = len(res.Pages)
+		}
+		if len(res.Pages) == 0 {
+			break
+		}
+		batches = append(batches, ParseBatch{
+			StartPage:  res.Pages[0].PageNum,
+			EndPage:    res.Pages[len(res.Pages)-1].PageNum,
+			TotalPages: res.TotalPages,
+			Result:     res,
+		})
+		if res.Pages[len(res.Pages)-1].PageNum >= res.TotalPages {
+			break
+		}
+	}
+	return batches, nil
+}
+
+// SearchItems searches items within one page for phrase matches spanning
+// consecutive items, returning one item per match whose box is the union
+// of the matched items' boxes.
+func SearchItems(items []TextItem, phrase string, caseSensitive bool) []TextItem {
+	if phrase == "" || len(items) == 0 {
+		return nil
+	}
+	normalize := func(s string) string {
+		if caseSensitive {
+			return s
+		}
+		return strings.ToLower(s)
+	}
+	norm := make([]string, len(items))
+	for i, it := range items {
+		norm[i] = normalize(it.Text)
+	}
+	// Separator inserted between consecutive items when joining them: ""
+	// for items on the same line with a small gap (a split word), else " ".
+	seps := make([]string, len(items))
+	for i := 1; i < len(items); i++ {
+		prev, cur := items[i-1], items[i]
+		fontSize := 12.0
+		if prev.FontSize != nil {
+			fontSize = *prev.FontSize
+		} else if cur.FontSize != nil {
+			fontSize = *cur.FontSize
+		}
+		sameLine := abs(cur.Y-prev.Y) < fontSize*0.5
+		gap := cur.X - (prev.X + prev.Width)
+		if !(sameLine && gap <= fontSize*0.3) {
+			seps[i] = " "
+		}
+	}
+	q := normalize(phrase)
+
+	var results []TextItem
+	start := 0
+	for start < len(items) {
+		var combined strings.Builder
+		found := false
+		for end := start; end < len(items); end++ {
+			combined.WriteString(seps[end])
+			combined.WriteString(norm[end])
+			if !strings.Contains(combined.String(), q) {
+				if combined.Len() > len(q)*2 {
+					break
+				}
+				continue
+			}
+			// Narrow from the left while the match survives.
+			s := start
+			joined := combined.String()
+			for s < end {
+				skip := len(norm[s]) + len(seps[s+1])
+				if !strings.Contains(joined[skip:], q) {
+					break
+				}
+				joined = joined[skip:]
+				s++
+			}
+			matched := items[s : end+1]
+			x, y := matched[0].X, matched[0].Y
+			x2, y2 := matched[0].X+matched[0].Width, matched[0].Y+matched[0].Height
+			for _, m := range matched[1:] {
+				x = min(x, m.X)
+				y = min(y, m.Y)
+				x2 = max(x2, m.X+m.Width)
+				y2 = max(y2, m.Y+m.Height)
+			}
+			results = append(results, TextItem{
+				Text:     phrase,
+				X:        x,
+				Y:        y,
+				Width:    x2 - x,
+				Height:   y2 - y,
+				FontName: matched[0].FontName,
+				FontSize: matched[0].FontSize,
+			})
+			start = end + 1
+			found = true
+			break
+		}
+		if !found {
+			start++
+		}
+	}
+	return results
+}
+
+// Package-level helpers using a default Client.
+
+func Parse(input any) (ParseResult, error) { return New().Parse(input) }
+func ParseFile(path string) (ParseResult, error) {
+	return New().ParseFile(path)
+}
+func ParseBytes(data []byte) (ParseResult, error) { return New().ParseBytes(data) }
+func ParseContext(ctx context.Context, input any) (ParseResult, error) {
+	return New().ParseContext(ctx, input)
+}
+func ParseFileContext(ctx context.Context, path string) (ParseResult, error) {
+	return New().ParseFileContext(ctx, path)
+}
+func IsComplex(input any) ([]PageComplexity, error) { return New().IsComplex(input) }
+func Screenshot(input any, pageNumbers []int) ([]ScreenshotResult, error) {
+	return New().Screenshot(input, pageNumbers)
+}
+
+func toPath(input any) (string, func(), error) {
 	switch v := input.(type) {
 	case string:
 		return v, func() {}, nil
@@ -556,179 +632,14 @@ func toPath(input interface{}) (string, func(), error) {
 			os.Remove(tmp.Name())
 			return "", nil, err
 		}
-		tmp.Close()
+		if err := tmp.Close(); err != nil {
+			os.Remove(tmp.Name())
+			return "", nil, err
+		}
 		return tmp.Name(), func() { os.Remove(tmp.Name()) }, nil
 	default:
-		return "", nil, fmt.Errorf("unsupported input type %T", v)
+		return "", nil, fmt.Errorf("liteparse: unsupported input type %T", input)
 	}
-}
-
-// Package-level helpers
-func Parse(input interface{}) (ParseResult, error) { return New().Parse(input) }
-func ParseFile(path string) (ParseResult, error)   { return New().ParseFile(path) }
-func ParseBytes(data []byte) (ParseResult, error)  { return New().ParseBytes(data) }
-func ParseContext(ctx context.Context, input interface{}) (ParseResult, error) {
-	return New().ParseContext(ctx, input)
-}
-func ParseFileContext(ctx context.Context, path string) (ParseResult, error) {
-	return New().ParseFileContext(ctx, path)
-}
-func IsComplex(input interface{}) ([]PageComplexity, error) {
-	return New().IsComplex(input)
-}
-func Screenshot(input interface{}, pageNumbers []int) ([]ScreenshotResult, error) {
-	return New().Screenshot(input, pageNumbers)
-}
-
-// SearchItems searches text items for phrase matches.
-func SearchItems(items []TextItem, phrase string, caseSensitive bool) []TextItem {
-	var results []TextItem
-	if phrase == "" {
-		return results
-	}
-	normalize := func(s string) string {
-		if caseSensitive {
-			return s
-		}
-		return strings.ToLower(s)
-	}
-	q := normalize(phrase)
-
-	seps := make([]string, len(items))
-	for i := 1; i < len(items); i++ {
-		prev := items[i-1]
-		cur := items[i]
-		fontSize := 12.0
-		if prev.FontSize != nil {
-			fontSize = *prev.FontSize
-		} else if cur.FontSize != nil {
-			fontSize = *cur.FontSize
-		}
-		sameLine := math.Abs(cur.Y-prev.Y) < fontSize*0.5
-		gap := cur.X - (prev.X + prev.Width)
-		if sameLine && gap <= fontSize*0.3 {
-			seps[i] = ""
-		} else {
-			seps[i] = " "
-		}
-	}
-
-	start := 0
-	for start < len(items) {
-		combined := ""
-		found := false
-		for end := start; end < len(items); end++ {
-			if end > start {
-				combined += seps[end]
-			}
-			combined += items[end].Text
-
-			if strings.Contains(normalize(combined), q) {
-				narrowed := combined
-				s := start
-				for s < end {
-					skipLen := len(items[s].Text) + len(seps[s+1])
-					without := narrowed[skipLen:]
-					if strings.Contains(normalize(without), q) {
-						narrowed = without
-						s++
-					} else {
-						break
-					}
-				}
-
-				matched := items[s : end+1]
-				x := matched[0].X
-				y := matched[0].Y
-				x2 := matched[0].X + matched[0].Width
-				y2 := matched[0].Y + matched[0].Height
-				for _, m := range matched[1:] {
-					if m.X < x {
-						x = m.X
-					}
-					if m.Y < y {
-						y = m.Y
-					}
-					if m.X+m.Width > x2 {
-						x2 = m.X + m.Width
-					}
-					if m.Y+m.Height > y2 {
-						y2 = m.Y + m.Height
-					}
-				}
-
-				res := TextItem{
-					Text:     phrase,
-					X:        x,
-					Y:        y,
-					Width:    x2 - x,
-					Height:   y2 - y,
-					FontName: matched[0].FontName,
-					FontSize: matched[0].FontSize,
-				}
-				results = append(results, res)
-
-				start = end + 1
-				found = true
-				break
-			}
-
-			if len(combined) > len(q)*2 {
-				break
-			}
-		}
-		if !found {
-			start++
-		}
-	}
-	return results
-}
-
-// ParseBatches parses a document in page batches.
-func (c *Client) ParseBatches(input interface{}, batchSize int) ([]ParseBatch, error) {
-	if batchSize <= 0 {
-		batchSize = 25
-	}
-	full, err := c.Parse(input)
-	if err != nil {
-		return nil, err
-	}
-	total := full.TotalPages
-	if total == 0 {
-		total = len(full.Pages)
-	}
-	// collect page numbers
-	pages := make([]int, 0, total)
-	for i := 1; i <= total; i++ {
-		pages = append(pages, i)
-	}
-	var batches []ParseBatch
-	for start := 0; start < len(pages); start += batchSize {
-		end := start + batchSize
-		if end > len(pages) {
-			end = len(pages)
-		}
-		chunk := pages[start:end]
-		parts := make([]string, len(chunk))
-		for i, p := range chunk {
-			parts[i] = fmt.Sprintf("%d", p)
-		}
-		// clone config with target pages
-		cfg := c.cfg
-		cfg.TargetPages = strings.Join(parts, ",")
-		client := &Client{cfg: cfg, cli: c.cli}
-		res, err := client.Parse(input)
-		if err != nil {
-			return nil, err
-		}
-		batches = append(batches, ParseBatch{
-			StartPage:  chunk[0],
-			EndPage:    chunk[len(chunk)-1],
-			TotalPages: total,
-			Result:     res,
-		})
-	}
-	return batches, nil
 }
 
 func ptrBool(p *bool, def bool) bool {
@@ -738,9 +649,9 @@ func ptrBool(p *bool, def bool) bool {
 	return *p
 }
 
-func boolPtr(p *bool) bool {
-	return p != nil && *p
-}
-func boolPtrFalse(p *bool) bool {
-	return p != nil && !*p
+func abs(f float64) float64 {
+	if f < 0 {
+		return -f
+	}
+	return f
 }

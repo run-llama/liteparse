@@ -775,6 +775,7 @@ crates/
 packages/
 ├── node/               # npm package (TS wrapper + native binary)
 ├── python/             # PyPI package (Python wrapper + native binary)
+├── go/                 # Go package (typed wrapper around the lit CLI)
 └── wasm/               # WASM npm package
 ```
 
