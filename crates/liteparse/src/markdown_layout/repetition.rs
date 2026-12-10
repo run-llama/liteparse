@@ -502,6 +502,7 @@ pub fn detect_single_page_chrome(
 /// Returns true if `line` (located on `page`) matches the running
 /// header/footer set: both the margin band and normalized text must match.
 /// This preserves top-band content when only footer text repeats, and vice versa.
+#[cfg(test)]
 pub(super) fn is_header_or_footer(
     line: &ProjectedLine,
     page: &ParsedPage,
@@ -510,12 +511,27 @@ pub(super) fn is_header_or_footer(
     if header_footer.is_empty() {
         return false;
     }
-    let header_cutoff = page.page_height * HEADER_BAND_FRACTION;
-    let footer_cutoff = page.page_height * (1.0 - FOOTER_BAND_FRACTION);
-    let norm = normalize_for_repetition(line.text.trim());
-    (line.bbox.y <= header_cutoff && header_footer.contains(&format!("h:{norm}")))
-        || (line.bbox.y + line.bbox.height >= footer_cutoff
-            && header_footer.contains(&format!("f:{norm}")))
+    is_running_header(line, page, header_footer) || is_running_footer(line, page, header_footer)
+}
+
+/// Whether `line` sits in the top band and repeats there across pages.
+pub(super) fn is_running_header(
+    line: &ProjectedLine,
+    page: &ParsedPage,
+    header_footer: &std::collections::HashSet<String>,
+) -> bool {
+    line.bbox.y <= page.page_height * HEADER_BAND_FRACTION
+        && header_footer.contains(&format!("h:{}", normalize_for_repetition(line.text.trim())))
+}
+
+/// Whether `line` sits in the bottom band and repeats there across pages.
+pub(super) fn is_running_footer(
+    line: &ProjectedLine,
+    page: &ParsedPage,
+    header_footer: &std::collections::HashSet<String>,
+) -> bool {
+    line.bbox.y + line.bbox.height >= page.page_height * (1.0 - FOOTER_BAND_FRACTION)
+        && header_footer.contains(&format!("f:{}", normalize_for_repetition(line.text.trim())))
 }
 
 #[cfg(test)]
