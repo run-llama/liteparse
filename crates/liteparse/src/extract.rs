@@ -413,6 +413,7 @@ fn extract_single_page(
     };
     let extract_text = |page: &Page| -> Result<Vec<TextItem>, LiteParseError> {
         let text_page = page.text()?;
+        let paint = crate::text_paint::TextPaint::new(page, &view_box);
         let spans = page_math_spans(
             page,
             &text_page,
@@ -420,6 +421,7 @@ fn extract_single_page(
             &paths,
             glyph_resolver,
             output_options.keep_clipped_text,
+            &paint,
         )
         .unwrap_or_default();
         let (emitted, consumed) = crate::tex_math::emitted(&spans);
@@ -430,6 +432,7 @@ fn extract_single_page(
             glyph_resolver,
             &text_opts,
             &consumed,
+            &paint,
         )?;
         items.extend(emitted.into_iter().map(math_item));
         Ok(items)
@@ -2154,6 +2157,7 @@ fn extract_page_text_items(
     glyph_resolver: Option<&dyn crate::GlyphResolver>,
     output_options: &ExtractionOutputOptions,
     math_chars: &std::collections::HashSet<i32>,
+    paint: &crate::text_paint::TextPaint,
 ) -> Result<Vec<TextItem>, LiteParseError> {
     let args = (
         page,
@@ -2162,6 +2166,7 @@ fn extract_page_text_items(
         glyph_resolver,
         output_options,
         math_chars,
+        paint,
     );
     let (items, cal, tight) = extract_page_text_items_pass(args, None)?;
     if !tight {
@@ -2178,13 +2183,14 @@ type SpaceCal = std::collections::HashMap<String, Vec<f32>>;
 
 #[allow(clippy::type_complexity)]
 fn extract_page_text_items_pass(
-    (page, text_page, view_box, glyph_resolver, output_options, math_chars): (
+    (page, text_page, view_box, glyph_resolver, output_options, math_chars, paint): (
         &Page,
         &TextPage,
         &RectF,
         Option<&dyn crate::GlyphResolver>,
         &ExtractionOutputOptions,
         &std::collections::HashSet<i32>,
+        &crate::text_paint::TextPaint,
     ),
     seed_cal: Option<SpaceCal>,
 ) -> Result<(Vec<TextItem>, SpaceCal, bool), LiteParseError> {
@@ -2257,7 +2263,7 @@ fn extract_page_text_items_pass(
         if tracking_spaces.contains(&i) {
             continue;
         }
-        if clips.hides(i) || math_chars.contains(&i) {
+        if clips.hides(i) || paint.hides(&cv) || math_chars.contains(&i) {
             seg.flush(&mut items);
             continue;
         }
@@ -2854,6 +2860,7 @@ fn page_math_spans(
     paths: &[PathObject],
     glyph_resolver: Option<&dyn crate::GlyphResolver>,
     keep_clipped_text: bool,
+    paint: &crate::text_paint::TextPaint,
 ) -> Option<Vec<crate::tex_math::MathSpan>> {
     use crate::tex_math::{RawChar, RawText, Rule};
     let char_count = text_page.char_count();
@@ -2900,7 +2907,11 @@ fn page_math_spans(
             ch: &ch,
             rec: char_chunks.as_mut().and_then(|chunks| chunks.record(i)),
         };
-        if cv.is_generated() || cv.text_render_mode() == Some(3) || clips.hides(i) {
+        if cv.is_generated()
+            || cv.text_render_mode() == Some(3)
+            || clips.hides(i)
+            || paint.hides(&cv)
+        {
             continue;
         }
         // Upright glyphs only.
