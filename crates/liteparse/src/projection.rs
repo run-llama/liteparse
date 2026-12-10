@@ -3268,7 +3268,7 @@ fn clean_rendered_text(text: &str) -> String {
         if line.trim().is_empty() {
             continue;
         }
-        let leading = line.len() - line.trim_start().len();
+        let leading = line.chars().take_while(|c| c.is_whitespace()).count();
         min_x = Some(min_x.map_or(leading, |m: usize| m.min(leading)));
         if min_y.is_none() {
             min_y = Some(i);
@@ -3284,8 +3284,8 @@ fn clean_rendered_text(text: &str) -> String {
     lines[min_y..=max_y]
         .iter()
         .map(|line| {
-            if line.len() > min_x {
-                &line[min_x..]
+            if let Some((byte_offset, _)) = line.char_indices().nth(min_x) {
+                &line[byte_offset..]
             } else {
                 line.trim_end()
             }
@@ -6014,6 +6014,12 @@ fn build_one_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_rendered_text_handles_unicode_indentation() {
+        assert_eq!(clean_rendered_text("\u{3000}A\n B"), "A\nB");
+        assert_eq!(clean_rendered_text("\u{3000}A\n\u{3000}B"), "A\nB");
+    }
 
     #[test]
     fn equation_numbers_and_formula_fragments() {
