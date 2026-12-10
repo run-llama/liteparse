@@ -326,9 +326,10 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
     let gap = cur.bbox.y - prev_bottom;
     let line_height = prev.bbox.height.max(cur.bbox.height).max(1.0);
     // A spaced, bold lead-in after a completed sentence begins a new definition.
+    // Allow a small tolerance for platform-specific PDF font box measurements.
     if !allow_hanging_indent
         && !current_all_bold
-        && gap > line_height
+        && gap > line_height * 0.95
         && ends_sentence_final(&prev.text)
         && line_starts_bold(cur)
     {
@@ -413,6 +414,28 @@ pub(super) fn append_to_paragraph(accum: &mut ParaAccum, next_line: &ProjectedLi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown_layout::test_helpers::styled_line;
+
+    #[test]
+    fn spaced_bold_lead_in_tolerates_small_bbox_metric_variations() {
+        let previous = styled_line(&[("Previous sentence.", 50.0, Some("Arial"))], 0.0, 12.0);
+        let definition = |y| {
+            styled_line(
+                &[
+                    ("Term.", 50.0, Some("Arial-Bold")),
+                    (" explanation", 90.0, Some("Arial")),
+                ],
+                y,
+                12.0,
+            )
+        };
+        // PDFium reports the same nominal gap slightly below one box height
+        // on some platforms. A normally spaced continuation must still join.
+        assert!(!continues_paragraph(&previous, &definition(23.83)));
+        assert!(continues_paragraph(&previous, &definition(14.0)));
+        let open = styled_line(&[("Previous sentence", 50.0, Some("Arial"))], 0.0, 12.0);
+        assert!(continues_paragraph(&open, &definition(23.83)));
+    }
 
     #[test]
     fn dehyphenate_join_keeps_hard_hyphen_without_space() {
