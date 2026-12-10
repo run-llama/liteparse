@@ -274,6 +274,10 @@ def _convert_native_result(native_result: Any) -> ParseResult:
                             )
                             for l in native_vectors.lines
                         ],
+                        figures=[
+                            (f.x, f.y, f.width, f.height)
+                            for f in native_vectors.figures
+                        ],
                     )
                     if native_vectors is not None
                     else None

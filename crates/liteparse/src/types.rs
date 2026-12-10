@@ -682,6 +682,11 @@ impl Rect {
 pub struct VectorGraphics {
     pub shapes: Vec<VectorShape>,
     pub lines: Vec<VectorLine>,
+    /// Regions the layout treats as figures: clusters of these graphics
+    /// (charts, diagrams) that reading order is laid out around. The same
+    /// regions `ParsedPage::figures` holds; omitted when the page has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub figures: Vec<Rect>,
 }
 
 /// One PDF path object's paint state and viewport bounding box.

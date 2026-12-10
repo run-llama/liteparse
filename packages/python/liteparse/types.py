@@ -237,6 +237,9 @@ class VectorLine:
 class VectorGraphics:
     shapes: List[VectorShape]
     lines: List[VectorLine]
+    #: Regions ``(x, y, width, height)`` the layout treats as figures: clusters
+    #: of these graphics (charts, diagrams).
+    figures: List[Tuple[float, float, float, float]] = field(default_factory=list)
 
 
 @dataclass

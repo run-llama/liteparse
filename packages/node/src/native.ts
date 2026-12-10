@@ -232,6 +232,7 @@ export interface NativeVectorGraphics {
     stroke: boolean; strokeWidth?: number; strokeColor?: string;
     fill: boolean; fillColor?: string;
   }>;
+  figures: Array<{ x: number; y: number; width: number; height: number }>;
 }
 
 export interface NativeAnnotationRect {

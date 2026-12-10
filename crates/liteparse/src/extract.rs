@@ -1569,7 +1569,12 @@ fn build_vector_graphics(paths: &[PathObject], content_bounds: Option<&Rect>) ->
     });
     let mut lines = merge_axis_lines(horizontal, true, &raw_shapes, &keep);
     lines.extend(merge_axis_lines(vertical, false, &raw_shapes, &keep));
-    VectorGraphics { shapes, lines }
+    // Figure regions are found later, with the page's text, during projection.
+    VectorGraphics {
+        shapes,
+        lines,
+        figures: Vec::new(),
+    }
 }
 
 /// Port of the LlamaParse extract binary's `PATH_FLAGS_WHITE_FILL` heuristic.
