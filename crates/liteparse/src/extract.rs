@@ -1124,8 +1124,9 @@ fn should_skip_invisible(text_page: &TextPage, char_count: i32) -> bool {
 const IMAGE_MIN_SIZE_PT: f32 = 25.0;
 
 /// Max fraction of the page each axis can cover. Drops full-page background
-/// images (scanned pages, watermarks).
-const IMAGE_MAX_COVERAGE: f32 = 0.9;
+/// images (scanned pages, watermarks) on a page with text of its own; on a page
+/// without any, the image is kept (see `extract_page_image_refs`).
+pub(crate) const IMAGE_MAX_COVERAGE: f32 = 0.9;
 
 /// Extract every image referenced in `refs`, preserving valid JPEG streams and
 /// rendering other images to PNG. Returns one `ExtractedImage` per ref. Used
@@ -1336,12 +1337,30 @@ struct ExtractedImageRefs {
     error_count: u32,
 }
 
+/// Whether the page's text layer holds any visible character.
+fn page_has_text(page: &Page) -> bool {
+    page.text().is_ok_and(|text| {
+        text.chars().any(|c| {
+            char::from_u32(c.unicode()).is_some_and(|c| !c.is_whitespace() && !c.is_control())
+        })
+    })
+}
+
 fn extract_page_image_refs(
     page: &Page,
     page_number: u32,
     include_data: bool,
 ) -> ExtractedImageRefs {
-    let extracted = page.image_objects(IMAGE_MIN_SIZE_PT, IMAGE_MAX_COVERAGE, include_data);
+    // A page-sized image is usually a background or a scan behind the page's
+    // own text, and is skipped. On a page with no text of its own (an export
+    // that is one image per page, a scan without a text layer) it is all the
+    // page shows, so it is kept.
+    let max_coverage = if page_has_text(page) {
+        IMAGE_MAX_COVERAGE
+    } else {
+        f32::INFINITY
+    };
+    let extracted = page.image_objects(IMAGE_MIN_SIZE_PT, max_coverage, include_data);
     let refs = extracted
         .images
         .into_iter()

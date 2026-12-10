@@ -671,7 +671,8 @@ pub fn extract_blocks(
     signals: &DocumentSignals,
     options: &BlockOptions<'_>,
 ) -> Option<Vec<PositionedBlock>> {
-    if page.projected_lines.is_empty() {
+    // A page without text can still show images, and they are its only content.
+    if page.projected_lines.is_empty() && page.image_refs.is_empty() {
         return None;
     }
 

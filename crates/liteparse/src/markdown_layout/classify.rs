@@ -665,7 +665,17 @@ pub fn classify_page_with_filters(
         .map(|r| (r.y, Interruption::Hr(r)))
         .collect();
     if !matches!(image_mode, crate::config::ImageMode::Off) {
+        // Extraction keeps a page-sized image only on a page without a text
+        // layer. If OCR then read the page, the image is the scan behind that
+        // text, and the text stands for it.
+        let has_text = lines.iter().any(|l| !l.text.trim().is_empty());
+        let max = crate::extract::IMAGE_MAX_COVERAGE;
         for r in &page.image_refs {
+            let covers_page =
+                r.bbox.width > page.page_width * max && r.bbox.height > page.page_height * max;
+            if covers_page && has_text {
+                continue;
+            }
             all_interruptions.push((r.bbox.y, Interruption::Figure(r.clone())));
         }
     }
@@ -1942,6 +1952,68 @@ mod tests {
     };
     use super::*;
     use crate::types::TextItem;
+
+    fn image_ref(x: f32, y: f32, width: f32, height: f32) -> crate::types::ImageRef {
+        crate::types::ImageRef {
+            id: "p1_1".into(),
+            bbox: crate::types::Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            obj_index: 0,
+            format: "jpg".into(),
+            pixel_width: 1240,
+            pixel_height: 1754,
+            rotation: 0.0,
+            jpeg_bytes: None,
+            raw_bytes: None,
+            bits_per_pixel: 24,
+            colorspace: 0,
+        }
+    }
+
+    fn figures(p: &ParsedPage) -> usize {
+        classify_page(p, &[])
+            .iter()
+            .filter(|b| matches!(b.block, Block::Figure { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_page_sized_image_is_the_figure_of_a_page_without_text() {
+        let mut p = page(vec![]);
+        p.image_refs = vec![image_ref(0.0, 0.0, 612.0, 792.0)];
+        assert_eq!(figures(&p), 1);
+    }
+
+    #[test]
+    fn a_page_sized_image_under_ocr_text_is_not_a_figure() {
+        // a scan without a text layer, read by OCR: the text stands for the image
+        let mut p = page(vec![line(
+            "Scanned invoice 114, total 4 350 EUR.",
+            72.0,
+            100.0,
+            12.0,
+            11.0,
+        )]);
+        p.image_refs = vec![image_ref(0.0, 0.0, 612.0, 792.0)];
+        assert_eq!(figures(&p), 0);
+    }
+
+    #[test]
+    fn a_smaller_image_beside_text_stays_a_figure() {
+        let mut p = page(vec![line(
+            "A caption under the picture.",
+            72.0,
+            420.0,
+            12.0,
+            11.0,
+        )]);
+        p.image_refs = vec![image_ref(72.0, 100.0, 300.0, 300.0)];
+        assert_eq!(figures(&p), 1);
+    }
 
     // Hand-built multi-sibling paths exercise cache collisions. The binary
     // control uses the child indices emitted by the current XY-cut projector;
