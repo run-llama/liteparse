@@ -499,21 +499,6 @@ pub fn detect_single_page_chrome(
     out
 }
 
-/// Returns true if `line` (located on `page`) matches the running
-/// header/footer set: both the margin band and normalized text must match.
-/// This preserves top-band content when only footer text repeats, and vice versa.
-#[cfg(test)]
-pub(super) fn is_header_or_footer(
-    line: &ProjectedLine,
-    page: &ParsedPage,
-    header_footer: &std::collections::HashSet<String>,
-) -> bool {
-    if header_footer.is_empty() {
-        return false;
-    }
-    is_running_header(line, page, header_footer) || is_running_footer(line, page, header_footer)
-}
-
 /// Whether `line` sits in the top band and repeats there across pages.
 pub(super) fn is_running_header(
     line: &ProjectedLine,
@@ -622,6 +607,17 @@ mod tests {
     }
 
     use super::super::test_helpers::{line, page};
+
+    /// Returns true if `line` (located on `page`) matches the running
+    /// header/footer set: both the margin band and normalized text must match.
+    /// This preserves top-band content when only footer text repeats, and vice versa.
+    fn is_header_or_footer(
+        line: &ProjectedLine,
+        page: &ParsedPage,
+        header_footer: &std::collections::HashSet<String>,
+    ) -> bool {
+        is_running_header(line, page, header_footer) || is_running_footer(line, page, header_footer)
+    }
 
     /// Build a page (height 792, header band ≤95pt) whose header band holds
     /// `header_lines` and whose body holds one unique line per page.
