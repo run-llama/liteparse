@@ -251,6 +251,22 @@ pub(super) fn classify_page(page: &ParsedPage, heading_map: &[(f32, u8)]) -> Vec
 /// matches this page (or the full outline — out-of-page entries are
 /// ignored). Heading promotion from struct tree + outline outranks the
 /// font-size heading map.
+/// The page's images that markdown places. A page-sized one is left out: it is
+/// the page's background or scan, and is reported only in `images`; a
+/// placeholder for it would stand in for the page's whole content.
+pub(crate) fn placed_image_refs(
+    page: &ParsedPage,
+) -> impl Iterator<Item = &crate::types::ImageRef> {
+    page.image_refs.iter().filter(|r| {
+        !crate::extract::covers_page(
+            r.bbox.width,
+            r.bbox.height,
+            page.page_width,
+            page.page_height,
+        )
+    })
+}
+
 pub fn classify_page_with_filters(
     page: &ParsedPage,
     heading_map: &[(f32, u8)],
@@ -665,17 +681,7 @@ pub fn classify_page_with_filters(
         .map(|r| (r.y, Interruption::Hr(r)))
         .collect();
     if !matches!(image_mode, crate::config::ImageMode::Off) {
-        // Extraction keeps a page-sized image only on a page without a text
-        // layer. If OCR then read the page, the image is the scan behind that
-        // text, and the text stands for it.
-        let has_text = lines.iter().any(|l| !l.text.trim().is_empty());
-        let max = crate::extract::IMAGE_MAX_COVERAGE;
-        for r in &page.image_refs {
-            let covers_page =
-                r.bbox.width > page.page_width * max && r.bbox.height > page.page_height * max;
-            if covers_page && has_text {
-                continue;
-            }
+        for r in placed_image_refs(page) {
             all_interruptions.push((r.bbox.y, Interruption::Figure(r.clone())));
         }
     }
@@ -1982,15 +1988,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_sized_image_is_the_figure_of_a_page_without_text() {
-        let mut p = page(vec![]);
-        p.image_refs = vec![image_ref(0.0, 0.0, 612.0, 792.0)];
-        assert_eq!(figures(&p), 1);
-    }
-
-    #[test]
-    fn a_page_sized_image_under_ocr_text_is_not_a_figure() {
-        // a scan without a text layer, read by OCR: the text stands for the image
+    fn a_page_sized_image_is_not_a_figure() {
         let mut p = page(vec![line(
             "Scanned invoice 114, total 4 350 EUR.",
             72.0,
@@ -2003,7 +2001,7 @@ mod tests {
     }
 
     #[test]
-    fn a_smaller_image_beside_text_stays_a_figure() {
+    fn an_image_beside_text_is_a_figure() {
         let mut p = page(vec![line(
             "A caption under the picture.",
             72.0,

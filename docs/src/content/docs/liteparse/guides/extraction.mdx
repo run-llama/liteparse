@@ -129,6 +129,7 @@ Notes:
 - `image_output_dir` **requires** `extract_images` — setting it alone is a config error. `image_mode: "embed"` also implies extraction, for backwards compatibility.
 - `duplicate_of` is set when the same image appears more than once in the document; the duplicate points at the canonical entry's `id` rather than re-storing the pixels.
 - `image_error_count` counts images that failed to decode. It is omitted when zero.
+- An image covering more than 90% of the page on both axes is a background or a scan. It is left out on a page with text of its own. On a page without any, such as a page exported as one picture or a scan parsed without OCR, it is returned, but markdown does not place it.
 - This is separate from `image_mode`, which only controls how image *references* are written into markdown. See the [Markdown guide](/liteparse/guides/markdown/).
 
 ## Vector graphics
