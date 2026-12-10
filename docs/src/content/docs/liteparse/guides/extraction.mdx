@@ -135,6 +135,8 @@ Notes:
 
 `extract_vector_graphics` reports the vector drawing operations on each page, split into filled/stroked `shapes` and straight `lines`. Useful for finding table rules, underlines, dividers, and chart geometry.
 
+`figures` lists the regions the layout treats as figures: clusters of those graphics, such as a diagram or a chart, that reading order is laid out around. Crop the page render to one of them to keep a drawn figure as a picture. It is omitted when a page has none.
+
 ```json
 {
   "vector_graphics": {
@@ -155,6 +157,9 @@ Notes:
         "stroke_color": "#cccccc",
         "fill": false
       }
+    ],
+    "figures": [
+      { "x": 72.0, "y": 380.0, "width": 320.0, "height": 160.0 }
     ]
   }
 }

@@ -641,6 +641,8 @@ struct PyVectorGraphics {
     shapes: Vec<PyVectorShape>,
     #[pyo3(get)]
     lines: Vec<PyVectorLine>,
+    #[pyo3(get)]
+    figures: Vec<PyRect>,
 }
 
 impl PyVectorGraphics {
@@ -676,6 +678,16 @@ impl PyVectorGraphics {
                     stroke_color: l.stroke_color,
                     fill: l.fill,
                     fill_color: l.fill_color,
+                })
+                .collect(),
+            figures: v
+                .figures
+                .into_iter()
+                .map(|f| PyRect {
+                    x: f.x as f64,
+                    y: f.y as f64,
+                    width: f.width as f64,
+                    height: f.height as f64,
                 })
                 .collect(),
         }
@@ -2227,8 +2239,15 @@ mod tests {
                 has_curve: false,
             }],
             lines: vec![],
+            figures: vec![liteparse::types::Rect {
+                x: 5.0,
+                y: 6.0,
+                width: 70.0,
+                height: 80.0,
+            }],
         };
         let py = PyVectorGraphics::from_rust(rust);
+        assert_eq!(py.figures[0].width, 70.0);
         assert_eq!(py.shapes[0].bbox.height, 4.0);
         assert_eq!(py.shapes[0].fill_color.as_deref(), Some("ffffffff"));
     }

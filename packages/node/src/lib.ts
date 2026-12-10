@@ -418,6 +418,8 @@ export interface StructureTreeElement {
 export interface VectorGraphics {
   shapes: VectorShape[];
   lines: VectorLine[];
+  /** Regions the layout treats as figures: clusters of these graphics (charts, diagrams). */
+  figures: Array<{ x: number; y: number; width: number; height: number }>;
 }
 
 export interface VectorShape {

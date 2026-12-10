@@ -3384,7 +3384,12 @@ fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
                 projected_lines,
                 regions,
                 graphics: page.graphics,
-                vector_graphics: page.vector_graphics,
+                vector_graphics: page
+                    .vector_graphics
+                    .map(|vectors| crate::types::VectorGraphics {
+                        figures: figures.clone(),
+                        ..vectors
+                    }),
                 figures,
                 projected_item_frames,
                 model_tables: Vec::new(),

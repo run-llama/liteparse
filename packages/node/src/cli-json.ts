@@ -124,6 +124,16 @@ function vectorGraphicsToCliJson(vectorGraphics: VectorGraphics) {
       fill: line.fill,
       ...(line.fillColor !== undefined ? { fill_color: line.fillColor } : {}),
     })),
+    ...(vectorGraphics.figures.length > 0
+      ? {
+          figures: vectorGraphics.figures.map((figure) => ({
+            x: figure.x,
+            y: figure.y,
+            width: figure.width,
+            height: figure.height,
+          })),
+        }
+      : {}),
   };
 }
 

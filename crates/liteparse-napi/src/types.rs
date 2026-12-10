@@ -862,6 +862,7 @@ pub struct JsVectorLine {
 pub struct JsVectorGraphics {
     pub shapes: Vec<JsVectorShape>,
     pub lines: Vec<JsVectorLine>,
+    pub figures: Vec<JsRect>,
 }
 
 impl JsVectorGraphics {
@@ -897,6 +898,16 @@ impl JsVectorGraphics {
                     stroke_color: l.stroke_color.clone(),
                     fill: l.fill,
                     fill_color: l.fill_color.clone(),
+                })
+                .collect(),
+            figures: value
+                .figures
+                .iter()
+                .map(|f| JsRect {
+                    x: f.x as f64,
+                    y: f.y as f64,
+                    width: f.width as f64,
+                    height: f.height as f64,
                 })
                 .collect(),
         }
@@ -1635,8 +1646,15 @@ mod tests {
                 fill: false,
                 fill_color: None,
             }],
+            figures: vec![Rect {
+                x: 5.0,
+                y: 6.0,
+                width: 70.0,
+                height: 80.0,
+            }],
         };
         let js = JsVectorGraphics::from_rust(&rust);
+        assert_eq!(js.figures[0].height, 80.0);
         assert_eq!(js.shapes[0].bbox.width, 3.0);
         assert!(js.shapes[0].has_curve);
         assert_eq!(js.lines[0].stroke_width, Some(0.5));

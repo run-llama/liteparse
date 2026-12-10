@@ -470,6 +470,7 @@ pub struct ParsedPage {
 pub struct VectorGraphics {
     pub shapes: Vec<VectorShape>,
     pub lines: Vec<VectorLine>,
+    pub figures: Vec<VectorRect>,
 }
 
 #[derive(Serialize, Tsify)]
@@ -1667,6 +1668,16 @@ fn to_js_pages(
                         stroke_color: l.stroke_color.clone(),
                         fill: l.fill,
                         fill_color: l.fill_color.clone(),
+                    })
+                    .collect(),
+                figures: v
+                    .figures
+                    .iter()
+                    .map(|f| VectorRect {
+                        x: f.x,
+                        y: f.y,
+                        width: f.width,
+                        height: f.height,
                     })
                     .collect(),
             }),
