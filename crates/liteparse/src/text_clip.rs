@@ -167,11 +167,30 @@ fn leader_runs(glyphs: &[(i32, Option<char>, bool)]) -> Vec<bool> {
     marks
 }
 
+/// The rectangles rectangular clips leave visible of the page's image objects,
+/// by object id, in page space. An image under a clip that is not a rectangle,
+/// or under an unknown transform, is absent: it counts as unclipped.
+pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
+    let mut clips = ObjectClips {
+        objects: HashMap::new(),
+        known_objects: HashSet::new(),
+        kind: PageObjectKind::Image,
+    };
+    for index in 0..page.object_count() {
+        if let Some(object) = page.object(index) {
+            clips.walk(&object, &IDENTITY, None, 0);
+        }
+    }
+    clips.objects
+}
+
 /// Only objects whose complete path stack is understood have an entry.
 /// Bounds are y-up page coordinates; inverted bounds mean an empty intersection.
 struct ObjectClips {
     objects: HashMap<usize, RectF>,
     known_objects: HashSet<usize>,
+    /// The kind of object whose clips are recorded.
+    kind: PageObjectKind,
 }
 
 impl ObjectClips {
@@ -179,6 +198,7 @@ impl ObjectClips {
         let mut clips = Self {
             objects: HashMap::new(),
             known_objects: HashSet::new(),
+            kind: PageObjectKind::Text,
         };
         for index in 0..page.object_count() {
             if let Some(object) = page.object(index) {
@@ -217,7 +237,7 @@ impl ObjectClips {
             });
         }
         match object.kind() {
-            PageObjectKind::Text => {
+            kind if kind == self.kind => {
                 self.known_objects.insert(object.id());
                 if let Some(bounds) = bounds {
                     self.objects.insert(object.id(), bounds);

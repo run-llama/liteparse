@@ -627,6 +627,26 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
         max_page_coverage: f32,
         include_data: bool,
     ) -> ImageObjects {
+        self.image_objects_clipped(
+            min_size_pt,
+            max_page_coverage,
+            include_data,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// [`Self::image_objects`], with each image cut to what its clip leaves
+    /// visible. `clips` maps an image object's id (its handle, as `PageObject::id`)
+    /// to that rectangle, in page space. A clipped image is reported, and measured
+    /// against the size limits, by its visible part; one its clip hides entirely
+    /// is left out. An image without an entry is taken whole.
+    pub fn image_objects_clipped(
+        &self,
+        min_size_pt: f32,
+        max_page_coverage: f32,
+        include_data: bool,
+        clips: &std::collections::HashMap<usize, RectF>,
+    ) -> ImageObjects {
         let page_width = self.width();
         let page_height = self.height();
         let view_box = self.view_box().unwrap_or(RectF {
@@ -669,6 +689,15 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             if ok == 0 {
                 error_count += 1;
                 continue;
+            }
+            if let Some(clip) = clips.get(&(obj as usize)) {
+                left = left.max(clip.left);
+                right = right.min(clip.right);
+                bottom = bottom.max(clip.bottom);
+                top = top.min(clip.top);
+                if right <= left || top <= bottom {
+                    continue;
+                }
             }
 
             let w = right - left;
