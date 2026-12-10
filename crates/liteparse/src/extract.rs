@@ -403,7 +403,11 @@ fn extract_single_page(
     // `widget_text_rects` is empty for the overwhelming majority of pages —
     // documents with no AcroForm catalog never even reach the annotation
     // walk — so the whole path costs one `form_type()` call for most files.
-    let need_decor_words = !output_options.emit_word_boxes && has_thin_h_graphics(&graphics);
+    // Decorations and links are placed per word, so a page with either needs
+    // word boxes even when the caller did not ask for them; they are cleared
+    // again below.
+    let need_decor_words =
+        !output_options.emit_word_boxes && (has_thin_h_graphics(&graphics) || !links.is_empty());
     let text_opts = if need_decor_words {
         let mut o = output_options.clone();
         o.emit_word_boxes = true;
@@ -466,8 +470,8 @@ fn extract_single_page(
         }
     };
     crate::encoding_repair::repair_text_items(&mut text_items);
-    assign_links(&mut text_items, &links);
-    assign_text_decorations(&mut text_items, &graphics);
+    let word_links = assign_links(&mut text_items, &links);
+    assign_text_decorations(&mut text_items, &graphics, &word_links);
     if need_decor_words {
         for item in &mut text_items {
             item.words.clear();
@@ -659,9 +663,17 @@ fn rect_from_pdfium(rect: RectF) -> Rect {
     }
 }
 
-/// Assign hyperlink URIs to text items whose bbox center falls inside a link
-/// annotation's rectangle. Both the item bbox and the link rect are in
-/// viewport space. First matching link wins.
+/// Assign hyperlink URIs to the words whose bbox center falls inside a link
+/// annotation's rectangle. Both the boxes and the link rect are in viewport
+/// space. First matching link wins.
+///
+/// A link annotation usually covers part of a text item: one word of a
+/// sentence, or the end of one line and the start of the next. Words are
+/// matched one by one, so only the covered words carry the link. An item whose
+/// words all share one link (or none) gets it as `item.link`; an item whose
+/// words differ is returned with its per-word links, and
+/// `assign_text_decorations` splits it into `style_pieces`. An item without
+/// word boxes (OCR text) is matched by its own center.
 ///
 /// A link rect taller than `MULTILINE_DROP_FACTOR`× the height of the text it
 /// covers is a multi-line annotation given to us as a single *union* box (no
@@ -669,38 +681,68 @@ fn rect_from_pdfium(rect: RectF) -> Rect {
 /// lines are actually linked — is unrecoverable, so we drop it rather than
 /// wrap a whole sentence in a misleading link. Well-formed multi-line links
 /// expose quad points and arrive here as one single-line rect per line.
-fn assign_links(items: &mut [TextItem], links: &[PdfLink]) {
+///
+/// Returns, per item, the link of each of its words when they differ, and an
+/// empty list otherwise.
+fn assign_links(items: &mut [TextItem], links: &[PdfLink]) -> Vec<Vec<Option<String>>> {
     if links.is_empty() {
-        return;
+        return vec![Vec::new(); items.len()];
     }
     const MULTILINE_DROP_FACTOR: f32 = 1.8;
+    let mut word_links: Vec<Vec<Option<String>>> =
+        items.iter().map(|it| vec![None; it.words.len()]).collect();
+    let holds = |r: &RectF, x: f32, y: f32, w: f32, h: f32| {
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom
+    };
     for link in links {
         let r = &link.rect;
-        let covered: Vec<usize> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| {
-                let cx = it.x + it.width / 2.0;
-                let cy = it.y + it.height / 2.0;
-                cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom
-            })
-            .map(|(i, _)| i)
-            .collect();
+        // (item, word) pairs the link covers; `None` for an item without words.
+        let mut covered: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut heights: Vec<f32> = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            if it.words.is_empty() {
+                if holds(r, it.x, it.y, it.width, it.height) {
+                    covered.push((i, None));
+                    heights.push(it.height);
+                }
+                continue;
+            }
+            for (w, word) in it.words.iter().enumerate() {
+                if holds(r, word.x, word.y, word.width, word.height) {
+                    covered.push((i, Some(w)));
+                    heights.push(word.height);
+                }
+            }
+        }
         if covered.is_empty() {
             continue;
         }
-        let mut heights: Vec<f32> = covered.iter().map(|&i| items[i].height).collect();
         heights.sort_by(f32::total_cmp);
         let median_h = heights[heights.len() / 2];
         if median_h > 0.0 && (r.bottom - r.top) > MULTILINE_DROP_FACTOR * median_h {
             continue;
         }
-        for &i in &covered {
-            if items[i].link.is_none() {
-                items[i].link = Some(link.uri.clone());
+        for (i, word) in covered {
+            let slot = match word {
+                Some(w) => &mut word_links[i][w],
+                None => &mut items[i].link,
+            };
+            if slot.is_none() {
+                *slot = Some(link.uri.clone());
             }
         }
     }
+    for (item, links) in items.iter_mut().zip(word_links.iter_mut()) {
+        let Some(first) = links.first() else {
+            continue;
+        };
+        if links.iter().all(|link| link == first) {
+            item.link = first.clone();
+            links.clear();
+        }
+    }
+    word_links
 }
 
 /// Max thickness (pt) for a stroke/rect to count as a strikethrough line.
@@ -826,11 +868,18 @@ fn collect_underline_segs(graphics: &[GraphicPrimitive]) -> Vec<(f32, f32, f32)>
 
 /// Mark strikethrough and underline decorations on `items`, splitting partially
 /// covered items into `style_pieces` using their per-word boxes so partial-line
-/// underlines/redlines render only the decorated words.
-fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]) {
+/// underlines/redlines render only the decorated words. `word_links` are the
+/// per-word links `assign_links` left for items whose words differ; those items
+/// are split the same way, so a link wraps only the words it covers.
+fn assign_text_decorations(
+    items: &mut [TextItem],
+    graphics: &[GraphicPrimitive],
+    word_links: &[Vec<Option<String>>],
+) {
     let strike_segs = collect_strike_segs(graphics);
     let ul_segs = collect_underline_segs(graphics);
-    if strike_segs.is_empty() && ul_segs.is_empty() {
+    let mixed_links = word_links.iter().any(|links| !links.is_empty());
+    if strike_segs.is_empty() && ul_segs.is_empty() && !mixed_links {
         return;
     }
 
@@ -935,13 +984,16 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
     }
 
     // 3. Materialize `style_pieces` for items with mixed per-word strike/underline
+    //    or links
     for (idx, item) in items.iter_mut().enumerate() {
         let wf = &word_flags[idx];
         if wf.is_empty() || !item.style_pieces.is_empty() {
             continue;
         }
+        let links = word_links.get(idx).filter(|links| links.len() == wf.len());
+        let link_of = |wi: usize| links.and_then(|links| links[wi].as_deref());
         let first = wf[0];
-        if wf.iter().all(|&f| f == first) {
+        if links.is_none() && wf.iter().all(|&f| f == first) {
             item.strike = first.0;
             item.underline = first.1;
             continue;
@@ -950,8 +1002,9 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
         let mut wi = 0;
         while wi < wf.len() {
             let (s, u) = wf[wi];
+            let link = link_of(wi);
             let mut wj = wi + 1;
-            while wj < wf.len() && wf[wj] == (s, u) {
+            while wj < wf.len() && wf[wj] == (s, u) && link_of(wj) == link {
                 wj += 1;
             }
             let mut text = String::new();
@@ -971,6 +1024,9 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
             piece.width = (x1 - x0).max(0.0);
             piece.strike = s;
             piece.underline = u;
+            if links.is_some() {
+                piece.link = link.map(str::to_owned);
+            }
             piece.style_pieces = Vec::new();
             piece.words = Vec::new();
             pieces.push(piece);
