@@ -613,7 +613,7 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     /// Filters out images smaller than `min_size_pt` and images covering more than
     /// `max_page_coverage` fraction of the page.
     pub fn image_bounds(&self, min_size_pt: f32, max_page_coverage: f32) -> Vec<ImageBounds> {
-        self.image_objects(min_size_pt, max_page_coverage, false)
+        self.image_objects(min_size_pt, max_page_coverage, false, None)
             .images
             .into_iter()
             .map(|image| image.bounds)
@@ -621,11 +621,17 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
     }
 
     /// Extract metadata for embedded image objects on this page.
+    ///
+    /// `clips` maps an image object's id (its handle, as `PageObject::id`) to the
+    /// rectangle its clip path leaves visible, in page space. A clipped image is
+    /// reported, and measured against the size limits, by its visible part; one
+    /// its clip hides entirely is left out.
     pub fn image_objects(
         &self,
         min_size_pt: f32,
         max_page_coverage: f32,
         include_data: bool,
+        clips: Option<&std::collections::HashMap<usize, RectF>>,
     ) -> ImageObjects {
         let page_width = self.width();
         let page_height = self.height();
@@ -669,6 +675,15 @@ impl<'doc, 'lib: 'doc> Page<'doc, 'lib> {
             if ok == 0 {
                 error_count += 1;
                 continue;
+            }
+            if let Some(clip) = clips.and_then(|clips| clips.get(&(obj as usize))) {
+                left = left.max(clip.left);
+                right = right.min(clip.right);
+                bottom = bottom.max(clip.bottom);
+                top = top.min(clip.top);
+                if right <= left || top <= bottom {
+                    continue;
+                }
             }
 
             let w = right - left;
