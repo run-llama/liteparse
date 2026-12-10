@@ -157,8 +157,6 @@ jobs:
             if [ -d "$d.ci-saved" ]; then rm -rf "$d"; mv "$d.ci-saved" "$d"; fi
           done
 
-  # Build the Nix flake so changes to flake.nix / the pinned pdfium release /
-  # Cargo.lock are caught here instead of rotting between releases.
   nix-build:
     runs-on: ubuntu-latest
     steps:
@@ -168,6 +166,10 @@ jobs:
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       - run: nix build .#default
       - run: ./result/bin/lit --version
+      - run: |
+          ./result/bin/lit parse integration_tests_data/sample.pdf --max-pages 1 > sample.txt
+          grep -q "Sample PDF" sample.txt
+          grep -q "Lorem ipsum dolor sit amet" sample.txt
 
   # Test that docker builds
   build-docker-image:
