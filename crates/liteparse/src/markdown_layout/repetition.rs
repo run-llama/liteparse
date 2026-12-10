@@ -175,9 +175,10 @@ fn digit_runs(text: &str) -> Vec<String> {
 }
 
 /// Whether a line whose digits were folded away is one running line: its numbers
-/// are the same on every page, or only one of them changes and that one is the
-/// page's number (its declared label, or its position plus one fixed offset, as
-/// a document numbered from its second page has).
+/// are the same on every page, or one of them is the page's number and any other
+/// changes more slowly than the page does, as a section number does ("Section 2 |
+/// 14" over "Section 3 | 16"). Numbers that all change with every page, such as
+/// "Day 1 - 13 May" over "Day 2 - 14 May", make each page's own heading.
 fn numbers_follow_the_page(sightings: &[PageNumbers]) -> bool {
     let Some(first) = sightings.first() else {
         return true;
@@ -189,9 +190,29 @@ fn numbers_follow_the_page(sightings: &[PageNumbers]) -> bool {
                 .any(|s| s.numbers.get(i) != first.numbers.get(i))
         })
         .collect();
-    let [index] = changing[..] else {
-        return changing.is_empty();
-    };
+    changing.is_empty()
+        || changing.iter().any(|&page_index| {
+            follows_the_page(sightings, page_index)
+                && changing
+                    .iter()
+                    .all(|&i| i == page_index || changes_slowly(sightings, i))
+        })
+}
+
+/// Whether the line's `index`-th number keeps its value from one sighting to the
+/// next at least as often as it changes.
+fn changes_slowly(sightings: &[PageNumbers], index: usize) -> bool {
+    let kept = sightings
+        .windows(2)
+        .filter(|pair| pair[0].numbers.get(index) == pair[1].numbers.get(index))
+        .count();
+    2 * kept >= sightings.len().saturating_sub(1)
+}
+
+/// Whether the line's `index`-th number is its page's number on every page: the
+/// label the document declares, or the page's position plus one fixed offset (a
+/// document numbered from its second page).
+fn follows_the_page(sightings: &[PageNumbers], index: usize) -> bool {
     let Some(values) = sightings
         .iter()
         .map(|s| s.numbers.get(index)?.parse::<i64>().ok())
@@ -203,12 +224,13 @@ fn numbers_follow_the_page(sightings: &[PageNumbers]) -> bool {
         .iter()
         .zip(&values)
         .all(|(s, &value)| s.page_label == Some(value));
-    let offsets: Vec<i64> = sightings
-        .iter()
-        .zip(&values)
-        .map(|(s, &value)| value - s.page_number as i64)
-        .collect();
-    is_label || offsets.iter().all(|&offset| offset == offsets[0])
+    let offset = |(s, &value): (&PageNumbers, &i64)| value - s.page_number as i64;
+    let first_offset = offset((&sightings[0], &values[0]));
+    is_label
+        || sightings
+            .iter()
+            .zip(&values)
+            .all(|pair| offset(pair) == first_offset)
 }
 
 /// Fraction of page height treated as the top band for the single-page
@@ -682,10 +704,20 @@ mod tests {
     }
 
     #[test]
-    fn a_heading_whose_numbers_are_not_the_pages_is_not_running() {
-        // each day's heading sits in the top band, and normalizes to "day # - # may"
+    fn a_heading_whose_numbers_all_change_with_the_page_is_not_running() {
+        // one day per page: "Day N" even equals the page's position, but the date
+        // beside it changes on every page too, so the line is each page's heading
         let pages: Vec<_> = (1..=4)
             .map(|n| dated_page(n, format!("Day {n} - {} May", 12 + n)))
+            .collect();
+        let set = compute_header_footer_set(&pages);
+        assert!(!set.contains("h:day # - # may"), "{set:?}");
+
+        // the same headings on irregular pages
+        let pages: Vec<_> = [2, 5, 7, 10]
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| dated_page(n, format!("Day {} - {} May", i + 1, 13 + i)))
             .collect();
         let set = compute_header_footer_set(&pages);
         assert!(!set.contains("h:day # - # may"), "{set:?}");
@@ -721,10 +753,22 @@ mod tests {
     }
 
     #[test]
-    fn a_line_with_two_changing_numbers_runs_only_as_a_chrome_pattern() {
-        // "Page N of M" is matched by its pattern, whatever its numbers do
+    fn a_header_whose_section_changes_with_its_page_number_is_running() {
+        let pages: Vec<_> = (14..=17)
+            .map(|n| {
+                let section = if n < 16 { 2 } else { 3 };
+                dated_page(n, format!("Annual report | Section {section} | {n}"))
+            })
+            .collect();
+        let set = compute_header_footer_set(&pages);
+        assert!(set.contains("h:annual report | section # | #"), "{set:?}");
+    }
+
+    #[test]
+    fn a_chrome_pattern_runs_whatever_its_numbers_do() {
+        // "Page N of M" is matched by its pattern
         let pages: Vec<_> = (1..=3)
-            .map(|n| header_footer_page(n, "", &format!("Page {n} of {}", 10 + n), "Body."))
+            .map(|n| header_footer_page(n, "", &format!("Page {} of {}", 2 * n, 10 + n), "Body."))
             .collect();
         assert!(compute_header_footer_set(&pages).contains("f:page # of #"));
     }
