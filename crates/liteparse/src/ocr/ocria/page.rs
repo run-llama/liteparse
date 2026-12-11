@@ -108,6 +108,75 @@ pub fn mostly_tall(boxes: &[Quad]) -> bool {
     boxes.len() >= 4 && tall * 10 >= boxes.len() * 4
 }
 
+/// Share of interior sampled pixels outside `boxes` that sit on a sharp luminance transition.
+/// Used to distinguish a genuinely blank (or cleanly read sparse) page from a sideways page
+/// where the horizontal-line detector missed almost all of the text.
+pub fn unexplained_ink_edge_ratio(img: &Img, boxes: &[Quad]) -> f64 {
+    const EDGE_DELTA: i32 = 50;
+    if img.w < 64 || img.h < 64 {
+        return 0.0;
+    }
+    let step = (img.w.max(img.h) / 600).max(1);
+    let mx = (img.w * 3 / 100).max(step);
+    let my = (img.h * 3 / 100).max(step);
+    if mx + step >= img.w - mx || my + step >= img.h - my {
+        return 0.0;
+    }
+    let pad = (step * 2) as f32;
+    let bbs: Vec<(f32, f32, f32, f32)> = boxes
+        .iter()
+        .map(|q| {
+            let (x0, y0, x1, y1) = bounds(q);
+            (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+        })
+        .collect();
+    let lum = |x: usize, y: usize| -> i32 {
+        let i = (y * img.w + x) * img.ch;
+        if img.ch == 1 {
+            img.data[i] as i32
+        } else {
+            (img.data[i] as i32 * 4899
+                + img.data[i + 1] as i32 * 9617
+                + img.data[i + 2] as i32 * 1868)
+                >> 14
+        }
+    };
+    let (mut total, mut edges) = (0usize, 0usize);
+    let mut y = my;
+    while y + step < img.h - my {
+        let yf = y as f32;
+        let mut x = mx;
+        while x + step < img.w - mx {
+            total += 1;
+            let xf = x as f32;
+            if !bbs
+                .iter()
+                .any(|&(x0, y0, x1, y1)| xf >= x0 && xf <= x1 && yf >= y0 && yf <= y1)
+            {
+                let v = lum(x, y);
+                if (v - lum(x + step, y)).abs() >= EDGE_DELTA
+                    || (v - lum(x, y + step)).abs() >= EDGE_DELTA
+                {
+                    edges += 1;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        edges as f64 / total as f64
+    }
+}
+
+/// Whether `img` carries significant high-contrast stroke edges outside `boxes`.
+pub fn has_unexplained_ink(img: &Img, boxes: &[Quad]) -> bool {
+    const MIN_EDGE_RATIO: f64 = 0.003;
+    unexplained_ink_edge_ratio(img, boxes) >= MIN_EDGE_RATIO
+}
+
 /// A box quad (screen order in the image it was read in) as a quad in the original image
 /// whose corners run in reading order: upside-down pages swap corners; pages read after a
 /// quarter turn map back with x = w0 - 1 - y', y = x'.
@@ -1134,5 +1203,43 @@ mod tests {
             (line("Notices of births and deaths", 280.0, 600.0), false),
         ]);
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn unexplained_ink_distinguishes_blank_from_uncovered_strokes() {
+        // Blank white page and dark outer scanner border have no interior ink.
+        let mut blank = Img {
+            w: 400,
+            h: 600,
+            ch: 1,
+            data: vec![255; 400 * 600],
+        };
+        assert!(!has_unexplained_ink(&blank, &[]));
+        for y in 0..blank.h {
+            for x in 0..8 {
+                blank.data[y * blank.w + x] = 0;
+                blank.data[y * blank.w + (blank.w - 1 - x)] = 0;
+            }
+        }
+        assert!(!has_unexplained_ink(&blank, &[]));
+
+        // Synthetic vertical stroke bands (simulating sideways text) trigger unexplained ink
+        // when uncovered, and clear once covered by detected boxes.
+        let mut inked = Img {
+            w: 400,
+            h: 600,
+            ch: 1,
+            data: vec![255; 400 * 600],
+        };
+        for col in (80..320).step_by(24) {
+            for y in (100..500).step_by(6) {
+                for dx in 0..3 {
+                    inked.data[y * inked.w + col + dx] = 0;
+                }
+            }
+        }
+        assert!(has_unexplained_ink(&inked, &[]));
+        let covered = [[[70.0, 90.0], [330.0, 90.0], [330.0, 510.0], [70.0, 510.0]]];
+        assert!(!has_unexplained_ink(&inked, &covered));
     }
 }

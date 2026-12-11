@@ -227,10 +227,12 @@ impl Router {
         e.iter().map(|v| v / s).collect()
     }
 
-    /// Group probabilities per crop and 4-way orientation probabilities `[0°, 90°, 180°, 270°]`.
-    /// Legacy 2-class routers (`[0°, 180°]`) map to `[p0, 0.0, p180, 0.0]`.
-    fn probs(&self, crops: &[Img]) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>), OcriaError> {
+    /// Group probabilities per crop, 4-way orientation probabilities `[0°, 90°, 180°, 270°]`,
+    /// and whether the router actually outputs 4 orientation classes (legacy 2-class routers
+    /// output `[0°, 180°]` and map to `[p0, 0.0, p180, 0.0]`).
+    fn probs(&self, crops: &[Img]) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, bool), OcriaError> {
         let (mut gs, mut os) = (Vec::new(), Vec::new());
+        let mut four_way = false;
         for part in crops.chunks(ROUTER_BATCH) {
             let mut x = Vec::with_capacity(part.len() * H * ROUTER_W);
             for c in part {
@@ -242,6 +244,7 @@ impl Router {
             let (_, g) = res.f32("group")?;
             let (_, f) = res.f32("flip")?;
             let f_dim = (f.len() / part.len().max(1)).max(2);
+            four_way = f_dim == 4;
             for j in 0..part.len() {
                 let p = Self::softmax(&g[j * 4..j * 4 + 4]);
                 gs.push([p[0], p[1], p[2], p[3]]);
@@ -253,24 +256,25 @@ impl Router {
                 }
             }
         }
-        Ok((gs, os))
+        Ok((gs, os, four_way))
     }
 
     /// Page-level routing (`LineRouter.route`): (group index per crop, turn the page 180°?,
-    /// each group's share of the line width, 4-way orientation share `[0°, 90°, 180°, 270°]`).
+    /// each group's share of the line width, 4-way orientation share `[0°, 90°, 180°, 270°]`
+    /// when the router has 4 orientation classes, or `None` for a 2-class `[0°, 180°]` router).
     pub fn route(
         &self,
         crops: &[Img],
-    ) -> Result<(Vec<usize>, bool, [f64; 4], [f64; 4]), OcriaError> {
+    ) -> Result<(Vec<usize>, bool, [f64; 4], Option<[f64; 4]>), OcriaError> {
         const OVERRIDE: f32 = 0.9;
         const MIN_ASPECT: f64 = 4.0;
         const FLIP_MIN_LINES: usize = 3;
         const FLIP_VOTE: f64 = 0.7;
         const OTHER_SHARE: f64 = 0.65;
         if crops.is_empty() {
-            return Ok((Vec::new(), false, [0.0; 4], [1.0, 0.0, 0.0, 0.0]));
+            return Ok((Vec::new(), false, [0.0; 4], None));
         }
-        let (gp, op) = self.probs(crops)?;
+        let (gp, op, four_way) = self.probs(crops)?;
         let w: Vec<f64> = crops.iter().map(|c| c.w as f64).collect();
         let wsum: f64 = w.iter().sum();
         let mut share = [0f64; 4];
@@ -303,7 +307,7 @@ impl Router {
             })
             .collect();
         let flip = crops.len() >= FLIP_MIN_LINES && orient_share[2] > FLIP_VOTE;
-        Ok((groups, flip, share, orient_share))
+        Ok((groups, flip, share, four_way.then_some(orient_share)))
     }
 }
 
