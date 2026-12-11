@@ -327,6 +327,11 @@ fn extract_single_page(
         .flatten();
     let paths = page.path_objects(&view_box);
     let graphics = extract_layout_graphics(&paths);
+    // Keep paint-over boxes in layout graphics, but not as text decorations.
+    let filtered_decor_graphics = paths.iter().any(is_white_hairline_fill).then(|| {
+        extract_layout_graphics(paths.iter().filter(|path| !is_white_hairline_fill(path)))
+    });
+    let decor_graphics = filtered_decor_graphics.as_deref().unwrap_or(&graphics);
     let vector_graphics = output_options
         .extract_vector_graphics
         .then(|| build_vector_graphics(&paths, content_bounds.as_ref()));
@@ -403,7 +408,7 @@ fn extract_single_page(
     // `widget_text_rects` is empty for the overwhelming majority of pages —
     // documents with no AcroForm catalog never even reach the annotation
     // walk — so the whole path costs one `form_type()` call for most files.
-    let need_decor_words = !output_options.emit_word_boxes && has_thin_h_graphics(&graphics);
+    let need_decor_words = !output_options.emit_word_boxes && has_thin_h_graphics(decor_graphics);
     let text_opts = if need_decor_words {
         let mut o = output_options.clone();
         o.emit_word_boxes = true;
@@ -467,7 +472,7 @@ fn extract_single_page(
     };
     crate::encoding_repair::repair_text_items(&mut text_items);
     assign_links(&mut text_items, &links);
-    assign_text_decorations(&mut text_items, &graphics);
+    assign_text_decorations(&mut text_items, decor_graphics);
     if need_decor_words {
         for item in &mut text_items {
             item.words.clear();
@@ -1377,6 +1382,18 @@ fn extract_page_image_refs(
     }
 }
 
+// PDF editors commonly mask old text with an opaque white box. Its white,
+// zero-width border is not a line decorating the replacement text.
+fn is_white_hairline_fill(path: &PathObject) -> bool {
+    let opaque_white = |c: &pdfium::Color| c.r == 255 && c.g == 255 && c.b == 255 && c.a == 255;
+    path.is_filled
+        && path.is_stroked
+        && path.stroke_width == 0.0
+        && (path.bbox.bottom - path.bbox.top).abs() > STRIKE_MAX_THICKNESS_PT
+        && path.stroke_color.as_ref().is_some_and(opaque_white)
+        && path.fill_color.as_ref().is_some_and(opaque_white)
+}
+
 /// Extract simplified vector graphics from a page. We keep only what the
 /// markdown layout pass cares about:
 ///   - filled paths → a single bounding `Rect` (covers cell backgrounds /
@@ -1386,7 +1403,9 @@ fn extract_page_image_refs(
 ///
 /// BezierTo segments don't emit strokes (we just advance the current point so
 /// later LineTos start from the right place).
-fn extract_layout_graphics(paths: &[PathObject]) -> Vec<GraphicPrimitive> {
+fn extract_layout_graphics<'a>(
+    paths: impl IntoIterator<Item = &'a PathObject>,
+) -> Vec<GraphicPrimitive> {
     let mut out = Vec::new();
 
     for path in paths {
@@ -5901,6 +5920,33 @@ mod tests {
 
         assert!(items[0].char_codes.is_empty());
         assert!(!items[0].trailing_space_generated);
+    }
+
+    #[test]
+    fn white_hairline_background_is_not_an_underline() {
+        let pdf = type1_page_pdf(
+            "Helvetica",
+            "q 1 g 1 G 0 w 112.8 680.2 57 6.9 re B Q
+             BT /F1 8 Tf 112.8 680.7 Td (REFERENCE A123) Tj ET
+             q 0 G 0 w 112.8 650 m 169.8 650 l S Q
+             BT /F1 8 Tf 112.8 650.7 Td (UNDERLINED B123) Tj ET",
+        );
+        let pages =
+            extract_pages_from_input(&PdfInput::Bytes(pdf), None, usize::MAX, None).unwrap();
+        let items = &pages[0].text_items;
+        let plain = items
+            .iter()
+            .find(|it| it.text.contains("REFERENCE"))
+            .unwrap();
+        let control = items
+            .iter()
+            .find(|it| it.text.contains("UNDERLINED"))
+            .unwrap();
+        assert!(!plain.underline, "white box border is not text decoration");
+        assert!(
+            control.underline,
+            "a separate hairline is still an underline"
+        );
     }
 
     fn strike_item() -> TextItem {
