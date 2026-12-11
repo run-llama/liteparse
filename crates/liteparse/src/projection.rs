@@ -516,20 +516,29 @@ fn is_gutter_number_candidate(item: &ProjectedTextItem, page_width: f32) -> bool
 /// the space between columns, even without a repeated vertical sequence.
 /// Half the smaller glyph height is the existing same-baseline tolerance; using
 /// the smaller height prevents a tall font box from spanning adjacent rows.
+///
+/// A side only counts when the text there is clear of the number by more than
+/// that same half height. Text closer than that is the number's own line, one
+/// word space away: a footnote marker set before its note in the right-hand
+/// column (issue #747) has the left column's text on its baseline too, but it
+/// is not a gutter line number.
 fn between_text_on_baseline(items: &[ProjectedTextItem], idx: usize) -> bool {
     let number = &items[idx].item;
     let mut left = false;
     let mut right = false;
     for (j, other) in items.iter().enumerate() {
         let text = &other.item;
-        if j == idx
-            || text.text.trim().is_empty()
-            || (text.y - number.y).abs() > number.height.min(text.height) * 0.5
-        {
+        let tolerance = number.height.min(text.height) * 0.5;
+        if j == idx || text.text.trim().is_empty() || (text.y - number.y).abs() > tolerance {
             continue;
         }
-        left |= text.x + text.width <= number.x;
-        right |= text.x >= number.x + number.width;
+        let gap_left = number.x - (text.x + text.width);
+        let gap_right = text.x - (number.x + number.width);
+        if (0.0..=tolerance).contains(&gap_left) || (0.0..=tolerance).contains(&gap_right) {
+            return false;
+        }
+        left |= gap_left > tolerance;
+        right |= gap_right > tolerance;
     }
     left && right
 }
@@ -6264,6 +6273,40 @@ mod tests {
             .map(|i| i.item.text.as_str())
             .collect();
         assert_eq!(flagged, vec!["12"]);
+    }
+
+    #[test]
+    fn footnote_marker_beside_left_column_text_is_kept() {
+        // Issue #747: a raised footnote "2" one word space before its note in
+        // the right-hand column, with the left column's text on the same
+        // baseline. Text sits on both sides, but the note is the marker's own
+        // line, so it is not a gutter line number and stays in the items.
+        let mut items = vec![
+            item_at(
+                "out in Schedule J for that month.",
+                72.0,
+                195.5,
+                130.0,
+                11.0,
+            ),
+            item_at("2", 318.0, 194.3, 3.0, 7.0),
+            item_at(
+                "Business days exclude public holidays.",
+                323.8,
+                195.5,
+                156.0,
+                11.0,
+            ),
+        ];
+        let lines = form_lines(&mut items, 10.0, 11.0, 612.0, 792.0, false);
+        let mut projected: Vec<_> = lines.into_iter().flatten().collect();
+        assert!(projected.iter().all(|item| !item.is_margin_line_number));
+        clean_projected_items(&mut projected, 612.0, 792.0);
+        assert!(
+            projected.iter().any(|item| item.item.text.starts_with('2')),
+            "{:?}",
+            projected.iter().map(|i| &i.item.text).collect::<Vec<_>>()
+        );
     }
 
     #[test]
