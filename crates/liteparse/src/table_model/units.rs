@@ -521,8 +521,10 @@ fn piece(u: &Unit, ws: Vec<(f64, f64, String)>) -> Unit {
 
 /// [`split_stacked_gutters`], then [`split_aligned`]: each piece with the index of the unit it
 /// came from.
-fn split_gutters(units: Vec<Unit>) -> Vec<(usize, Unit)> {
-    let (from, units): (Vec<usize>, Vec<Unit>) = split_stacked_gutters(units).into_iter().unzip();
+fn split_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<(usize, Unit)> {
+    let (from, units): (Vec<usize>, Vec<Unit>) = split_stacked_gutters(units, self_evidence)
+        .into_iter()
+        .unzip();
     split_aligned(units)
         .into_iter()
         .map(|(k, u)| (from[k], u))
@@ -532,8 +534,10 @@ fn split_gutters(units: Vec<Unit>) -> Vec<(usize, Unit)> {
 /// An OCR page's units (one per detector box) cut as a PDF run's are: at word gaps over
 /// `CELL_GAP` glyph heights, then at column gutters. A detector can bridge a table's tight gutter
 /// with one box ("Data trasmissione Soggetto erogante" over two columns, a date and a year in
-/// adjacent cells, issue #757), and no later step separates the two cells. Each piece comes with
-/// the index of the unit it came from.
+/// adjacent cells, issue #757), and no later step separates the two cells. A gutter must show in
+/// boxes the detector did keep apart: OCR word gaps are measured loosely, and a phrase repeated
+/// down a column ("Not Detected" in every row) would confirm its own space as one. Each piece
+/// comes with the index of the unit it came from.
 pub fn split_ocr(units: Vec<Unit>) -> Vec<(usize, Unit)> {
     let mut wide: Vec<(usize, Unit)> = Vec::with_capacity(units.len());
     for (i, u) in units.into_iter().enumerate() {
@@ -550,7 +554,7 @@ pub fn split_ocr(units: Vec<Unit>) -> Vec<(usize, Unit)> {
         }
     }
     let (from, units): (Vec<usize>, Vec<Unit>) = wide.into_iter().unzip();
-    split_gutters(units)
+    split_gutters(units, false)
         .into_iter()
         .map(|(k, u)| (from[k], u))
         .collect()
@@ -559,8 +563,9 @@ pub fn split_ocr(units: Vec<Unit>) -> Vec<(usize, Unit)> {
 /// Split fused multi-column runs whose tight (`>= TIGHT_GUTTER * h`, `< CELL_GAP * h`) internal
 /// word gap aligns vertically with at least one nearby tabular row. Requiring a row-mate and
 /// vertical edge alignment keeps isolated form/section labels ("1.1  Full name", "7.7  Hybrid
-/// Securities"), chart labels, and spaced headings intact.
-fn split_stacked_gutters(units: Vec<Unit>) -> Vec<(usize, Unit)> {
+/// Securities"), chart labels, and spaced headings intact. Without `self_evidence`, a nearby
+/// run's own matching gap (case A) confirms nothing: only separate units do (case B).
+fn split_stacked_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<(usize, Unit)> {
     let cy = |v: &Unit| (v.bx[1] + v.bx[3]) / 2.0;
     let has_row_mate: Vec<bool> = (0..units.len())
         .map(|i| {
@@ -638,7 +643,7 @@ fn split_stacked_gutters(units: Vec<Unit>) -> Vec<(usize, Unit)> {
                                 (w[0].1 - l_edge).abs() <= tol
                             }
                     });
-                    if internal_match && !confirmed_rows.contains(&rkey) {
+                    if self_evidence && internal_match && !confirmed_rows.contains(&rkey) {
                         confirmed_rows.push(rkey);
                     }
                     // Track separate-unit left/right bounds around `probe` on row `rkey`.
@@ -1078,7 +1083,10 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
         units.extend(run_units(run, rq, w, h, rq != q));
     }
     let units = join_touching(units);
-    let mut units: Vec<Unit> = split_gutters(units).into_iter().map(|p| p.1).collect();
+    let mut units: Vec<Unit> = split_gutters(units, true)
+        .into_iter()
+        .map(|p| p.1)
+        .collect();
     for u in units.iter_mut() {
         u.pbox = from_frame(u.bx, u.q, w, h);
     }
@@ -1136,7 +1144,10 @@ mod tests {
             ),
         ];
 
-        let out: Vec<Unit> = split_gutters(units).into_iter().map(|p| p.1).collect();
+        let out: Vec<Unit> = split_gutters(units, true)
+            .into_iter()
+            .map(|p| p.1)
+            .collect();
         let texts: Vec<&str> = out.iter().map(|u| u.text.as_str()).collect();
         assert!(texts.contains(&"Organ"));
         assert!(texts.contains(&"Status"));
@@ -1198,5 +1209,24 @@ mod tests {
         assert!(got.contains(&(4, "BUZZETTI FABRIZIO")));
         assert!(got.contains(&(8, "URSINO CARMELO")));
         assert_eq!(got.len(), 11);
+    }
+    #[test]
+    fn ocr_phrase_repeated_down_a_column_stays_whole() {
+        // "Not Detected" in every row: OCR word gaps of ~1.25 glyph heights line up, but no
+        // separate boxes sit on both sides of them
+        let mut units = Vec::new();
+        for r in 0..4 {
+            let y = 100.0 + 12.0 * r as f64;
+            units.push(mk_unit(&[("AG-108m", 40.0, 75.0)], y, 8.8));
+            units.push(mk_unit(
+                &[("Not", 129.7, 145.9), ("Detected", 157.0, 207.6)],
+                y,
+                8.8,
+            ));
+            units.push(mk_unit(&[("2.98E-002", 330.0, 370.0)], y, 8.8));
+        }
+        let out = split_ocr(units);
+        assert_eq!(out.len(), 12);
+        assert!(out.iter().all(|(_, u)| u.text != "Not"));
     }
 }
