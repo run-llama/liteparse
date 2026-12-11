@@ -760,6 +760,53 @@ impl GraphicPrimitive {
     }
 }
 
+mod projected_spans {
+    use super::TextItem;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Span {
+        #[serde(flatten)]
+        item: TextItem,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        style_pieces: Vec<Span>,
+    }
+
+    impl From<TextItem> for Span {
+        fn from(mut item: TextItem) -> Self {
+            let style_pieces = std::mem::take(&mut item.style_pieces)
+                .into_iter()
+                .map(Span::from)
+                .collect();
+            Self { item, style_pieces }
+        }
+    }
+
+    impl From<Span> for TextItem {
+        fn from(span: Span) -> Self {
+            let mut item = span.item;
+            item.style_pieces = span.style_pieces.into_iter().map(TextItem::from).collect();
+            item
+        }
+    }
+
+    pub fn serialize<S: Serializer>(spans: &[TextItem], serializer: S) -> Result<S::Ok, S::Error> {
+        spans
+            .iter()
+            .cloned()
+            .map(Span::from)
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<TextItem>, D::Error> {
+        Vec::<Span>::deserialize(deserializer)
+            .map(|spans| spans.into_iter().map(TextItem::from).collect())
+    }
+}
+
 /// Per-line structural metadata derived during grid projection. Used by the
 /// markdown emitter; not surfaced in JSON/text output.
 #[doc(hidden)]
@@ -788,6 +835,7 @@ pub struct ProjectedLine {
     pub all_italic: bool,
     pub all_mono: bool,
     pub all_strike: bool,
+    #[serde(with = "projected_spans")]
     pub spans: Vec<TextItem>,
     /// Index of each span's source item in the page's `text_items`, aligned
     /// with `spans`. Anything that reorders or extends `spans` must do the
@@ -924,6 +972,57 @@ mod tests {
         item.font_is_buggy = true;
         let s = serde_json::to_string(&item).unwrap();
         assert!(s.contains("font_is_buggy"));
+    }
+
+    #[test]
+    fn projected_spans_keep_style_pieces_across_stage_serialization() {
+        let plain = sample_item();
+        let mut bold = sample_item();
+        bold.text = "bold".into();
+        bold.font_weight = Some(700);
+        bold.style_pieces = vec![sample_item()];
+        let mut mixed = sample_item();
+        mixed.text = "hibold".into();
+        mixed.style_pieces = vec![plain, bold];
+        let line = ProjectedLine {
+            text: "hibold".into(),
+            bbox: Rect::default(),
+            anchor: Anchor::Left,
+            indent_x: 0.0,
+            dominant_font_size: 12.0,
+            font_size_is_estimated: false,
+            heading_font_size: None,
+            dominant_font_name: None,
+            all_bold: false,
+            all_italic: false,
+            all_mono: false,
+            all_strike: false,
+            spans: vec![mixed.clone()],
+            span_item_indices: vec![0],
+            rtl: false,
+            region_path: vec![],
+            mcid: None,
+            in_figure: false,
+        };
+        assert!(
+            serde_json::to_value(&mixed)
+                .unwrap()
+                .get("style_pieces")
+                .is_none()
+        );
+        let json = serde_json::to_value(&line).unwrap();
+        let mut legacy = json.clone();
+        legacy["spans"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("style_pieces");
+        let restored_legacy: ProjectedLine = serde_json::from_value(legacy).unwrap();
+        assert!(restored_legacy.spans[0].style_pieces.is_empty());
+        let restored: ProjectedLine = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.spans[0].style_pieces.len(), 2);
+        assert_eq!(restored.spans[0].style_pieces[1].text, "bold");
+        assert_eq!(restored.spans[0].style_pieces[1].font_weight, Some(700));
+        assert_eq!(restored.spans[0].style_pieces[1].style_pieces[0].text, "hi");
     }
 
     #[test]
