@@ -59,8 +59,9 @@ pub const ROUTER_FILE: &str = "router.onnx";
 /// The detector's recommended thresholds, `{"thresh": .., "merge": ..}` (optional).
 pub const DETECTOR_META_FILE: &str = "det.meta.json";
 /// `(text, confidence)` per box, whether the page was read upside down, the page's script group,
-/// and the router's 4-way orientation shares `[0°, 90°, 180°, 270°]`.
-type PageReads = (Vec<rec::Read>, bool, usize, [f64; 4]);
+/// and the router's 4-way orientation shares `[0°, 90°, 180°, 270°]` when the router outputs 4
+/// orientation classes (`None` for legacy 2-class `[0°, 180°]` routers).
+type PageReads = (Vec<rec::Read>, bool, usize, Option<[f64; 4]>);
 
 /// A faint candidate ([`det::Faint`]) is kept only at this confidence. Rule fragments and
 /// specks read as "|", "l" or a letter pair at 0.5-0.7; the lone "1"s of issue #615 read at 0.97+.
@@ -75,6 +76,18 @@ const SIDEWAYS_RETRY_MIN_BOXES: usize = 4;
 const SIDEWAYS_RETRY_MAX_LONG_SHARE: f32 = 0.45;
 /// How much better the turned page's sample must read than the upright page did.
 const SIDEWAYS_RETRY_MARGIN: f32 = 0.15;
+/// When a page has real ink outside detected boxes but yields fewer than this many kept
+/// characters (and fewer than `SIDEWAYS_SPARSE_MAX_LONG` long horizontal lines), try a quarter
+/// turn: detectors trained strictly on horizontal lines can return 0-12 boxes on sideways pages.
+const SIDEWAYS_SPARSE_MAX_CHARS: usize = 80;
+const SIDEWAYS_SPARSE_MAX_LONG: usize = 8;
+/// Confidence bar for accepting a turned page that recovers far more text than a tiny upright
+/// reading (e.g. a confident upright header or page number on an otherwise sideways page).
+const SIDEWAYS_SPARSE_MIN_CONF: f32 = 0.80;
+const SIDEWAYS_SPARSE_MIN_CHARS: usize = 25;
+/// If a quarter-turned sample reads under this confidence, also check the opposite 180° flip
+/// (270° vs 90°) so a borderline 2-class router flip vote cannot lock an upside-down read.
+const SIDEWAYS_FLIP_CHECK_CONF: f32 = 0.80;
 
 /// Mean confidence of a page's reads, weighted by characters.
 fn read_conf(reads: &[rec::Read]) -> f32 {
@@ -85,6 +98,47 @@ fn read_conf(reads: &[rec::Read]) -> f32 {
         den += n;
     }
     if den > 0.0 { num / den } else { 0.0 }
+}
+
+/// Non-whitespace characters in `reads` that survive the junk filter.
+fn kept_chars(reads: &[rec::Read], filter_junk: bool) -> usize {
+    reads
+        .iter()
+        .filter(|(t, c, _)| !t.trim().is_empty() && !(filter_junk && page::is_junk(t, *c)))
+        .map(|(t, _, _)| t.trim().chars().count())
+        .sum()
+}
+
+/// Whether the opposite 180° flip of a quarter-turned sample (`alt_conf`, `alt_chars`) should
+/// replace the router's initial choice (`conf`, `chars`).
+fn prefer_sideways_flip(conf: f32, chars: usize, alt_conf: f32, alt_chars: usize) -> bool {
+    if chars == 0 && alt_chars > 0 {
+        return true;
+    }
+    if alt_chars == 0 {
+        return chars == 0 && alt_conf > conf;
+    }
+    alt_conf > conf && (alt_chars >= chars || alt_conf >= conf + 0.10)
+}
+
+/// Whether a quarter-turned retry (`conf_t`, `chars_t`) should replace the upright read
+/// (`cur_conf`, `cur_chars`).
+fn accept_sideways_retry(
+    cur_conf: f32,
+    cur_chars: usize,
+    conf_t: f32,
+    chars_t: usize,
+    margin: f32,
+    sparse_ink: bool,
+) -> bool {
+    if conf_t > cur_conf + margin && (!sparse_ink || chars_t > cur_chars) {
+        return true;
+    }
+    // A sideways page with a small upright header/stamp can read those few characters at high
+    // confidence; accept the turn when it reads cleanly and recovers far more text.
+    sparse_ink
+        && conf_t >= SIDEWAYS_SPARSE_MIN_CONF
+        && chars_t >= cur_chars.saturating_mul(3).max(SIDEWAYS_SPARSE_MIN_CHARS)
 }
 
 /// Detector thresholds for a model without `det.meta.json`.
@@ -647,7 +701,7 @@ impl OcriaEngine {
         let tall = page::mostly_tall(&boxes);
         if self.opts.orient && !tile && (page::looks_sideways(&boxes) || tall) {
             // maybe a page scanned on its side: detect again a quarter turn counter-clockwise and
-            // keep that when it finds far more lines (the router's flip vote finishes 270 deg)
+            // keep that when it finds far more lines (sample_sideways_conf checks 90° and 270°)
             let t = img0.rot90(1);
             let tboxes = self.det.detect(&t)?;
             // a numeric table also has few long boxes, and turned, each stacked column of numbers
@@ -656,8 +710,8 @@ impl OcriaEngine {
             let longer = page::long_lines(&tboxes) > 2 * page::long_lines(&boxes) + 5;
             let margin = if longer { 0.05 } else { 0.1 };
             if longer || tall {
-                let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
-                if conf_t > self.sample_conf(&img0, &boxes)?.0 + margin {
+                let (conf_t, flip_t, _) = self.sample_sideways_conf(&t, &tboxes)?;
+                if conf_t > self.sample_conf(img0, &boxes)?.0 + margin {
                     turned = Some(t);
                     boxes = tboxes;
                     faint.clear();
@@ -673,39 +727,63 @@ impl OcriaEngine {
             boxes = page::split_gutters(img, &boxes);
         }
         let (mut reads, mut flip, mut dom, orient_share) = if boxes.is_empty() {
-            (Vec::new(), false, 0, [1.0, 0.0, 0.0, 0.0])
+            (Vec::new(), false, 0, None)
         } else {
             self.read(img, &boxes, flip_hint)?
         };
         // Dense small print on its side can merge into a few wide blobs that pass for lines,
         // so the box shapes above never suggest a turn; the read then comes out as garbage
-        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°.
-        let router_sideways = orient_share[1] + orient_share[3] > 0.55;
-        let low_conf_sideways = boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
-            && read_conf(&reads) < SIDEWAYS_RETRY_MAX_CONF
-            && (page::long_lines(&boxes) as f32)
-                <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
-        if self.opts.orient && !tile && !sideways && (router_sideways || low_conf_sideways) {
-            let t = img0.rot90(1);
-            let coarse = self.det.detect_coarse(&t)?;
-            if router_sideways || page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
-                let tboxes = self.det.detect(&t)?;
-                let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
-                let margin = if router_sideways {
-                    0.08
+        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°,
+        // OR the detector suppressed vertical lines altogether leaving real unexplained ink
+        // with almost no recognized text.
+        if self.opts.orient && !tile && !sideways {
+            let cur_conf = read_conf(&reads);
+            let cur_chars = kept_chars(&reads, self.opts.junk);
+            let router_sideways = orient_share.is_some_and(|o| o[1] + o[3] > 0.55);
+            let low_conf_sideways = boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
+                && cur_conf < SIDEWAYS_RETRY_MAX_CONF
+                && (page::long_lines(&boxes) as f32)
+                    <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
+            let sparse_ink_sideways = !router_sideways
+                && !low_conf_sideways
+                && cur_chars < SIDEWAYS_SPARSE_MAX_CHARS
+                && page::long_lines(&boxes) < SIDEWAYS_SPARSE_MAX_LONG
+                && page::has_unexplained_ink(img0, &boxes);
+            if router_sideways || low_conf_sideways || sparse_ink_sideways {
+                let t = img0.rot90(1);
+                let first_t = self.det.first_pass(&t)?;
+                let more_lines = if sparse_ink_sideways {
+                    page::long_lines(&first_t.0) >= 2 * page::long_lines(&boxes) + 3
+                        || first_t.0.len() >= 2 * boxes.len() + 4
                 } else {
-                    SIDEWAYS_RETRY_MARGIN
+                    page::long_lines(&first_t.0) > 2 * page::long_lines(&boxes) + 5
                 };
-                if conf_t > read_conf(&reads) + margin {
-                    let t = turned.insert(t);
-                    boxes = if self.opts.gutter {
-                        page::split_gutters(t, &tboxes)
+                if router_sideways || more_lines {
+                    let (tboxes, _) = self.det.detect_with_faint_from(&t, first_t)?;
+                    let (conf_t, flip_t, chars_t) = self.sample_sideways_conf(&t, &tboxes)?;
+                    let margin = if router_sideways {
+                        0.08
                     } else {
-                        tboxes
+                        SIDEWAYS_RETRY_MARGIN
                     };
-                    faint.clear();
-                    sideways = true;
-                    (reads, flip, dom, _) = self.read(t, &boxes, Some(flip_t))?;
+                    if accept_sideways_retry(
+                        cur_conf,
+                        cur_chars,
+                        conf_t,
+                        chars_t,
+                        margin,
+                        sparse_ink_sideways,
+                    ) {
+                        let t = turned.insert(t);
+                        boxes = if self.opts.gutter {
+                            page::split_gutters(t, &tboxes)
+                        } else {
+                            tboxes
+                        };
+                        faint.clear();
+                        sideways = true;
+                        (reads, flip, dom, _) = self.read(t, &boxes, Some(flip_t))?;
+                    }
                 }
             }
         }
@@ -822,27 +900,52 @@ impl OcriaEngine {
         &self.recs[group]
     }
 
-    /// Mean reading confidence over the widest boxes (up to 24), weighted by text length: how
-    /// well the page reads in this frame.
-    fn sample_conf(&self, img: &Img, boxes: &[Quad]) -> Result<(f32, bool), OcriaError> {
+    /// Up to `max` widest boxes, widest first.
+    fn widest_sample(boxes: &[Quad], max: usize) -> Vec<Quad> {
         let mut by_w: Vec<&Quad> = boxes.iter().collect();
         let width = |q: &Quad| {
             let xs = q.iter().map(|p| p[0]);
             xs.clone().fold(f32::NEG_INFINITY, f32::max) - xs.fold(f32::INFINITY, f32::min)
         };
         by_w.sort_by(|a, b| width(b).total_cmp(&width(a)));
-        let sample: Vec<Quad> = by_w.into_iter().take(24).copied().collect();
+        by_w.into_iter().take(max).copied().collect()
+    }
+
+    /// Mean reading confidence over the widest boxes (up to 24), weighted by text length: how
+    /// well the page reads in this frame.
+    fn sample_conf(&self, img: &Img, boxes: &[Quad]) -> Result<(f32, bool), OcriaError> {
+        let sample = Self::widest_sample(boxes, 24);
         if sample.is_empty() {
             return Ok((0.0, false));
         }
         let (reads, flip, _, _) = self.read(img, &sample, None)?;
-        let (mut num, mut den) = (0f32, 0f32);
-        for (t, c, _) in &reads {
-            let n = t.trim().chars().count().max(1) as f32;
-            num += c * n;
-            den += n;
+        Ok((read_conf(&reads), flip))
+    }
+
+    /// [`Self::sample_conf`] for a quarter-turned candidate (`rot90(1)`), also returning kept
+    /// character count. When the router's initial 0°/180° choice reads poorly, also checks the
+    /// opposite flip (testing both 90° and 270°) and keeps whichever reads better.
+    fn sample_sideways_conf(
+        &self,
+        img: &Img,
+        boxes: &[Quad],
+    ) -> Result<(f32, bool, usize), OcriaError> {
+        let sample = Self::widest_sample(boxes, 24);
+        if sample.is_empty() {
+            return Ok((0.0, false, 0));
         }
-        Ok((if den > 0.0 { num / den } else { 0.0 }, flip))
+        let (reads, flip, _, _) = self.read(img, &sample, None)?;
+        let conf = read_conf(&reads);
+        let chars = kept_chars(&reads, self.opts.junk);
+        if conf < SIDEWAYS_FLIP_CHECK_CONF || chars == 0 {
+            let (alt_reads, _, _, _) = self.read(img, &sample, Some(!flip))?;
+            let alt_conf = read_conf(&alt_reads);
+            let alt_chars = kept_chars(&alt_reads, self.opts.junk);
+            if prefer_sideways_flip(conf, chars, alt_conf, alt_chars) {
+                return Ok((alt_conf, !flip, alt_chars));
+            }
+        }
+        Ok((conf, flip, chars))
     }
 
     /// Readings per box, whether the page was read upside down (`server.read`) and the page's
@@ -1212,7 +1315,9 @@ pub fn shared_engine() -> Result<Arc<OcriaEngine>, LiteParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_conf;
+    use super::{
+        SIDEWAYS_RETRY_MARGIN, accept_sideways_retry, kept_chars, prefer_sideways_flip, read_conf,
+    };
 
     #[test]
     fn read_conf_weights_by_characters() {
@@ -1223,5 +1328,67 @@ mod tests {
         let c = read_conf(&reads);
         assert!(c > 0.85 && c < 0.9, "{c}");
         assert_eq!(read_conf(&[]), 0.0);
+    }
+
+    #[test]
+    fn kept_chars_skips_junk_reads() {
+        let reads = vec![
+            ("Quarterly Report".to_string(), 0.96, Vec::new()),
+            ("x".to_string(), 0.4, Vec::new()),
+            ("---".to_string(), 0.99, Vec::new()),
+        ];
+        assert_eq!(kept_chars(&reads, true), 16);
+        assert_eq!(kept_chars(&reads, false), 20);
+    }
+
+    #[test]
+    fn prefer_sideways_flip_picks_readable_orientation() {
+        // Upside-down 0-char / low-conf read loses to readable 270° flip
+        assert!(prefer_sideways_flip(0.58, 0, 0.95, 800));
+        assert!(prefer_sideways_flip(0.58, 12, 0.96, 900));
+        // Readable orientation is not replaced by lower-confidence flip
+        assert!(!prefer_sideways_flip(0.75, 400, 0.55, 20));
+        // Empty alternative does not replace real text
+        assert!(!prefer_sideways_flip(0.50, 40, 0.90, 0));
+    }
+
+    #[test]
+    fn accept_sideways_retry_handles_blank_and_upright_stamp() {
+        // Blank upright page recovered at high confidence
+        assert!(accept_sideways_retry(
+            0.0,
+            0,
+            0.97,
+            300,
+            SIDEWAYS_RETRY_MARGIN,
+            true
+        ));
+        // Sideways page with a confident upright header/stamp (0.91, 25c) superseded by 600c @ 0.97
+        assert!(accept_sideways_retry(
+            0.91,
+            25,
+            0.97,
+            600,
+            SIDEWAYS_RETRY_MARGIN,
+            true
+        ));
+        // Noisy rotated read is rejected
+        assert!(!accept_sideways_retry(
+            0.91,
+            25,
+            0.55,
+            80,
+            SIDEWAYS_RETRY_MARGIN,
+            true
+        ));
+        // Sparse turned read with almost no characters does not beat a blank page
+        assert!(!accept_sideways_retry(
+            0.0,
+            0,
+            0.40,
+            0,
+            SIDEWAYS_RETRY_MARGIN,
+            true
+        ));
     }
 }
