@@ -498,11 +498,69 @@ fn join_touching(units: Vec<Unit>) -> Vec<Unit> {
     out
 }
 
+/// The unit of `u`'s words `ws` (a run of them, cut at a gutter): their span on `u`'s line.
+fn piece(u: &Unit, ws: Vec<(f64, f64, String)>) -> Unit {
+    let [_, y0, _, y1] = u.bx;
+    let bx = [ws[0].0, y0, ws[ws.len() - 1].1, y1];
+    Unit {
+        bx,
+        pbox: bx,
+        text: ws
+            .iter()
+            .map(|w| w.2.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        h: u.h,
+        size: u.size,
+        bold: u.bold,
+        q: u.q,
+        minor: u.minor,
+        words: ws,
+    }
+}
+
+/// [`split_stacked_gutters`], then [`split_aligned`]: each piece with the index of the unit it
+/// came from.
+fn split_gutters(units: Vec<Unit>) -> Vec<(usize, Unit)> {
+    let (from, units): (Vec<usize>, Vec<Unit>) = split_stacked_gutters(units).into_iter().unzip();
+    split_aligned(units)
+        .into_iter()
+        .map(|(k, u)| (from[k], u))
+        .collect()
+}
+
+/// An OCR page's units (one per detector box) cut as a PDF run's are: at word gaps over
+/// `CELL_GAP` glyph heights, then at column gutters. A detector can bridge a table's tight gutter
+/// with one box ("Data trasmissione Soggetto erogante" over two columns, a date and a year in
+/// adjacent cells, issue #757), and no later step separates the two cells. Each piece comes with
+/// the index of the unit it came from.
+pub fn split_ocr(units: Vec<Unit>) -> Vec<(usize, Unit)> {
+    let mut wide: Vec<(usize, Unit)> = Vec::with_capacity(units.len());
+    for (i, u) in units.into_iter().enumerate() {
+        let h = u.h.max(1.0);
+        let mut cuts = vec![0];
+        cuts.extend((1..u.words.len()).filter(|&k| u.words[k].0 - u.words[k - 1].1 > CELL_GAP * h));
+        if cuts.len() == 1 {
+            wide.push((i, u));
+            continue;
+        }
+        cuts.push(u.words.len());
+        for w in cuts.windows(2) {
+            wide.push((i, piece(&u, u.words[w[0]..w[1]].to_vec())));
+        }
+    }
+    let (from, units): (Vec<usize>, Vec<Unit>) = wide.into_iter().unzip();
+    split_gutters(units)
+        .into_iter()
+        .map(|(k, u)| (from[k], u))
+        .collect()
+}
+
 /// Split fused multi-column runs whose tight (`>= TIGHT_GUTTER * h`, `< CELL_GAP * h`) internal
 /// word gap aligns vertically with at least one nearby tabular row. Requiring a row-mate and
 /// vertical edge alignment keeps isolated form/section labels ("1.1  Full name", "7.7  Hybrid
 /// Securities"), chart labels, and spaced headings intact.
-fn split_stacked_gutters(units: Vec<Unit>) -> Vec<Unit> {
+fn split_stacked_gutters(units: Vec<Unit>) -> Vec<(usize, Unit)> {
     let cy = |v: &Unit| (v.bx[1] + v.bx[3]) / 2.0;
     let has_row_mate: Vec<bool> = (0..units.len())
         .map(|i| {
@@ -522,7 +580,7 @@ fn split_stacked_gutters(units: Vec<Unit>) -> Vec<Unit> {
     let mut out = Vec::with_capacity(units.len());
     for (i, u) in units.iter().enumerate() {
         if u.minor || !has_row_mate[i] || !(2..=12).contains(&u.words.len()) {
-            out.push(u.clone());
+            out.push((i, u.clone()));
             continue;
         }
         let h = u.h.max(1.0);
@@ -627,28 +685,12 @@ fn split_stacked_gutters(units: Vec<Unit>) -> Vec<Unit> {
             }
         }
         if cuts.len() == 1 {
-            out.push(u.clone());
+            out.push((i, u.clone()));
             continue;
         }
         cuts.push(u.words.len());
-        let [_, y0, _, y1] = u.bx;
         for w in cuts.windows(2) {
-            let ws = u.words[w[0]..w[1]].to_vec();
-            out.push(Unit {
-                bx: [ws[0].0, y0, ws[ws.len() - 1].1, y1],
-                pbox: [ws[0].0, y0, ws[ws.len() - 1].1, y1],
-                text: ws
-                    .iter()
-                    .map(|x| x.2.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                h: u.h,
-                size: u.size,
-                bold: u.bold,
-                q: u.q,
-                minor: u.minor,
-                words: ws,
-            });
+            out.push((i, piece(u, u.words[w[0]..w[1]].to_vec())));
         }
     }
     out
@@ -659,7 +701,7 @@ fn split_stacked_gutters(units: Vec<Unit>) -> Vec<Unit> {
 /// gutter), then fold back every piece whose left, centre or right edge matches no column edge
 /// shared by two body cells. Kept only when it leaves 2+ aligned pieces of at most 5 words
 /// (units.py `_split_aligned`).
-fn split_aligned(units: Vec<Unit>) -> Vec<Unit> {
+fn split_aligned(units: Vec<Unit>) -> Vec<(usize, Unit)> {
     let mut out = Vec::with_capacity(units.len());
     for (i, u) in units.iter().enumerate() {
         let pieces = if !u.minor && (2..=16).contains(&u.words.len()) {
@@ -668,8 +710,8 @@ fn split_aligned(units: Vec<Unit>) -> Vec<Unit> {
             None
         };
         match pieces {
-            Some(p) => out.extend(p),
-            None => out.push(u.clone()),
+            Some(p) => out.extend(p.into_iter().map(|v| (i, v))),
+            None => out.push((i, u.clone())),
         }
     }
     out
@@ -823,24 +865,7 @@ fn aligned_pieces(i: usize, units: &[Unit]) -> Option<Vec<Unit>> {
     }
     Some(
         (0..n)
-            .map(|p| {
-                let ws = words[cuts[p]..cuts[p + 1]].to_vec();
-                Unit {
-                    bx: [ws[0].0, y0, ws[ws.len() - 1].1, y1],
-                    pbox: [ws[0].0, y0, ws[ws.len() - 1].1, y1],
-                    text: ws
-                        .iter()
-                        .map(|w| w.2.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                    h: u.h,
-                    size: u.size,
-                    bold: u.bold,
-                    q: u.q,
-                    minor: u.minor,
-                    words: ws,
-                }
-            })
+            .map(|p| piece(u, words[cuts[p]..cuts[p + 1]].to_vec()))
             .collect(),
     )
 }
@@ -1052,9 +1077,8 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
         };
         units.extend(run_units(run, rq, w, h, rq != q));
     }
-    let mut units = join_touching(units);
-    units = split_stacked_gutters(units);
-    units = split_aligned(units);
+    let units = join_touching(units);
+    let mut units: Vec<Unit> = split_gutters(units).into_iter().map(|p| p.1).collect();
     for u in units.iter_mut() {
         u.pbox = from_frame(u.bx, u.q, w, h);
     }
@@ -1112,7 +1136,7 @@ mod tests {
             ),
         ];
 
-        let out = split_aligned(split_stacked_gutters(units));
+        let out: Vec<Unit> = split_gutters(units).into_iter().map(|p| p.1).collect();
         let texts: Vec<&str> = out.iter().map(|u| u.text.as_str()).collect();
         assert!(texts.contains(&"Organ"));
         assert!(texts.contains(&"Status"));
@@ -1122,5 +1146,57 @@ mod tests {
         assert!(texts.contains(&"Present"));
         assert!(texts.contains(&"7.7 Hybrid Securities"));
         assert!(!texts.contains(&"7.7"));
+    }
+    #[test]
+    fn ocr_box_bridging_two_cells_splits() {
+        // issue #757: the detector read a header over two columns, and a date and a year in
+        // adjacent cells, as one box each
+        let units = vec![
+            mk_unit(
+                &[
+                    ("Data", 123.5, 139.0),
+                    ("trasmissione", 142.5, 190.0),
+                    ("Soggetto", 203.0, 235.8),
+                    ("erogante", 240.2, 272.1),
+                ],
+                17.0,
+                7.6,
+            ),
+            mk_unit(&[("N°eroganti", 362.1, 405.3)], 17.0, 7.6),
+            mk_unit(
+                &[("21/03/2024", 32.3, 70.4), ("2024", 86.9, 103.3)],
+                44.6,
+                7.6,
+            ),
+            mk_unit(&[("24/06/2025", 124.2, 165.3)], 44.6, 7.6),
+            mk_unit(
+                &[("BUZZETTI", 204.9, 242.1), ("FABRIZIO", 244.7, 278.5)],
+                44.6,
+                7.6,
+            ),
+            mk_unit(&[("21/03/2024", 30.5, 72.6)], 56.3, 7.6),
+            mk_unit(&[("2024", 84.2, 104.2)], 56.3, 7.6),
+            mk_unit(&[("24/06/2025", 125.0, 165.5)], 56.3, 7.6),
+            mk_unit(
+                &[("URSINO", 204.6, 231.8), ("CARMELO", 238.3, 273.2)],
+                56.3,
+                7.6,
+            ),
+        ];
+        let out = split_ocr(units);
+        let got: Vec<(usize, &str)> = out.iter().map(|(i, u)| (*i, u.text.as_str())).collect();
+        assert_eq!(
+            &got[..5],
+            &[
+                (0, "Data trasmissione"),
+                (0, "Soggetto erogante"),
+                (1, "N°eroganti"),
+                (2, "21/03/2024"),
+                (2, "2024"),
+            ]
+        );
+        assert!(got.contains(&(4, "BUZZETTI FABRIZIO")));
+        assert!(got.contains(&(8, "URSINO CARMELO")));
+        assert_eq!(got.len(), 11);
     }
 }
