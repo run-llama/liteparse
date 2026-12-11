@@ -174,6 +174,8 @@ export interface NativeParsedPage {
 export interface NativeLayoutCell {
   text: string;
   bbox?: NativeRect;
+  colspan?: number;
+  rowspan?: number;
   textItemIndices: number[];
 }
 
@@ -189,6 +191,7 @@ export interface NativeLayoutBlock {
   lang?: string;
   header?: NativeLayoutCell[];
   rows?: NativeLayoutCell[][];
+  headerRows?: number;
   id?: string;
   format?: string;
   bbox?: NativeRect;
