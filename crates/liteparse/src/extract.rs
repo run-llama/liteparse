@@ -2261,7 +2261,7 @@ fn extract_page_text_items_pass(
             seg.flush(&mut items);
             continue;
         }
-        let unicode = lam_alef_order(text_page, i, char_count, cv.unicode(), cv.char_code());
+        let unicode = glyph_logical_unicode(text_page, i, char_count, cv.unicode(), cv.char_code());
         let is_generated = cv.is_generated();
 
         // Skip invisible text (render mode 3) only when the page also has visible text.
@@ -3889,10 +3889,10 @@ fn is_alef(u: u32) -> bool {
     matches!(u, 0x0622 | 0x0623 | 0x0625 | 0x0627)
 }
 
-/// Logical order for a lam-alef ligature glyph. One glyph draws lam + alef ("لا", "لأ"), and
-/// many producers write its ToUnicode entry in visual order, alef first; PDFium then hands back
-/// two chars sharing the glyph's char code, alef then lam ("األثاث" for "الأثاث"). Separate
-/// alef and lam glyphs (the article "ال") carry different codes and are left alone.
+/// Logical order for lam + alef chars that share a char code but not a glyph box, such as the
+/// chars of an /ActualText span, which PDFium can also hand back alef first ("األثاث" for
+/// "الأثاث", crbug.com/582704055). Split glyphs are handled by [`glyph_logical_order`].
+/// Separate alef and lam glyphs (the article "ال") carry different codes and are left alone.
 fn lam_alef_order(text_page: &TextPage, i: i32, char_count: i32, unicode: u32, code: u32) -> u32 {
     let shares_glyph = |j: i32| {
         (0..char_count)
@@ -3912,6 +3912,105 @@ fn lam_alef_order(text_page: &TextPage, i: i32, char_count: i32, unicode: u32, c
         return prev;
     }
     unicode
+}
+
+/// A letter of bidi class R or AL in the Hebrew and Arabic blocks. When PDFium puts a line into
+/// reading order it reverses runs of these one char at a time; marks and digits keep their order.
+fn is_strong_rtl_letter(u: u32) -> bool {
+    matches!(u, 0x05D0..=0x05EA | 0x05EF..=0x05F2 | 0x0620..=0x064A | 0x066E..=0x066F
+        | 0x0671..=0x06D3 | 0x06D5 | 0x06EE..=0x06EF | 0x06FA..=0x06FC | 0x06FF
+        | 0x0750..=0x077F | 0x08A0..=0x08C9)
+}
+
+/// Letter sequences PDFium writes for one presentation-form ligature char (U+FEFB lam-alef,
+/// U+FDF2 "الله", ...). PDFium splits such a char into its NFKC letters in reading order, all
+/// with the glyph's char code and box, so they look like a split /ToUnicode entry but are
+/// already in the right order.
+fn is_presentation_ligature(units: &[u32]) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    static LIGATURES: std::sync::OnceLock<std::collections::HashSet<Vec<u32>>> =
+        std::sync::OnceLock::new();
+    LIGATURES
+        .get_or_init(|| {
+            (0x0675..=0x0678)
+                .chain(0xFB1D..=0xFDFF)
+                .chain(0xFE70..=0xFEFC)
+                .filter_map(char::from_u32)
+                .map(|c| std::iter::once(c).nfkc().map(u32::from).collect::<Vec<_>>())
+                .filter(|letters| letters.len() > 1)
+                .collect()
+        })
+        .contains(units)
+}
+
+/// Reading order of the code points of one glyph, given in the order PDFium reports them, or
+/// None when that order is already right. PDFium splits a glyph whose /ToUnicode entry has
+/// several code points into one char per code point, in /ToUnicode (reading) order, then
+/// reverses each right-to-left run one char at a time, which flips the letters inside the glyph:
+/// "يف" for "في", "هللا" for "الله", alef before lam in a lam-alef (crbug.com/575985355).
+/// Flipping each run of RTL letters again restores the /ToUnicode order. Marks and digits are
+/// not reversed by PDFium and keep their place, and "fi" / "ffi" ligatures are left alone.
+fn glyph_logical_order(units: &[u32]) -> Option<Vec<u32>> {
+    if units.len() < 2 || is_presentation_ligature(units) {
+        return None;
+    }
+    let mut order = units.to_vec();
+    let mut flipped = false;
+    for run in order.split_mut(|&u| !is_strong_rtl_letter(u)) {
+        if run.len() > 1 && !is_presentation_ligature(run) {
+            run.reverse();
+            flipped = true;
+        }
+    }
+    flipped.then_some(order)
+}
+
+/// Unicode of char `i` in reading order: see [`glyph_logical_order`]. The chars of one glyph are
+/// the consecutive chars with its char code and its exact box; two copies of the same glyph
+/// side by side share a code but not a box. Chars that share a code but not a box still go
+/// through [`lam_alef_order`].
+fn glyph_logical_unicode(
+    text_page: &TextPage,
+    i: i32,
+    char_count: i32,
+    unicode: u32,
+    code: u32,
+) -> u32 {
+    let shares_code =
+        |j: i32| (0..char_count).contains(&j) && text_page.char_at_unchecked(j).char_code() == code;
+    if !is_strong_rtl_letter(unicode) || !(shares_code(i - 1) || shares_code(i + 1)) {
+        return unicode;
+    }
+    let box_key = |b: pdfium::CharBox| (b.left, b.right, b.bottom, b.top);
+    let Some(glyph_box) = text_page.char_at_unchecked(i).char_box().map(box_key) else {
+        return lam_alef_order(text_page, i, char_count, unicode, code);
+    };
+    let in_glyph = |j: i32| {
+        shares_code(j) && {
+            let c = text_page.char_at_unchecked(j);
+            !c.is_generated() && c.char_box().map(box_key) == Some(glyph_box)
+        }
+    };
+    let (mut start, mut end) = (i, i + 1);
+    while in_glyph(start - 1) {
+        start -= 1;
+    }
+    while in_glyph(end) {
+        end += 1;
+    }
+    if end - start < 2 {
+        return lam_alef_order(text_page, i, char_count, unicode, code);
+    }
+    let units: Vec<u32> = (start..end)
+        .map(|j| {
+            if j == i {
+                unicode
+            } else {
+                text_page.char_at_unchecked(j).unicode()
+            }
+        })
+        .collect();
+    glyph_logical_order(&units).map_or(unicode, |order| order[(i - start) as usize])
 }
 
 /// Control/PUA/sentinel codepoints that signal a garbage /ToUnicode mapping.
@@ -5374,6 +5473,35 @@ impl SegmentBuilder {
 mod tests {
     use super::*;
     use std::f32::consts::PI;
+
+    #[test]
+    fn rtl_ligature_glyphs_come_back_in_reading_order() {
+        let order = |s: &str| {
+            let units: Vec<u32> = s.chars().map(u32::from).collect();
+            glyph_logical_order(&units)
+                .map(|o| o.into_iter().filter_map(char::from_u32).collect::<String>())
+        };
+        // PDFium order of a split /ToUnicode entry is reversed (#545)
+        assert_eq!(order("يف").as_deref(), Some("في"));
+        assert_eq!(order("هللا").as_deref(), Some("الله"));
+        // lam-alef glyphs mapped to "لا" / "لأ" come back alef first
+        assert_eq!(order("ال").as_deref(), Some("لا"));
+        assert_eq!(order("أل").as_deref(), Some("لأ"));
+        // a mark split off the glyph keeps its place; the letters around it are flipped
+        assert_eq!(
+            order("\u{064B}\u{0627}\u{0644}").as_deref(),
+            Some("\u{064B}\u{0644}\u{0627}")
+        );
+        // a presentation-form ligature (U+FEFB, U+FDF2) is split in reading order already
+        assert_eq!(order("لا"), None);
+        assert_eq!(order("الله"), None);
+        // Latin ligatures, single glyphs, marks and digits keep their order
+        assert_eq!(order("fi"), None);
+        assert_eq!(order("ffi"), None);
+        assert_eq!(order("ف"), None);
+        assert_eq!(order("\u{0644}\u{0651}"), None);
+        assert_eq!(order("١٢"), None);
+    }
 
     #[test]
     fn em_clamp_cuts_broken_metric_boxes_only() {

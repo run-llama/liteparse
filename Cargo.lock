@@ -2171,6 +2171,7 @@ dependencies = [
  "tokio",
  "tract-onnx",
  "unicode-bidi",
+ "unicode-normalization",
  "url",
  "usvg",
  "web-time",
