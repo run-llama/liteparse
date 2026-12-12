@@ -456,20 +456,22 @@ impl OcriaEngine {
 
     /// OCR one page image (RGB or grey, row-major).
     pub fn run(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<OcrResult>, OcriaError> {
-        self.run_with(data, width, height, false)
+        self.run_with(data, width, height, false, false)
     }
 
     /// [`Self::run`], reading a large page of dense small text in tiles when `tiling` is set and
-    /// the engine has a tile geometry (`OcriaOptions::tiles`).
+    /// the engine has a tile geometry (`OcriaOptions::tiles`); `native_text`: the page's native
+    /// text is blanked out of the image (`OcrOptions::native_text`).
     pub fn run_with(
         &self,
         data: &[u8],
         width: u32,
         height: u32,
         tiling: bool,
+        native_text: bool,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let t0 = web_time::Instant::now();
-        let out = self.run_page(data, width, height, tiling);
+        let out = self.run_page(data, width, height, tiling, native_text);
         self.pages
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.run_us.fetch_add(
@@ -485,6 +487,7 @@ impl OcriaEngine {
         width: u32,
         height: u32,
         tiling: bool,
+        native_text: bool,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let (w, h) = (width as usize, height as usize);
         let ch = if data.len() == w * h { 1 } else { 3 };
@@ -511,7 +514,7 @@ impl OcriaEngine {
         {
             return self.run_tiled(&img0, t, &first.0);
         }
-        self.run_image_in(&img0, false, Some(first))
+        self.run_image_in(&img0, false, native_text, Some(first))
     }
 
     /// A page of small print too large for the detector's passes, read in overlapping tiles. Each
@@ -540,7 +543,7 @@ impl OcriaEngine {
                 let x1 = (x0 + t.size).min(img.w);
                 let (cx0, cx1) = page::tile_core(&xs, xi, img.w, t.size);
                 let tile = img.crop_rect(x0, y0, x1, y1);
-                for mut r in self.run_image_in(&tile, true, None)? {
+                for mut r in self.run_image_in(&tile, true, false, None)? {
                     let (gx, gy) = (
                         (r.bbox[0] + r.bbox[2]) / 2.0 + x0 as f32,
                         (r.bbox[1] + r.bbox[3]) / 2.0 + y0 as f32,
@@ -642,11 +645,14 @@ impl OcriaEngine {
     /// filters).
     /// [`Self::run_image`]; `tile`: the image is one tile of a page already read upright, so it
     /// makes no orientation decision of its own (a tile of a few lines can look sideways).
+    /// `native_text`: the page's native text is blanked out of `img0`, so a detection that finds
+    /// next to no lines is no sign of a page scanned on its side.
     /// `first`: the first detection pass, when the caller already ran it on `img0`.
     fn run_image_in(
         &self,
         img0: &Img,
         tile: bool,
+        native_text: bool,
         first: Option<det::FirstPass>,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let (mut boxes, mut faint) = match first {
@@ -698,7 +704,7 @@ impl OcriaEngine {
             && read_conf(&reads) < SIDEWAYS_RETRY_MAX_CONF
             && (page::long_lines(&boxes) as f32)
                 <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
-        let sparse = page::long_lines(&boxes) <= SIDEWAYS_SPARSE_MAX_LONG;
+        let sparse = !native_text && page::long_lines(&boxes) <= SIDEWAYS_SPARSE_MAX_LONG;
         if self.opts.orient
             && !tile
             && !sideways
@@ -1057,8 +1063,14 @@ impl OcrEngine for OcriaEngine {
         >,
     > {
         Box::pin(async move {
-            self.run_with(image_data, width, height, options.tiling)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            self.run_with(
+                image_data,
+                width,
+                height,
+                options.tiling,
+                options.native_text,
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }
@@ -1077,8 +1089,14 @@ impl OcrEngine for OcriaEngine {
         options: &'b OcrOptions,
     ) -> super::OcrFuture<'a> {
         Box::pin(async move {
-            self.run_with(image_data, width, height, options.tiling)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            self.run_with(
+                image_data,
+                width,
+                height,
+                options.tiling,
+                options.native_text,
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }
@@ -1174,7 +1192,13 @@ impl OcrEngine for LazyEngine {
             let engine = shared_engine()
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             engine
-                .run_with(image_data, width, height, options.tiling)
+                .run_with(
+                    image_data,
+                    width,
+                    height,
+                    options.tiling,
+                    options.native_text,
+                )
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
