@@ -4579,8 +4579,9 @@ fn xy_find_column_cut(
     // produces the same two left-edge peaks as 2-col prose, and slicing it
     // strands each half in its own leaf where no table detector can see
     // the rows whole. Per band, measure each column's covered span / slot
-    // width; if too sparse, treat as a table and bail.
-    {
+    // width; if too sparse, treat as a table and bail. Runs again after dropping a peak that a
+    // column's lines run past (below).
+    loop {
         let mut n = peaks.len();
         let mut covered_sum = vec![0.0f32; n];
         let mut band_count = vec![0usize; n];
@@ -4594,6 +4595,10 @@ fn xy_find_column_cut(
         // Bands where a line starting at a column's peak runs on past the next peak: one
         // column's lines, not cells of two
         let mut cross_bands = vec![0usize; n];
+        // Pieces starting by each peak, and how many of those are math or formula fragments
+        // (numbers aside)
+        let mut starts = vec![0usize; n];
+        let mut formula_starts = vec![0usize; n];
         let mut kk = 0;
         while kk < sorted.len() {
             let by = items[sorted[kk]].item.y;
@@ -4624,6 +4629,18 @@ fn xy_find_column_cut(
                 hi_x[c] = hi_x[c].max(it.x + it.width.max(0.0));
                 spans[c].push((it.x, it.x + it.width.max(0.0)));
                 let math = it.math || is_equation_number(&it.text);
+                if (it.x - peaks[c].0).abs() <= 2.0 * bucket_pt {
+                    starts[c] += 1;
+                    // a value ("28.6±10.3", "0 (0%)") starts a table column, not a formula
+                    let t = it.text.trim();
+                    let value = t.chars().any(|ch| ch.is_ascii_digit())
+                        && t.chars().all(|ch| {
+                            ch.is_ascii_digit() || ch.is_whitespace() || ".,%±+-−()/:".contains(ch)
+                        });
+                    if it.math || (is_formula_fragment(t) && !value) {
+                        formula_starts[c] += 1;
+                    }
+                }
                 all_math[c] &= math;
                 all_formula[c] &= math || is_formula_fragment(&it.text);
             }
@@ -4669,16 +4686,25 @@ fn xy_find_column_cut(
             }
             kk = jj;
         }
-        // A table's cells, and a prose column's lines, stop short of the next column; text that
-        // runs on past a peak in band after band means that peak is no column start. Display-
-        // equation pieces line up at one x inside a prose column (the cases of a piecewise
-        // equation): read as a column, the page became a three-column table (column split
-        // suppressed, both columns interleaved), or the column was cut in two (issue #769).
-        // A spanning group-label row or heading crosses too, but in few rows.
-        if (0..n.saturating_sub(1))
-            .any(|c| cross_bands[c] >= 3 && cross_bands[c] * 4 >= band_count[c])
-        {
-            return None;
+        // Display-equation pieces line up at one x inside a prose column (the cases of a
+        // piecewise equation): read as a column start, the page became a three-column table
+        // (column split suppressed, both columns interleaved), or the column was cut in two
+        // (issue #769). Such a peak is mostly math and formula fragments, and the column's own
+        // lines run on past it in band after band, so it is dropped and its starts go to the
+        // column on its left. Prose past a peak of words (a table of contents' bylines beside
+        // wrapped titles) keeps the peak: the fill gate below decides that layout.
+        if let Some(c) = (0..n.saturating_sub(1)).find(|&c| {
+            cross_bands[c] >= 3
+                && cross_bands[c] * 4 >= band_count[c]
+                && formula_starts[c + 1] * 2 >= starts[c + 1]
+                && starts[c + 1] > 0
+        }) {
+            let (_, count) = peaks.remove(c + 1);
+            peaks[c].1 += count;
+            if peaks.len() < 2 {
+                return None;
+            }
+            continue;
         }
         // Two-part gate that distinguishes prose columns from tables:
         //
@@ -4799,6 +4825,7 @@ fn xy_find_column_cut(
             *tabular = true;
             return None;
         }
+        break;
     }
     // Require the two peaks to together dominate the histogram — a real
     // 2-column layout has the great majority of items starting at one of
