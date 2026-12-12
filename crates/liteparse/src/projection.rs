@@ -4595,8 +4595,8 @@ fn xy_find_column_cut(
         // Bands where a line starting at a column's peak runs on past the next peak: one
         // column's lines, not cells of two
         let mut cross_bands = vec![0usize; n];
-        // Pieces starting by each peak, and how many of those are math or formula fragments
-        // (numbers aside)
+        // Bands each column's line starts in, and how many of those start with math or a
+        // formula fragment (numbers and table markers aside)
         let mut starts = vec![0usize; n];
         let mut formula_starts = vec![0usize; n];
         let mut kk = 0;
@@ -4610,8 +4610,10 @@ fn xy_find_column_cut(
             let mut hi_x = vec![f32::NEG_INFINITY; n];
             let mut all_math = vec![true; n];
             let mut all_formula = vec![true; n];
-            // each column's pieces in the band, for the reach of its line (below)
+            // each column's pieces in the band, for the reach of its line (below), and the
+            // piece its line in the band starts with
             let mut spans: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
+            let mut first: Vec<Option<usize>> = vec![None; n];
             for &idx in &sorted[kk..jj] {
                 let it = &items[idx].item;
                 if !it.x.is_finite() {
@@ -4625,22 +4627,14 @@ fn xy_find_column_cut(
                 while c + 1 < n && it.x >= peaks[c + 1].0 - bucket_pt {
                     c += 1;
                 }
+                if it.x < lo_x[c] {
+                    first[c] = Some(idx);
+                }
                 lo_x[c] = lo_x[c].min(it.x);
                 hi_x[c] = hi_x[c].max(it.x + it.width.max(0.0));
                 spans[c].push((it.x, it.x + it.width.max(0.0)));
                 let math = it.math || is_equation_number(&it.text);
-                if (it.x - peaks[c].0).abs() <= 2.0 * bucket_pt {
-                    starts[c] += 1;
-                    // a value ("28.6±10.3", "0 (0%)") starts a table column, not a formula
-                    let t = it.text.trim();
-                    let value = t.chars().any(|ch| ch.is_ascii_digit())
-                        && t.chars().all(|ch| {
-                            ch.is_ascii_digit() || ch.is_whitespace() || ".,%±+-−()/:".contains(ch)
-                        });
-                    if it.math || (is_formula_fragment(t) && !value) {
-                        formula_starts[c] += 1;
-                    }
-                }
+
                 all_math[c] &= math;
                 all_formula[c] &= math || is_formula_fragment(&it.text);
             }
@@ -4672,6 +4666,20 @@ fn xy_find_column_cut(
                         if cover >= 0.85 {
                             full_bands[c] += 1;
                         }
+                        if let Some(idx) = first[c] {
+                            starts[c] += 1;
+                            // a value or a table marker ("28.6±10.3", "$", "—") starts a table
+                            // column, not a formula
+                            let t = items[idx].item.text.trim();
+                            let value = t.chars().all(|ch| {
+                                ch.is_ascii_digit()
+                                    || ch.is_whitespace()
+                                    || ".,%±+-−–—()/:$€£¥".contains(ch)
+                            });
+                            if items[idx].item.math || (is_formula_fragment(t) && !value) {
+                                formula_starts[c] += 1;
+                            }
+                        }
                         if c + 1 < n && line_reach(c) > peaks[c + 1].0 + bucket_pt {
                             cross_bands[c] += 1;
                         }
@@ -4696,8 +4704,8 @@ fn xy_find_column_cut(
         if let Some(c) = (0..n.saturating_sub(1)).find(|&c| {
             cross_bands[c] >= 3
                 && cross_bands[c] * 4 >= band_count[c]
+                && starts[c + 1] >= 3
                 && formula_starts[c + 1] * 2 >= starts[c + 1]
-                && starts[c + 1] > 0
         }) {
             let (_, count) = peaks.remove(c + 1);
             peaks[c].1 += count;
