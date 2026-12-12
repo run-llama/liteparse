@@ -4591,6 +4591,9 @@ fn xy_find_column_cut(
         // math pass left as text (`formula_bands`).
         let mut math_bands = vec![0usize; n];
         let mut formula_bands = vec![0usize; n];
+        // Bands where a line starting at a column's peak runs on past the next peak: one
+        // column's lines, not cells of two
+        let mut cross_bands = vec![0usize; n];
         let mut kk = 0;
         while kk < sorted.len() {
             let by = items[sorted[kk]].item.y;
@@ -4602,6 +4605,8 @@ fn xy_find_column_cut(
             let mut hi_x = vec![f32::NEG_INFINITY; n];
             let mut all_math = vec![true; n];
             let mut all_formula = vec![true; n];
+            // each column's pieces in the band, for the reach of its line (below)
+            let mut spans: Vec<Vec<(f32, f32)>> = vec![Vec::new(); n];
             for &idx in &sorted[kk..jj] {
                 let it = &items[idx].item;
                 if !it.x.is_finite() {
@@ -4617,10 +4622,25 @@ fn xy_find_column_cut(
                 }
                 lo_x[c] = lo_x[c].min(it.x);
                 hi_x[c] = hi_x[c].max(it.x + it.width.max(0.0));
+                spans[c].push((it.x, it.x + it.width.max(0.0)));
                 let math = it.math || is_equation_number(&it.text);
                 all_math[c] &= math;
                 all_formula[c] &= math || is_formula_fragment(&it.text);
             }
+            // How far the line starting by a column's peak reaches: its pieces (math splits a
+            // line into many) chained across word-sized gaps. A peak is a cluster of starts,
+            // centred at or right of the column's left edge.
+            let line_reach = |c: usize| -> f32 {
+                let mut sp = spans[c].clone();
+                sp.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut reach = f32::NEG_INFINITY;
+                for (x0, x1) in sp {
+                    if x0 <= peaks[c].0 + bucket_pt || x0 <= reach + 0.75 * median_h {
+                        reach = reach.max(x1);
+                    }
+                }
+                reach
+            };
             for c in 0..n {
                 if hi_x[c] > lo_x[c] {
                     let col_w = if c + 1 < n {
@@ -4635,6 +4655,9 @@ fn xy_find_column_cut(
                         if cover >= 0.85 {
                             full_bands[c] += 1;
                         }
+                        if c + 1 < n && line_reach(c) > peaks[c + 1].0 + bucket_pt {
+                            cross_bands[c] += 1;
+                        }
                         if all_math[c] {
                             math_bands[c] += 1;
                         }
@@ -4645,6 +4668,17 @@ fn xy_find_column_cut(
                 }
             }
             kk = jj;
+        }
+        // A table's cells, and a prose column's lines, stop short of the next column; text that
+        // runs on past a peak in band after band means that peak is no column start. Display-
+        // equation pieces line up at one x inside a prose column (the cases of a piecewise
+        // equation): read as a column, the page became a three-column table (column split
+        // suppressed, both columns interleaved), or the column was cut in two (issue #769).
+        // A spanning group-label row or heading crosses too, but in few rows.
+        if (0..n.saturating_sub(1))
+            .any(|c| cross_bands[c] >= 3 && cross_bands[c] * 4 >= band_count[c])
+        {
+            return None;
         }
         // Two-part gate that distinguishes prose columns from tables:
         //
@@ -6422,6 +6456,42 @@ mod tests {
         assert!(
             matches!(region.kind, RegionKind::Leaf { .. }),
             "inline math must not split the column: {:?}",
+            region.kind
+        );
+    }
+
+    #[test]
+    fn xy_cut_keeps_a_column_whole_past_display_equation_pieces() {
+        // Issue #769: the cases of a piecewise display equation start at one x inside a prose
+        // column, a peak as strong as a column's. The column's own lines run straight past it,
+        // so it is no column start: no cut inside the column, and no table of three columns.
+        let mut items = Vec::new();
+        for row in 0..24 {
+            let y = 100.0 + row as f32 * 12.0;
+            if row % 2 == 0 {
+                items.push(item_at(
+                    "a line of prose running the column",
+                    48.0,
+                    y,
+                    246.0,
+                    9.0,
+                ));
+            } else {
+                items.push(item_at("sgn", 60.0, y, 30.0, 9.0));
+                items.push(item_at("| ˜", 193.0, y, 8.0, 9.0));
+                items.push(item_at("lm √2 − 1", 205.0, y, 50.0, 9.0));
+            }
+        }
+        let region = xy_cut(&items, 612.0, 792.0, &[]);
+        assert!(
+            !matches!(
+                region.kind,
+                RegionKind::Split {
+                    axis: CutAxis::Vertical,
+                    ..
+                }
+            ),
+            "the equation pieces must not split the column: {:?}",
             region.kind
         );
     }
