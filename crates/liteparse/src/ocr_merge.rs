@@ -255,6 +255,8 @@ impl OcrTaskPool {
             dpi: raster.dpi,
             request_fields: raster.request_fields.clone(),
             tiling: self.tiling,
+            // masked as `mask_native_text` does (a replaced OCR layer is no text to keep)
+            native_text: raster.has_native_text && !raster.replace_native,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
