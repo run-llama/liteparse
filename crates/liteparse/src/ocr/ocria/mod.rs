@@ -161,10 +161,25 @@ impl Default for OcriaOptions {
     fn default() -> Self {
         OcriaOptions {
             threads: 0,
-            det_long_side: 1600,
-            det_thresh: None,
-            det_merge: None,
-            det_adaptive: DET_ADAPTIVE,
+            det_long_side: std::env::var("LP_DET_LONG")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1600),
+            det_thresh: std::env::var("LP_DET_THRESH")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            det_merge: std::env::var("LP_DET_MERGE")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            det_adaptive: DET_ADAPTIVE.map(|mut a| {
+                if let Some(v) = std::env::var("LP_ADAPT_MAX")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                {
+                    a.max_side = v;
+                }
+                a
+            }),
             gutter: true,
             orient: true,
             rescue: true,
@@ -174,8 +189,14 @@ impl Default for OcriaOptions {
                 max: 24,
             }),
             tiles: Some(Tiling {
-                size: 1024,
-                overlap: 300,
+                size: std::env::var("LP_TILE_SIZE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1024),
+                overlap: std::env::var("LP_TILE_OVERLAP")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(300),
             }),
         }
     }
@@ -451,7 +472,7 @@ impl OcriaEngine {
 
     /// OCR one page image (RGB or grey, row-major).
     pub fn run(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<OcrResult>, OcriaError> {
-        self.run_with(data, width, height, false)
+        self.run_with(data, width, height, false, None)
     }
 
     /// [`Self::run`], reading a large page of dense small text in tiles when `tiling` is set and
@@ -462,9 +483,10 @@ impl OcriaEngine {
         width: u32,
         height: u32,
         tiling: bool,
+        hires: Option<&crate::ocr::HiresImage>,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let t0 = web_time::Instant::now();
-        let out = self.run_page(data, width, height, tiling);
+        let out = self.run_page(data, width, height, tiling, hires);
         self.pages
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.run_us.fetch_add(
@@ -480,6 +502,7 @@ impl OcriaEngine {
         width: u32,
         height: u32,
         tiling: bool,
+        hires: Option<&crate::ocr::HiresImage>,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let (w, h) = (width as usize, height as usize);
         let ch = if data.len() == w * h { 1 } else { 3 };
@@ -500,13 +523,469 @@ impl OcriaEngine {
         }
         // the first pass decides tiling; an untiled page's detection continues from it
         let first = self.det.first_pass(&img0)?;
-        if tiling
-            && let Some(t) = self.opts.tiles
-            && self.det.dense_large_page(&img0, &first)
+        // tile a page whose body lines no whole-page pass can resolve (measured at the page's
+        // own resolution); `LP_TILE_OLDGATE` brings back the dense-page rule for comparison
+        let small_h = if tiling && self.opts.tiles.is_some() {
+            self.det.lines_too_small(&img0)?
+        } else {
+            None
+        };
+        let old_gate = tiling
+            && self.opts.tiles.is_some()
+            && std::env::var_os("LP_TILE_OLDGATE").is_some()
+            && self.det.dense_large_page(&img0, &first);
+        if let Some(t) = self.opts.tiles
+            && (small_h.is_some() || old_gate)
         {
-            return self.run_tiled(&img0, t, &first.0);
+            let out = match (small_h, hires) {
+                // cut the tiles from the source-resolution raster, sized so the detector sees
+                // body lines near its target height, and bring the lines back to this raster
+                (Some(h), Some(hi)) if hi.w > img0.w => {
+                    let s = hi.w as f32 / img0.w as f32;
+                    let t = self.det.tiling_for(h * s, t);
+                    let himg = Img {
+                        w: hi.w,
+                        h: hi.h,
+                        ch: 3,
+                        data: hi.data.iter().flat_map(|&v| [v, v, v]).collect(),
+                    };
+                    let large: Vec<Quad> = first
+                        .0
+                        .iter()
+                        .map(|q| q.map(|p| [p[0] * s, p[1] * s]))
+                        .collect();
+                    eprintln!(
+                        "[tile] source raster {}x{} (x{:.2}), line h {:.1} px, tiles {} overlap {}",
+                        hi.w,
+                        hi.h,
+                        s,
+                        h * s,
+                        t.size,
+                        t.overlap
+                    );
+                    let mut out = self.run_tiled(&himg, t, &large)?;
+                    for r in out.iter_mut() {
+                        page::scale_result(r, 1.0 / s);
+                    }
+                    out
+                }
+                (Some(h), _) => {
+                    let t = self.det.tiling_for(h, t);
+                    eprintln!(
+                        "[tile] line h {:.1} px, tiles {} overlap {}",
+                        h, t.size, t.overlap
+                    );
+                    self.run_tiled(&img0, t, &first.0)?
+                }
+                (None, _) => self.run_tiled(&img0, t, &first.0)?,
+            };
+            let out = match hires {
+                Some(hi) if std::env::var_os("LP_HIRES").is_some() => {
+                    self.refine_hires(&img0, out, hi)?
+                }
+                _ => out,
+            };
+            return self.vote_views(&img0, out);
         }
-        self.run_image_in(&img0, false, Some(first))
+        let out = self.run_image_in(&img0, false, Some(first))?;
+        let out = match hires {
+            Some(hi) if std::env::var_os("LP_HIRES").is_some() => {
+                self.refine_hires(&img0, out, hi)?
+            }
+            _ => out,
+        };
+        self.vote_views(&img0, out)
+    }
+
+    /// `LP_VOTE=n` (prototype): read every line again from `n` slightly different framings of its
+    /// box (edges moved in or out, shifted up/down/sideways by a few % of the line height) and keep
+    /// the reading closest, by summed edit distance, to all the others (the medoid). The
+    /// recognizer's per-line errors move with the framing, so the consensus drops most of them.
+    fn vote_views(&self, img: &Img, mut out: Vec<OcrResult>) -> Result<Vec<OcrResult>, OcriaError> {
+        let n: usize = match std::env::var("LP_VOTE").ok().and_then(|v| v.parse().ok()) {
+            Some(n) if n > 0 => n,
+            _ => return Ok(out),
+        };
+        let t0 = web_time::Instant::now();
+        // only lines read less confidently than this are voted on (LP_VOTE_CONF, default all)
+        let max_conf: f32 = std::env::var("LP_VOTE_CONF")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2.0);
+        let quad = |r: &OcrResult| -> Quad {
+            r.polygon.unwrap_or([
+                [r.bbox[0], r.bbox[1]],
+                [r.bbox[2], r.bbox[1]],
+                [r.bbox[2], r.bbox[3]],
+                [r.bbox[0], r.bbox[3]],
+            ])
+        };
+        // deterministic framings (Halton points): (pad, shift down, shift right) in line heights
+        let halton = |mut i: usize, b: usize| {
+            let (mut f, mut r) = (1.0f32, 0.0f32);
+            while i > 0 {
+                f /= b as f32;
+                r += f * (i % b) as f32;
+                i /= b;
+            }
+            r
+        };
+        let views: Vec<(f32, f32, f32)> = (1..=n)
+            .map(|i| {
+                (
+                    -0.08 + 0.10 * halton(i, 2),
+                    -0.05 + 0.10 * halton(i, 3),
+                    -0.3 + 0.6 * halton(i, 5),
+                )
+            })
+            .collect();
+        let idx: Vec<usize> = (0..out.len())
+            .filter(|&i| {
+                !out[i].faint && out[i].text.chars().count() >= 3 && out[i].confidence < max_conf
+            })
+            .collect();
+        let mut quads: Vec<Quad> = Vec::with_capacity(idx.len() * n);
+        for &i in &idx {
+            let q = quad(&out[i]);
+            let (tl, tr, bl) = (q[0], q[1], q[3]);
+            let h = ((bl[0] - tl[0]).powi(2) + (bl[1] - tl[1]).powi(2))
+                .sqrt()
+                .max(1.0);
+            let w = ((tr[0] - tl[0]).powi(2) + (tr[1] - tl[1]).powi(2))
+                .sqrt()
+                .max(1.0);
+            let nv = [(bl[0] - tl[0]) / h, (bl[1] - tl[1]) / h];
+            let uv = [(tr[0] - tl[0]) / w, (tr[1] - tl[1]) / w];
+            for &(py, dy, dx) in &views {
+                let top = (dy - py) * h;
+                let bot = (dy + py) * h;
+                let sx = dx * h;
+                let mv = |p: [f32; 2], o: f32| {
+                    [p[0] + nv[0] * o + uv[0] * sx, p[1] + nv[1] * o + uv[1] * sx]
+                };
+                let mut v = [mv(q[0], top), mv(q[1], top), mv(q[2], bot), mv(q[3], bot)];
+                for p in v.iter_mut() {
+                    p[0] = p[0].clamp(0.0, img.w as f32 - 1.0);
+                    p[1] = p[1].clamp(0.0, img.h as f32 - 1.0);
+                }
+                quads.push(v);
+            }
+        }
+        if quads.is_empty() {
+            return Ok(out);
+        }
+        let (reads, _flip, _) = self.read(img, &quads, Some(false))?;
+        let lev = |a: &[char], b: &[char]| -> usize {
+            let mut p: Vec<usize> = (0..=b.len()).collect();
+            for (i, ca) in a.iter().enumerate() {
+                let mut c = vec![i + 1];
+                for (j, cb) in b.iter().enumerate() {
+                    c.push((p[j + 1] + 1).min(c[j] + 1).min(p[j] + (ca != cb) as usize));
+                }
+                p = c;
+            }
+            p[b.len()]
+        };
+        let mut changed = 0usize;
+        for (k, &i) in idx.iter().enumerate() {
+            let vr = &reads[k * n..(k + 1) * n];
+            let mut cands: Vec<(String, f32, Option<&Vec<(f32, f32)>>)> =
+                vec![(out[i].text.clone(), out[i].confidence, None)];
+            cands.extend(
+                vr.iter()
+                    .filter(|r| !r.0.trim().is_empty())
+                    .map(|r| (r.0.clone(), r.1, Some(&r.2))),
+            );
+            let cs: Vec<Vec<char>> = cands.iter().map(|c| c.0.chars().collect()).collect();
+            let best = (0..cands.len())
+                .min_by_key(|&a| (cs.iter().map(|b| lev(&cs[a], b)).sum::<usize>(), a))
+                .unwrap();
+            if best != 0 {
+                let (text, conf, spans) = cands[best].clone();
+                if text != out[i].text {
+                    changed += 1;
+                }
+                let pts = quad(&out[i]);
+                out[i].words = word_boxes(&text, spans.unwrap(), &pts);
+                out[i].text = text;
+                out[i].confidence = conf;
+            }
+        }
+        eprintln!(
+            "[vote] {} lines x {} views, {} changed ({:.0} ms)",
+            idx.len(),
+            n,
+            changed,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(out)
+    }
+
+    /// `LP_HIRES_MODE=reread`: keep pass 1's line boxes and only recognize the small ones again,
+    /// cropped from `hi` (boxes scaled by `s`). `LP_HIRES_KEEP=better` keeps a re-reading only when
+    /// it is at least as confident as pass 1's; default: always take it.
+    fn reread_hires(
+        &self,
+        mut pass1: Vec<OcrResult>,
+        hi: &crate::ocr::HiresImage,
+        s: f32,
+        small_h: f32,
+        t0: web_time::Instant,
+    ) -> Result<Vec<OcrResult>, OcriaError> {
+        let only_better = std::env::var("LP_HIRES_KEEP").as_deref() == Ok("better");
+        let idx: Vec<usize> = (0..pass1.len())
+            .filter(|&i| !pass1[i].faint && pass1[i].bbox[3] - pass1[i].bbox[1] < small_h)
+            .collect();
+        let quad = |r: &OcrResult| -> Quad {
+            r.polygon.unwrap_or([
+                [r.bbox[0], r.bbox[1]],
+                [r.bbox[2], r.bbox[1]],
+                [r.bbox[2], r.bbox[3]],
+                [r.bbox[0], r.bbox[3]],
+            ])
+        };
+        let quads: Vec<Quad> = idx
+            .iter()
+            .map(|&i| quad(&pass1[i]).map(|p| [p[0] * s, p[1] * s]))
+            .collect();
+        let mut data = Vec::with_capacity(hi.w * hi.h * 3);
+        for &v in &hi.data {
+            data.extend_from_slice(&[v, v, v]);
+        }
+        let himg = Img {
+            w: hi.w,
+            h: hi.h,
+            ch: 3,
+            data,
+        };
+        let (reads, _flip, _) = self.read(&himg, &quads, Some(false))?;
+        let (mut taken, mut changed, mut gain) = (0usize, 0usize, 0f32);
+        for (&i, (text, conf, spans)) in idx.iter().zip(reads) {
+            let r = &mut pass1[i];
+            if text.trim().is_empty() || (only_better && conf < r.confidence) {
+                continue;
+            }
+            taken += 1;
+            gain += conf - r.confidence;
+            if text != r.text {
+                changed += 1;
+            }
+            let pts = quad(r);
+            r.words = word_boxes(&text, &spans, &pts);
+            r.text = text;
+            r.confidence = conf;
+        }
+        eprintln!(
+            "[hires] reread x{:.2}: small lines {}/{} re-read, taken {} (text changed {}), mean conf gain {:+.3} ({:.0} ms)",
+            s,
+            idx.len(),
+            pass1.len(),
+            taken,
+            changed,
+            gain / taken.max(1) as f32,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(pass1)
+    }
+
+    /// Selective high-res pass (prototype). `pass1` was read from `img` (the normal render). Its
+    /// lines shorter than `LP_SMALL_H` px (default 28: the recognizer reads every line at 32 px,
+    /// so shorter crops are upsampled) are re-read from `hi`, the same page rendered at a higher
+    /// resolution: `hi` is cut into tiles the detector reads unscaled (`LP_HIRES_TILE`, default
+    /// the detector's long side) and only tiles holding a small line's centre are read. Each
+    /// re-read line replaces the pass-1 small lines it overlaps; pass-1 lines no high-res line
+    /// covers, and every large line, are kept. The model never sees a downscaled image here:
+    /// tiles are detected at their own size and lines are cropped from the high-res pixels.
+    fn refine_hires(
+        &self,
+        img: &Img,
+        pass1: Vec<OcrResult>,
+        hi: &crate::ocr::HiresImage,
+    ) -> Result<Vec<OcrResult>, OcriaError> {
+        let t0 = web_time::Instant::now();
+        let env = |k: &str, d: f32| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(d)
+        };
+        let small_h = env("LP_SMALL_H", 28.0);
+        let s = hi.w as f32 / img.w as f32;
+        if s < 1.2 || pass1.is_empty() {
+            return Ok(pass1);
+        }
+        let hgt = |r: &OcrResult| r.bbox[3] - r.bbox[1];
+        let is_small = |r: &OcrResult| !r.faint && hgt(r) < small_h;
+        let small: Vec<&OcrResult> = pass1.iter().filter(|r| is_small(r)).collect();
+        let n_small = small.len();
+        if n_small == 0 {
+            return Ok(pass1);
+        }
+        if std::env::var("LP_HIRES_MODE").as_deref() == Ok("reread") {
+            drop(small);
+            return self.reread_hires(pass1, hi, s, small_h, t0);
+        }
+        let size = (env("LP_HIRES_TILE", self.opts.det_long_side as f32) as usize).max(256);
+        // overlap about one small line's width, so a line cut at one tile's edge is whole in
+        // its neighbour
+        let mut ws: Vec<f32> = small.iter().map(|r| (r.bbox[2] - r.bbox[0]) * s).collect();
+        ws.sort_by(f32::total_cmp);
+        let overlap = (env("LP_HIRES_OVERLAP", ws[ws.len() / 2]) as usize).clamp(128, size / 2);
+        let xs = page::tile_starts(hi.w, size, overlap);
+        let ys = page::tile_starts(hi.h, size, overlap);
+        let cx: Vec<(f32, f32)> = (0..xs.len())
+            .map(|i| page::tile_core(&xs, i, hi.w, size))
+            .collect();
+        let cy: Vec<(f32, f32)> = (0..ys.len())
+            .map(|i| page::tile_core(&ys, i, hi.h, size))
+            .collect();
+        let find = |cores: &[(f32, f32)], v: f32| cores.iter().position(|&(a, b)| a <= v && v < b);
+        let mut want = vec![false; xs.len() * ys.len()];
+        for r in &small {
+            let (mx, my) = (
+                (r.bbox[0] + r.bbox[2]) / 2.0 * s,
+                (r.bbox[1] + r.bbox[3]) / 2.0 * s,
+            );
+            if let (Some(xi), Some(yi)) = (find(&cx, mx), find(&cy, my)) {
+                want[yi * xs.len() + xi] = true;
+            }
+        }
+        drop(small);
+        let mut out: Vec<(OcrResult, bool)> = Vec::new();
+        // tile cores read, in `img` pixels
+        let mut cores: Vec<[f32; 4]> = Vec::new();
+        for (yi, &y0) in ys.iter().enumerate() {
+            for (xi, &x0) in xs.iter().enumerate() {
+                if !want[yi * xs.len() + xi] {
+                    continue;
+                }
+                let (x1, y1) = ((x0 + size).min(hi.w), (y0 + size).min(hi.h));
+                let (tw, th) = (x1 - x0, y1 - y0);
+                let mut data = Vec::with_capacity(tw * th * 3);
+                for y in y0..y1 {
+                    for &v in &hi.data[y * hi.w + x0..y * hi.w + x1] {
+                        data.extend_from_slice(&[v, v, v]);
+                    }
+                }
+                let tile = Img {
+                    w: tw,
+                    h: th,
+                    ch: 3,
+                    data,
+                };
+                let ((ax, bx), (ay, by)) = (cx[xi], cy[yi]);
+                cores.push([ax / s, ay / s, bx / s, by / s]);
+                for mut r in self.run_image_in(&tile, true, None)? {
+                    let (gx, gy) = (
+                        (r.bbox[0] + r.bbox[2]) / 2.0 + x0 as f32,
+                        (r.bbox[1] + r.bbox[3]) / 2.0 + y0 as f32,
+                    );
+                    if !(ax <= gx && gx < bx && ay <= gy && gy < by) {
+                        continue;
+                    }
+                    const EDGE: f32 = 6.0;
+                    let cut = (r.bbox[0] <= EDGE && x0 > 0)
+                        || (r.bbox[2] >= tw as f32 - EDGE && x1 < hi.w)
+                        || (r.bbox[1] <= EDGE && y0 > 0)
+                        || (r.bbox[3] >= th as f32 - EDGE && y1 < hi.h);
+                    page::shift_result(&mut r, x0 as f32, y0 as f32);
+                    page::scale_result(&mut r, 1.0 / s);
+                    out.push((r, cut));
+                }
+            }
+        }
+        let fine = page::dedup_tiled(out);
+        let inter = |a: &[f32; 4], b: &[f32; 4]| {
+            (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0)
+        };
+        let area = |a: &[f32; 4]| (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+        let in_cores = |r: &OcrResult| {
+            let (mx, my) = ((r.bbox[0] + r.bbox[2]) / 2.0, (r.bbox[1] + r.bbox[3]) / 2.0);
+            cores
+                .iter()
+                .any(|c| c[0] <= mx && mx < c[2] && c[1] <= my && my < c[3])
+        };
+        // Pass-1 small lines a high-res reading covers (a third of their box) are replaced.
+        // Pass-1 large lines (headlines, but also boxes that ran two body lines together) are
+        // replaced by the high-res pieces inside them when those read at least as confidently,
+        // by character-weighted confidence, else they stay and the pieces go.
+        let wconf = |rs: &[&OcrResult]| {
+            let n: f32 = rs.iter().map(|r| r.text.chars().count() as f32).sum();
+            rs.iter()
+                .map(|r| r.confidence * r.text.chars().count() as f32)
+                .sum::<f32>()
+                / n.max(1.0)
+        };
+        let cover = env("LP_HIRES_COVER", 0.33);
+        let mut drop_fine = vec![false; fine.len()];
+        let mut replaced = 0usize;
+        let mut large_kept = 0usize;
+        let mut large_replaced = 0usize;
+        let mut kept: Vec<OcrResult> = Vec::new();
+        for r in pass1 {
+            if is_small(&r) {
+                if in_cores(&r)
+                    && fine.iter().any(|f| {
+                        let i = inter(&f.bbox, &r.bbox);
+                        i > cover * area(&r.bbox) || i > 0.5 * area(&f.bbox)
+                    })
+                {
+                    replaced += 1;
+                } else {
+                    kept.push(r);
+                }
+                continue;
+            }
+            let pieces: Vec<usize> = (0..fine.len())
+                .filter(|&j| inter(&fine[j].bbox, &r.bbox) > 0.5 * area(&fine[j].bbox))
+                .collect();
+            if pieces.is_empty() {
+                kept.push(r);
+                continue;
+            }
+            let pr: Vec<&OcrResult> = pieces.iter().map(|&j| &fine[j]).collect();
+            if wconf(&pr) >= r.confidence {
+                large_replaced += 1;
+                replaced += 1;
+            } else {
+                for &j in &pieces {
+                    drop_fine[j] = true;
+                }
+                large_kept += 1;
+                kept.push(r);
+            }
+        }
+        let n_fine = fine.len();
+        let mut res: Vec<OcrResult> = fine
+            .into_iter()
+            .zip(drop_fine)
+            .filter_map(|(f, d)| (!d).then_some(f))
+            .collect();
+        let added = res.len();
+        eprintln!(
+            "[hires] scale x{:.2} small lines {}/{} tiles {}/{} ({}px, overlap {}) hires lines {} -> added {} replaced {} (large: {} replaced, {} kept) kept-pass1 {} ({:.0} ms)",
+            s,
+            n_small,
+            kept.len() + replaced,
+            cores.len(),
+            want.len(),
+            size,
+            overlap,
+            n_fine,
+            added,
+            replaced,
+            large_replaced,
+            large_kept,
+            kept.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        res.extend(kept);
+        res.sort_by(|a, b| {
+            a.bbox[1]
+                .total_cmp(&b.bbox[1])
+                .then(a.bbox[0].total_cmp(&b.bbox[0]))
+        });
+        Ok(res)
     }
 
     /// A page of small print too large for the detector's passes, read in overlapping tiles. Each
@@ -524,6 +1003,28 @@ impl OcriaEngine {
         t: Tiling,
         first: &[Quad],
     ) -> Result<Vec<OcrResult>, OcriaError> {
+        let t = match std::env::var("LP_TILE_REF")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            Some(r) if (img.w.max(img.h) as f32) > r => {
+                let s = img.w.max(img.h) as f32 / r;
+                let t2 = Tiling {
+                    size: (t.size as f32 * s) as usize,
+                    overlap: (t.overlap as f32 * s) as usize,
+                };
+                eprintln!(
+                    "[srcres] img {}x{} tiles scaled x{:.2}: size {} overlap {}",
+                    img.w, img.h, s, t2.size, t2.overlap
+                );
+                t2
+            }
+            _ => t,
+        };
+        // LP_TILE_VOTE: every line lies whole in several overlapping tiles, each detecting and
+        // framing it on its own; keep the reading that agrees most with all of them (medoid)
+        let tile_vote = std::env::var("LP_TILE_VOTE").is_ok();
+        let mut views: Vec<OcrResult> = Vec::new();
         let xs = page::tile_starts(img.w, t.size, t.overlap);
         let ys = page::tile_starts(img.h, t.size, t.overlap);
         // (result, whether it touches an edge its tile shares with another tile: maybe cut)
@@ -535,7 +1036,43 @@ impl OcriaEngine {
                 let x1 = (x0 + t.size).min(img.w);
                 let (cx0, cx1) = page::tile_core(&xs, xi, img.w, t.size);
                 let tile = img.crop_rect(x0, y0, x1, y1);
+                let dump = std::env::var("LP_TILE_DUMP").ok() == Some(format!("{xi},{yi}"));
+                if dump {
+                    let _ = image::GrayImage::from_raw(
+                        tile.w as u32,
+                        tile.h as u32,
+                        tile.data.iter().step_by(tile.ch).copied().collect(),
+                    )
+                    .map(|g| g.save("/tmp/lp_tile_dump.png"));
+                    eprintln!(
+                        "[tiledump] tile ({xi},{yi}) at x {x0}-{x1} y {y0}-{y1}, core x {cx0:.0}-{cx1:.0} y {cy0:.0}-{cy1:.0}"
+                    );
+                }
                 for mut r in self.run_image_in(&tile, true, None)? {
+                    if tile_vote {
+                        const E2: f32 = 6.0;
+                        let (tw, th) = ((x1 - x0) as f32, (y1 - y0) as f32);
+                        let cut = (r.bbox[0] <= E2 && x0 > 0)
+                            || (r.bbox[2] >= tw - E2 && x1 < img.w)
+                            || (r.bbox[1] <= E2 && y0 > 0)
+                            || (r.bbox[3] >= th - E2 && y1 < img.h);
+                        if !cut && !r.faint {
+                            let mut c = r.clone();
+                            page::shift_result(&mut c, x0 as f32, y0 as f32);
+                            views.push(c);
+                        }
+                    }
+                    if dump {
+                        eprintln!(
+                            "[tiledump]   y {:4.0}-{:4.0} x {:4.0}-{:4.0} c {:.2} {:?}",
+                            r.bbox[1] + y0 as f32,
+                            r.bbox[3] + y0 as f32,
+                            r.bbox[0] + x0 as f32,
+                            r.bbox[2] + x0 as f32,
+                            r.confidence,
+                            r.text
+                        );
+                    }
                     let (gx, gy) = (
                         (r.bbox[0] + r.bbox[2]) / 2.0 + x0 as f32,
                         (r.bbox[1] + r.bbox[3]) / 2.0 + y0 as f32,
@@ -555,6 +1092,27 @@ impl OcriaEngine {
             }
         }
         let mut out = page::dedup_tiled(out);
+        if tile_vote {
+            if std::env::var("LP_TILE_VOTE_PAGE").is_ok() {
+                views.extend(
+                    self.run_image_in(img, false, None)?
+                        .into_iter()
+                        .filter(|r| !r.faint),
+                );
+            }
+            if std::env::var("LP_TILE_VOTE_BASE").as_deref() == Ok("page") {
+                // lines from the whole page (no fragments at tile edges); tiles only vote on text
+                let mut base = self.run_image_in(img, false, None)?;
+                base = tile_medoid(base, &views);
+                base.sort_by(|a, b| {
+                    a.bbox[1]
+                        .total_cmp(&b.bbox[1])
+                        .then(a.bbox[0].total_cmp(&b.bbox[0]))
+                });
+                return Ok(base);
+            }
+            out = tile_medoid(out, &views);
+        }
         let large = page::large_lines(first, TILE_LARGE_LINE);
         if !large.is_empty() {
             out = self.with_large_lines(img, out, &large)?;
@@ -644,9 +1202,18 @@ impl OcriaEngine {
         tile: bool,
         first: Option<det::FirstPass>,
     ) -> Result<Vec<OcrResult>, OcriaError> {
-        let (mut boxes, mut faint) = match first {
-            Some(first) => self.det.detect_with_faint_from(img0, first)?,
-            None => self.det.detect_with_faint(img0)?,
+        let tile_det_scale = std::env::var("LP_TILE_DET_SCALE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok());
+        let (mut boxes, mut faint) = match (first, tile_det_scale) {
+            (Some(first), _) => self.det.detect_with_faint_from(img0, first)?,
+            // experiment: detect a tile at `scale` of its size (boxes come back in tile pixels)
+            (None, Some(sc)) if tile => {
+                let side = ((img0.w.max(img0.h) as f32 * sc) as usize / 32 * 32).max(64);
+                let f = self.det.detect_at(img0, side)?;
+                self.det.detect_with_faint_from(img0, f)?
+            }
+            (None, _) => self.det.detect_with_faint(img0)?,
         };
         let mut sideways = false;
         let mut flip_hint: Option<bool> = None;
@@ -676,7 +1243,7 @@ impl OcriaEngine {
             }
         }
         let img = turned.as_ref().unwrap_or(img0);
-        if self.opts.gutter {
+        if self.opts.gutter && !(tile && std::env::var_os("LP_TILE_NOGUTTER").is_some()) {
             boxes = page::split_gutters(img, &boxes);
         }
         let (mut reads, mut flip, mut dom, orient_share) = if boxes.is_empty() {
@@ -705,7 +1272,9 @@ impl OcriaEngine {
                 };
                 if conf_t > read_conf(&reads) + margin {
                     let t = turned.insert(t);
-                    boxes = if self.opts.gutter {
+                    boxes = if self.opts.gutter
+                        && !(tile && std::env::var_os("LP_TILE_NOGUTTER").is_some())
+                    {
                         page::split_gutters(t, &tboxes)
                     } else {
                         tboxes
@@ -982,6 +1551,61 @@ impl OcriaEngine {
 /// placed on the line's quad (top-left, top-right, bottom-right, bottom-left in reading order).
 /// Empty unless there is one span per word of the final text: cleanup that merged or split words
 /// leaves the line one box.
+fn lev_chars(a: &[char], b: &[char]) -> usize {
+    let mut p: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut c = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            c.push((p[j + 1] + 1).min(c[j] + 1).min(p[j] + (ca != cb) as usize));
+        }
+        p = c;
+    }
+    p[b.len()]
+}
+
+/// For each kept line, the readings of the same line from other tiles (same vertical band,
+/// same left and right ends within half a line height); keep their medoid.
+fn tile_medoid(mut out: Vec<OcrResult>, views: &[OcrResult]) -> Vec<OcrResult> {
+    let (mut changed, mut nv) = (0usize, 0usize);
+    for r in out.iter_mut() {
+        if r.faint {
+            continue;
+        }
+        let h = r.bbox[3] - r.bbox[1];
+        let same = |v: &&OcrResult| {
+            let ov = r.bbox[3].min(v.bbox[3]) - r.bbox[1].max(v.bbox[1]);
+            let hv = v.bbox[3] - v.bbox[1];
+            ov > 0.6 * h.min(hv)
+                && (v.bbox[0] - r.bbox[0]).abs() < 0.5 * h
+                && (v.bbox[2] - r.bbox[2]).abs() < 0.5 * h
+        };
+        let mut cands: Vec<&OcrResult> = views.iter().filter(same).collect();
+        if cands.len() < 2 {
+            continue;
+        }
+        nv += cands.len();
+        cands.insert(0, &*r);
+        let cs: Vec<Vec<char>> = cands.iter().map(|c| c.text.chars().collect()).collect();
+        let best = (0..cands.len())
+            .min_by_key(|&a| (cs.iter().map(|b| lev_chars(&cs[a], b)).sum::<usize>(), a))
+            .unwrap();
+        if best != 0 && cands[best].text != r.text {
+            let c = cands[best].clone();
+            changed += 1;
+            r.text = c.text;
+            r.confidence = c.confidence;
+            r.words = c.words;
+        }
+    }
+    eprintln!(
+        "[tilevote] {} lines, {:.1} views/line, {} changed",
+        out.len(),
+        nv as f32 / out.len().max(1) as f32,
+        changed
+    );
+    out
+}
+
 fn word_boxes(text: &str, spans: &[(f32, f32)], pts: &[[f32; 2]; 4]) -> Vec<crate::ocr::OcrWord> {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.len() < 2 || words.len() != spans.len() {
@@ -1040,8 +1664,14 @@ impl OcrEngine for OcriaEngine {
         >,
     > {
         Box::pin(async move {
-            self.run_with(image_data, width, height, options.tiling)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            self.run_with(
+                image_data,
+                width,
+                height,
+                options.tiling,
+                options.hires.as_deref(),
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }
@@ -1060,8 +1690,14 @@ impl OcrEngine for OcriaEngine {
         options: &'b OcrOptions,
     ) -> super::OcrFuture<'a> {
         Box::pin(async move {
-            self.run_with(image_data, width, height, options.tiling)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            self.run_with(
+                image_data,
+                width,
+                height,
+                options.tiling,
+                options.hires.as_deref(),
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }
@@ -1157,7 +1793,13 @@ impl OcrEngine for LazyEngine {
             let engine = shared_engine()
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             engine
-                .run_with(image_data, width, height, options.tiling)
+                .run_with(
+                    image_data,
+                    width,
+                    height,
+                    options.tiling,
+                    options.hires.as_deref(),
+                )
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
