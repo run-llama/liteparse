@@ -75,6 +75,11 @@ const SIDEWAYS_RETRY_MIN_BOXES: usize = 4;
 const SIDEWAYS_RETRY_MAX_LONG_SHARE: f32 = 0.45;
 /// How much better the turned page's sample must read than the upright page did.
 const SIDEWAYS_RETRY_MARGIN: f32 = 0.15;
+/// A page whose upright detection finds at most this many long lines is also tried a quarter
+/// turn round: a detector that leaves sideways text out altogether (OCRia-nano-1 v1.5.0 finds no
+/// box on a page scanned on its side, issue #771) gives the box-shape and confidence tests above
+/// nothing to judge. The turn's first detection pass must still find far more long lines.
+const SIDEWAYS_SPARSE_MAX_LONG: usize = 5;
 
 /// Mean confidence of a page's reads, weighted by characters.
 fn read_conf(reads: &[rec::Read]) -> f32 {
@@ -686,16 +691,28 @@ impl OcriaEngine {
         };
         // Dense small print on its side can merge into a few wide blobs that pass for lines,
         // so the box shapes above never suggest a turn; the read then comes out as garbage
-        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°.
+        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°, OR
+        // the detector found next to no lines at all.
         let router_sideways = orient_share[1] + orient_share[3] > 0.55;
         let low_conf_sideways = boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
             && read_conf(&reads) < SIDEWAYS_RETRY_MAX_CONF
             && (page::long_lines(&boxes) as f32)
                 <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
-        if self.opts.orient && !tile && !sideways && (router_sideways || low_conf_sideways) {
+        let sparse = page::long_lines(&boxes) <= SIDEWAYS_SPARSE_MAX_LONG;
+        if self.opts.orient
+            && !tile
+            && !sideways
+            && (router_sideways || low_conf_sideways || sparse)
+        {
             let t = img0.rot90(1);
-            let coarse = self.det.detect_coarse(&t)?;
-            if router_sideways || page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
+            // a garbled read is reason enough to compare the two turns; a page that found next to
+            // no lines first needs the turn to find far more (a blank page or a short form
+            // doesn't). Not a line count for the garbled read: a table's cells are short boxes
+            // either way, and v1.5.0 finds few long lines in a turned one (issue #771).
+            if router_sideways
+                || low_conf_sideways
+                || page::long_lines(&self.det.detect_coarse(&t)?) > 2 * page::long_lines(&boxes) + 5
+            {
                 let tboxes = self.det.detect(&t)?;
                 let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
                 let margin = if router_sideways {
