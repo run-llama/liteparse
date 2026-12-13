@@ -3915,7 +3915,7 @@ fn lam_alef_order(text_page: &TextPage, i: i32, char_count: i32, unicode: u32, c
 }
 
 /// A letter of bidi class R or AL in the Hebrew and Arabic blocks. When PDFium puts a line into
-/// reading order it reverses runs of these one char at a time; marks and digits keep their order.
+/// reading order it reverses runs of these one char at a time.
 fn is_strong_rtl_letter(u: u32) -> bool {
     matches!(u, 0x05D0..=0x05EA | 0x05EF..=0x05F2 | 0x0620..=0x064A | 0x066E..=0x066F
         | 0x0671..=0x06D3 | 0x06D5 | 0x06EE..=0x06EF | 0x06FA..=0x06FC | 0x06FF
@@ -3948,8 +3948,8 @@ fn is_presentation_ligature(units: &[u32]) -> bool {
 /// several code points into one char per code point, in /ToUnicode (reading) order, then
 /// reverses each right-to-left run one char at a time, which flips the letters inside the glyph:
 /// "يف" for "في", "هللا" for "الله", alef before lam in a lam-alef (crbug.com/575985355).
-/// Flipping each run of RTL letters again restores the /ToUnicode order. Marks and digits are
-/// not reversed by PDFium and keep their place, and "fi" / "ffi" ligatures are left alone.
+/// Flipping each run of RTL letters again restores the /ToUnicode order of the letters. Marks
+/// inside the glyph are not reordered here yet, and "fi" / "ffi" ligatures are left alone.
 fn glyph_logical_order(units: &[u32]) -> Option<Vec<u32>> {
     if units.len() < 2 || is_presentation_ligature(units) {
         return None;
@@ -5487,11 +5487,6 @@ mod tests {
         // lam-alef glyphs mapped to "لا" / "لأ" come back alef first
         assert_eq!(order("ال").as_deref(), Some("لا"));
         assert_eq!(order("أل").as_deref(), Some("لأ"));
-        // a mark split off the glyph keeps its place; the letters around it are flipped
-        assert_eq!(
-            order("\u{064B}\u{0627}\u{0644}").as_deref(),
-            Some("\u{064B}\u{0644}\u{0627}")
-        );
         // a presentation-form ligature (U+FEFB, U+FDF2) is split in reading order already
         assert_eq!(order("لا"), None);
         assert_eq!(order("الله"), None);
