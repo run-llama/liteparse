@@ -4,9 +4,9 @@
 
 pub const OCRIA_NANO: &str = "ocria-nano";
 /// The ocria-nano release this build of lit installs.
-pub const OCRIA_NANO_VERSION: &str = "1.5.0";
+pub const OCRIA_NANO_VERSION: &str = "1.5.1";
 /// Where released model files are fetched from (`<base>/<file>`).
-pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.0";
+pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.1";
 
 pub struct PinnedFile {
     pub name: &'static str,
@@ -56,6 +56,11 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
         sha256: "369272ef08815c473f99c54f7835ccb9efe3c30f44ae0ee140cd30cf04bfd266",
     },
     PinnedFile {
+        name: "rec_cjk.u8.onnx",
+        size: 5549085,
+        sha256: "562afe15244a2ec8d82f09b892d3b876acc332b240893cf2790282a7345eeec8",
+    },
+    PinnedFile {
         name: "rec_cjk.charset.json",
         size: 43274,
         sha256: "0e48eca81c1c0afa5a3e081fdf5fcbdc669e746e7e0a7f264e85ac76c496035b",
@@ -71,6 +76,11 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
         sha256: "672586fdadcd5666887eafa9b58809644ec2e6d966884b3fcb16f2dfe6ed1637",
     },
     PinnedFile {
+        name: "rec_rtl.u8.onnx",
+        size: 4725018,
+        sha256: "4f92a254ee7bdfc51adbcd91daa0b0275cc19fb6cb9014da154d646b182f1629",
+    },
+    PinnedFile {
         name: "rec_rtl.charset.json",
         size: 1876,
         sha256: "8ad9b8f6c1bdc17b42a2351948e84a73c487f5bed7f783bc5e8474efad126a80",
@@ -84,6 +94,11 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
         name: "rec_world.onnx",
         size: 11045186,
         sha256: "48ecf28f1643f8a606e9fb15a523ef5480bc69d552a6fff70062262286ad588a",
+    },
+    PinnedFile {
+        name: "rec_world.u8.onnx",
+        size: 11045186,
+        sha256: "c997093d4b5102b11bf0f3974fcff649496c65677436ad1ead321af7c3b82f9e",
     },
     PinnedFile {
         name: "rec_world.charset.json",
