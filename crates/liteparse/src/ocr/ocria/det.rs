@@ -1,7 +1,7 @@
 //! Text-line detector: a segmentation map from the ONNX model, then connected components
 //! expanded to line quads (`lpocr_rec.Detector`).
 
-use super::img::{Img, box_points, components4, min_area_rect, resize_area};
+use super::img::{Img, box_points, components4, min_area_rect, otsu, resize_area};
 use super::pool::SessionPool;
 use super::{OcriaError, Quad};
 
@@ -304,7 +304,7 @@ impl Detector {
             boxes.push(order_quad(&quad));
         }
         if self.merge > 0.0 {
-            boxes = merge_collinear(&boxes, self.merge);
+            boxes = merge_collinear(&boxes, self.merge, |a, b| separator_between(img, a, b));
         }
         sort_reading(&mut boxes);
         let faint = match self.faint {
@@ -599,11 +599,81 @@ pub fn order_quad(q: &Quad) -> Quad {
     [q[tl], q[tr], q[br], q[bl]]
 }
 
+/// Widest gap, in line heights, that [`merge_collinear`] closes over a digit separator. Wide
+/// fixed-pitch print (line printers, typewriters) gives a comma a whole character cell, so the
+/// digits on either side of it lie farther apart than the words of a normal line.
+const SEPARATOR_GAP: f32 = 1.5;
+
+/// Whether the gap between `a` and its right neighbour `b` holds a decimal or thousands separator:
+/// one small mark in the lower half of the line, about midway between the glyphs on either side.
+/// A full stop that ends `a` hugs its last glyph instead, and a column gap is blank.
+pub(super) fn separator_between(img: &Img, a: &Quad, b: &Quad) -> bool {
+    // the facing edges give the line's band at the gap, also on a slightly tilted line
+    let (top, bottom) = ((a[1][1] + b[0][1]) / 2.0, (a[2][1] + b[3][1]) / 2.0);
+    let (x0, x1) = ((a[1][0] + a[2][0]) / 2.0, (b[0][0] + b[3][0]) / 2.0);
+    let h = bottom - top;
+    if h < 6.0 || x1 <= x0 {
+        return false;
+    }
+    // reach a line height into both boxes for the glyphs beside the gap
+    let at = |v: f32, max: usize| v.clamp(0.0, max as f32) as usize;
+    let (xa, xb) = (at(x0 - h, img.w), at(x1 + h, img.w));
+    let (ya, yb) = (at(top, img.h), at(bottom, img.h));
+    if xb <= xa || yb <= ya {
+        return false;
+    }
+    let gray = img.crop_rect(xa, ya, xb, yb).mean_gray();
+    let (lo, hi) = gray
+        .data
+        .iter()
+        .fold((255u8, 0u8), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    if hi - lo < 60 {
+        return false;
+    }
+    let thr = otsu(gray.data.iter().copied());
+    // columns with ink between two heights of the band
+    let ink = |from: f32, to: f32| -> Vec<bool> {
+        let row = |f: f32| (f * gray.h as f32) as usize;
+        (0..gray.w)
+            .map(|x| (row(from)..row(to)).any(|y| gray.data[y * gray.w + x] <= thr))
+            .collect()
+    };
+    // glyphs reach the upper half of the line, a separator doesn't; the top edge is left out, as
+    // the tail of a comma in the line above can reach it
+    let (upper, lower) = (ink(0.15, 0.5), ink(0.5, 1.0));
+    let mid = ((x0 + x1) / 2.0) as usize - xa;
+    let (Some(left), Some(right)) = (
+        (0..mid).rev().find(|&x| upper[x]),
+        (mid..gray.w).find(|&x| upper[x]),
+    ) else {
+        return false;
+    };
+    // the feet of the glyphs may reach into the gap: the mark lies between two blank columns
+    let blank = |x: &usize| !lower[*x];
+    let (Some(from), Some(to)) = (
+        (left + 1..right).find(blank),
+        (left + 1..right).rev().find(blank),
+    ) else {
+        return false;
+    };
+    let mark: Vec<usize> = (from..to).filter(|&x| lower[x]).collect();
+    let (Some(&m0), Some(&m1)) = (mark.first(), mark.last()) else {
+        return false;
+    };
+    let (before, after) = ((m0 - left) as f32, (right - m1) as f32);
+    m1 - m0 + 1 == mark.len() && mark.len() as f32 <= 0.5 * h && (before - after).abs() <= 0.5 * h
+}
+
 /// Join near-horizontal line quads that continue one another (`lpocr_rec._merge_collinear`):
 /// each box links to its nearest qualifying right neighbour when that neighbour's nearest left
 /// neighbour is the same box, and each chain becomes the rectangle spanning it along its
-/// longest member's axis.
-pub fn merge_collinear(boxes: &[Quad], gap: f32) -> Vec<Quad> {
+/// longest member's axis. A gap wider than `gap` line heights, up to [`SEPARATOR_GAP`], still
+/// links when `separator` finds a digit separator in it.
+pub fn merge_collinear(
+    boxes: &[Quad],
+    gap: f32,
+    separator: impl Fn(&Quad, &Quad) -> bool,
+) -> Vec<Quad> {
     const MAX_TILT: f32 = 0.35;
     const MAX_PERP: f32 = 0.35;
     const MIN_H_RATIO: f32 = 0.6;
@@ -655,8 +725,9 @@ pub fn merge_collinear(boxes: &[Quad], gap: f32) -> Vec<Quad> {
                     && hgt[a].min(hgt[b]) / hgt[a].max(hgt[b]) >= MIN_H_RATIO
                     && (u[a][0] * u[b][0] + u[a][1] * u[b][1]).abs() >= cos_min
                     && perp <= MAX_PERP * hm
-                    && g <= gap * hm
-                    && g >= -0.5 * len[a].min(len[b]);
+                    && g >= -0.5 * len[a].min(len[b])
+                    && (g <= gap * hm
+                        || (g <= SEPARATOR_GAP * hm && separator(&boxes[a], &boxes[b])));
                 if ok {
                     if g < best.0 {
                         best = (g, b as isize);
@@ -860,6 +931,54 @@ mod tests {
 
     fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Quad {
         [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    }
+
+    /// A white 100 x 24 image with the given black rectangles (x0, y0, x1, y1).
+    fn ink(rects: &[(usize, usize, usize, usize)]) -> Img {
+        let mut img = Img {
+            w: 100,
+            h: 24,
+            ch: 3,
+            data: vec![255; 100 * 24 * 3],
+        };
+        for &(x0, y0, x1, y1) in rects {
+            for y in y0..y1 {
+                img.data[(y * 100 + x0) * 3..(y * 100 + x1) * 3].fill(0);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn merge_collinear_joins_digits_over_a_separator() {
+        // "580" and "05" in boxes 20 px tall, 16 px apart: over the plain merge gap (0.6)
+        let (a, b) = (rect(0.0, 2.0, 40.0, 22.0), rect(56.0, 2.0, 98.0, 22.0));
+        let (left, right) = ((4, 5, 38, 18), (58, 5, 96, 18));
+        let joined = |marks: &[(usize, usize, usize, usize)]| {
+            let img = ink(&[&[left, right], marks].concat());
+            merge_collinear(&[a, b], 0.6, |a, b| separator_between(&img, a, b)).len() == 1
+        };
+        assert!(joined(&[(46, 15, 50, 21)]), "a comma between the digits");
+        assert!(!joined(&[]), "a blank column gap");
+        assert!(
+            !joined(&[(39, 15, 42, 18)]),
+            "a full stop ending the left box"
+        );
+        assert!(!joined(&[(46, 0, 48, 24)]), "a column rule");
+        assert!(!joined(&[(46, 10, 52, 12)]), "a dash");
+        assert!(
+            !joined(&[(43, 15, 45, 18), (51, 15, 53, 18)]),
+            "a dot leader"
+        );
+    }
+
+    #[test]
+    fn merge_collinear_keeps_columns_apart_past_the_separator_gap() {
+        // a lone speck in the middle of a gap two line heights wide
+        let img = ink(&[(4, 5, 28, 18), (72, 5, 96, 18), (48, 15, 52, 21)]);
+        let boxes = [rect(0.0, 2.0, 30.0, 22.0), rect(70.0, 2.0, 98.0, 22.0)];
+        let out = merge_collinear(&boxes, 0.6, |a, b| separator_between(&img, a, b));
+        assert_eq!(out.len(), 2);
     }
 
     #[test]
