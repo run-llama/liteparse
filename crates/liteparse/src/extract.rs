@@ -676,6 +676,20 @@ fn assign_links(items: &mut [TextItem], links: &[PdfLink]) {
     const MULTILINE_DROP_FACTOR: f32 = 1.8;
     for link in links {
         let r = &link.rect;
+        // Styled output renders an item's weight pieces, so each takes the link it sits in.
+        for piece in items.iter_mut().flat_map(|it| it.style_pieces.iter_mut()) {
+            let cx = piece.x + piece.width / 2.0;
+            let cy = piece.y + piece.height / 2.0;
+            if piece.link.is_none()
+                && cx >= r.left
+                && cx <= r.right
+                && cy >= r.top
+                && cy <= r.bottom
+                && (r.bottom - r.top) <= MULTILINE_DROP_FACTOR * piece.height
+            {
+                piece.link = Some(link.uri.clone());
+            }
+        }
         let covered: Vec<usize> = items
             .iter()
             .enumerate()
@@ -937,7 +951,16 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
     // 3. Materialize `style_pieces` for items with mixed per-word strike/underline
     for (idx, item) in items.iter_mut().enumerate() {
         let wf = &word_flags[idx];
-        if wf.is_empty() || !item.style_pieces.is_empty() {
+        if !item.style_pieces.is_empty() {
+            // Weight pieces: split each further where its words' decorations change.
+            let pieces = std::mem::take(&mut item.style_pieces);
+            for piece in pieces {
+                item.style_pieces
+                    .extend(decorate_weight_piece(piece, &item.words, wf, item));
+            }
+            continue;
+        }
+        if wf.is_empty() {
             continue;
         }
         let first = wf[0];
@@ -980,6 +1003,63 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
         item.underline = false;
         item.style_pieces = pieces;
     }
+}
+
+/// A weight piece with the strike / underline of the item's words inside it, split where they
+/// change. A piece whose words reach past its edges (a weight switch inside a word) takes its
+/// words' majority instead.
+fn decorate_weight_piece(
+    mut piece: TextItem,
+    words: &[WordBox],
+    flags: &[(bool, bool)],
+    item: &TextItem,
+) -> Vec<TextItem> {
+    let (x0, x1) = (piece.x, piece.x + piece.width);
+    let inside: Vec<(&WordBox, (bool, bool))> = words
+        .iter()
+        .zip(flags.iter().copied())
+        .filter(|(w, _)| (x0..=x1).contains(&(w.x + w.width * 0.5)))
+        .collect();
+    let Some(&(_, first)) = inside.first() else {
+        piece.strike = item.strike;
+        piece.underline = item.underline;
+        return vec![piece];
+    };
+    let whole = inside
+        .iter()
+        .all(|(w, _)| w.x >= x0 - 0.5 && w.x + w.width <= x1 + 0.5)
+        && inside
+            .iter()
+            .map(|(w, _)| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            == piece.text;
+    if !whole || inside.iter().all(|&(_, f)| f == first) {
+        let n = inside.len();
+        piece.strike = inside.iter().filter(|(_, f)| f.0).count() * 2 > n;
+        piece.underline = inside.iter().filter(|(_, f)| f.1).count() * 2 > n;
+        return vec![piece];
+    }
+    let mut out: Vec<TextItem> = Vec::new();
+    for group in inside.chunk_by(|a, b| a.1 == b.1) {
+        let text = group
+            .iter()
+            .map(|(w, _)| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let left = group.iter().map(|(w, _)| w.x).fold(f32::INFINITY, f32::min);
+        let right = group
+            .iter()
+            .map(|(w, _)| w.x + w.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut sub = piece.clone();
+        sub.text = text;
+        sub.x = left;
+        sub.width = (right - left).max(0.0);
+        (sub.strike, sub.underline) = group[0].1;
+        out.push(sub);
+    }
+    out
 }
 
 /// Mark text items whose vertical *middle* band is crossed by a thin horizontal
@@ -2628,9 +2708,9 @@ fn extract_page_text_items_pass(
             // text it follows. A declared size change alone is no script: producers draw the same
             // visible text with different size / matrix pairs ("290-300." after a reference's
             // "Nat. Energy 2018, 3,"), and splitting those let projection misplace the piece.
-            let size_break = split_scripts
-                && seg.font_height.is_some_and(|sh| {
-                    let m = obj_meta.meta_for(&ch, cv.text_object());
+            let (size_break, weight_switch) = if split_scripts {
+                let m = obj_meta.meta_for(&ch, cv.text_object());
+                let size_break = seg.font_height.is_some_and(|sh| {
                     let fh = if m.font_size > 0.0 {
                         m.scale_y.map(|sy| m.font_size * sy)
                     } else {
@@ -2646,6 +2726,30 @@ fn extract_page_text_items_pass(
                             sh > 0.0 && fh > 0.0 && (fh < sh * 0.78 || sh < fh * 0.78)
                         })
                 });
+                // A switch between bold and regular type keeps the run whole, so every
+                // consumer sees the same item; styled output renders its pieces.
+                let (name, weight, flags) = seg.run_font();
+                let weight_switch = (name != m.font_name.as_deref()
+                    || weight != m.font_weight
+                    || flags != m.font_flags)
+                    && crate::projection::font_is_bold(name, weight, flags)
+                        != crate::projection::font_is_bold(
+                            m.font_name.as_deref(),
+                            m.font_weight,
+                            m.font_flags,
+                        );
+                (size_break, weight_switch.then_some(m))
+            } else {
+                (false, None)
+            };
+            seg.pending_weight_run = weight_switch.map(|m| WeightRun {
+                start: 0,
+                left: vp_loose.left,
+                prev_right: 0.0,
+                font_name: m.font_name.clone(),
+                font_weight: m.font_weight,
+                font_flags: m.font_flags,
+            });
             if !y_overlap || line_changed || gap >= MAX_INLINE_GAP || dot_leader_break || size_break
             {
                 // A break for the size step alone into smaller type: the run keeps its host's band.
@@ -4707,6 +4811,21 @@ struct SegmentBuilder {
     // The last run that took a host band: (top, bottom, right edge), so a later small-type
     // segment continuing it ("LC" "50" ... "(mg/L)", other cells drawn in between) takes it too.
     last_script: Option<(f32, f32, f32)>,
+    // Runs after a switch between bold and regular type (the first run is the segment's own
+    // font), and the run the next pushed char opens. `flush` turns them into `style_pieces`.
+    weight_runs: Vec<WeightRun>,
+    pending_weight_run: Option<WeightRun>,
+}
+
+/// A run of one weight inside a segment: its byte start in `text`, its frame-space left edge, the
+/// right edge of the run before it, and its font.
+struct WeightRun {
+    start: usize,
+    left: f32,
+    prev_right: f32,
+    font_name: Option<String>,
+    font_weight: Option<i32>,
+    font_flags: Option<i32>,
 }
 
 impl SegmentBuilder {
@@ -4762,7 +4881,66 @@ impl SegmentBuilder {
             rtl_spans: Vec::new(),
             host_band: None,
             last_script: None,
+            weight_runs: Vec::new(),
+            pending_weight_run: None,
         }
+    }
+
+    /// The font of the run the segment is currently in.
+    fn run_font(&self) -> (Option<&str>, Option<i32>, Option<i32>) {
+        match self.weight_runs.last() {
+            Some(r) => (r.font_name.as_deref(), r.font_weight, r.font_flags),
+            None => (self.font_name.as_deref(), self.font_weight, self.font_flags),
+        }
+    }
+
+    /// Split the item into `style_pieces` at its weight runs. Upright left-to-right runs only:
+    /// the pieces are placed by x.
+    fn weight_pieces(&self, item: &TextItem) -> Vec<TextItem> {
+        if self.weight_runs.is_empty()
+            || self.frame != RunFrame::Viewport
+            || self.dir_rtl == Some(true)
+            || !self.rtl_spans.is_empty()
+        {
+            return Vec::new();
+        }
+        let first = WeightRun {
+            start: 0,
+            left: self.vp_left,
+            prev_right: 0.0,
+            font_name: self.font_name.clone(),
+            font_weight: self.font_weight,
+            font_flags: self.font_flags,
+        };
+        let runs: Vec<&WeightRun> = std::iter::once(&first).chain(&self.weight_runs).collect();
+        let mut pieces = Vec::with_capacity(runs.len());
+        for (i, run) in runs.iter().enumerate() {
+            let end = runs.get(i + 1).map_or(self.text.len(), |r| r.start);
+            let Some(text) = self.text.get(run.start..end).map(str::trim) else {
+                return Vec::new();
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let right = runs.get(i + 1).map_or(self.vp_right, |r| r.prev_right);
+            let mut piece = item.clone();
+            piece.text = text.to_string();
+            piece.x = run.left;
+            piece.width = (right - run.left).max(0.0);
+            piece.font_name = run.font_name.clone();
+            piece.font_weight = run.font_weight;
+            piece.font_flags = run.font_flags;
+            piece.words = Vec::new();
+            piece.char_codes = Vec::new();
+            pieces.push(piece);
+        }
+        let bold = |p: &TextItem| {
+            crate::projection::font_is_bold(p.font_name.as_deref(), p.font_weight, p.font_flags)
+        };
+        if pieces.len() < 2 || pieces.iter().all(|p| bold(p) == bold(&pieces[0])) {
+            return Vec::new();
+        }
+        pieces
     }
 
     /// Extend the currently-open word with a character's loose box, opening a
@@ -5048,6 +5226,11 @@ impl SegmentBuilder {
             self.char_count += 1;
             return;
         }
+        if let Some(mut run) = self.pending_weight_run.take() {
+            run.start = self.text.len();
+            run.prev_right = self.last_char_loose_right;
+            self.weight_runs.push(run);
+        }
         self.text.push(c);
         if crate::bidi::is_rtl_char(c) {
             self.rtl_spans
@@ -5314,7 +5497,7 @@ impl SegmentBuilder {
                 }
             }
 
-            items.push(TextItem {
+            let mut item = TextItem {
                 text: trimmed.to_string(),
                 x: bbox.left,
                 y: bbox.top,
@@ -5358,7 +5541,9 @@ impl SegmentBuilder {
                 script_geom,
                 math: false,
                 words: std::mem::take(&mut self.words),
-            });
+            };
+            item.style_pieces = self.weight_pieces(&item);
+            items.push(item);
         }
 
         let mut reversed_items = std::mem::take(&mut self.reversed_items);
