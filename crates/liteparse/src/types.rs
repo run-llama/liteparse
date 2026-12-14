@@ -270,6 +270,7 @@ pub struct Page {
     /// coords (visible content extent). `None` for empty pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_bounds: Option<Rect>,
+    #[serde(with = "styled_items")]
     pub text_items: Vec<TextItem>,
     /// Vector graphics on the page, distilled from PDFium path objects.
     /// Not part of the public JSON/text outputs — consumed by the markdown
@@ -488,6 +489,7 @@ pub struct ParsedPage {
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub markdown: String,
+    #[serde(with = "styled_items")]
     pub text_items: Vec<TextItem>,
     /// Per-line structural metadata used by the markdown emitter. Not part of
     /// the public JSON/text outputs.
@@ -760,7 +762,7 @@ impl GraphicPrimitive {
     }
 }
 
-mod projected_spans {
+mod styled_items {
     use super::TextItem;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -835,7 +837,7 @@ pub struct ProjectedLine {
     pub all_italic: bool,
     pub all_mono: bool,
     pub all_strike: bool,
-    #[serde(with = "projected_spans")]
+    #[serde(with = "styled_items")]
     pub spans: Vec<TextItem>,
     /// Index of each span's source item in the page's `text_items`, aligned
     /// with `spans`. Anything that reorders or extends `spans` must do the
