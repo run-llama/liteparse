@@ -52,6 +52,7 @@ export interface LiteParseNativeConfig {
   keepHeadersFooters?: boolean;
   tableModel?: string;
   keepClippedText?: boolean;
+  normalizePunctuation?: boolean;
   extractAnnotations?: boolean;
   extractFormFields?: boolean;
   extractStructureTree?: boolean;
@@ -290,6 +291,7 @@ export interface NativeExtractedImage {
 export interface NativeParseResult {
   totalPages: number;
   pages: NativeParsedPage[];
+  outline: Array<{ level: number; title: string; pageIndex: number; yPdf?: number }>;
   pageErrors: Array<{ pageNum: number; message: string }>;
   text: string;
   images: NativeExtractedImage[];

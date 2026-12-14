@@ -1479,7 +1479,7 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
         cells = merged;
     }
     let nc = cells.len();
-    let cb: Vec<[f64; 4]> = cells
+    let mut cb: Vec<[f64; 4]> = cells
         .iter()
         .map(|g| {
             let mut b = [
@@ -1527,13 +1527,33 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
     } else {
         (vec![vec![0]], vec![vec![0]])
     };
-    let mean_of = |g: &Vec<usize>, f: &dyn Fn(usize) -> f64| {
-        g.iter().map(|&k| f(k)).sum::<f64>() / g.len() as f64
-    };
+    // a row or column sorts by the cells it holds alone: a cell spanning several (a full-width
+    // group label) sits in each, and its centre would pull an otherwise empty column's place
+    // (an "Annotazioni" column, empty below its header, sorted before "Importo", issue #757)
     let ycen = |k: usize| (cb[k][1] + cb[k][3]) / 2.0;
     let xcen = |k: usize| (cb[k][0] + cb[k][2]) / 2.0;
-    rows.sort_by(|a, b| mean_of(a, &ycen).partial_cmp(&mean_of(b, &ycen)).unwrap());
-    cols.sort_by(|a, b| mean_of(a, &xcen).partial_cmp(&mean_of(b, &xcen)).unwrap());
+    let sort_by_place = |groups: &mut Vec<Vec<usize>>, f: &dyn Fn(usize) -> f64| {
+        let mut n_in = vec![0usize; nc];
+        for &c in groups.iter().flatten() {
+            n_in[c] += 1;
+        }
+        let place: Vec<f64> = groups
+            .iter()
+            .map(|g| {
+                let own: Vec<usize> = g.iter().copied().filter(|&c| n_in[c] == 1).collect();
+                let g = if own.is_empty() { g } else { &own };
+                g.iter().map(|&k| f(k)).sum::<f64>() / g.len() as f64
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by(|&a, &b| place[a].partial_cmp(&place[b]).unwrap());
+        *groups = order
+            .into_iter()
+            .map(|k| std::mem::take(&mut groups[k]))
+            .collect();
+    };
+    sort_by_place(&mut rows, &ycen);
+    sort_by_place(&mut cols, &xcen);
     let mut r_in = vec![Vec::new(); nc];
     let mut c_in = vec![Vec::new(); nc];
     for (k, g) in rows.iter().enumerate() {
@@ -1546,6 +1566,10 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
             c_in[c].push(k);
         }
     }
+    split_row_stacks(
+        units, idx, l, &mut cells, &mut cb, &mut rows, &mut r_in, &mut c_in,
+    );
+    let nc = cells.len();
     let n_rows0 = rows.len();
     let n_cols0 = cols.len();
     let mut placed: Vec<GridCell> = Vec::new();
@@ -1630,6 +1654,114 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
         head_rows,
         n_rows,
         n_cols,
+    }
+}
+
+/// Split a cell the model read as one wrapped cell when each of its lines sits on its own row: a
+/// row-label column with no rules between rows ("Emilia-Romagna" / "Friuli-Venezia Giulia",
+/// issue #692) can score as one cell, which then spans the two value rows. A wrapped cell's next
+/// line has no row of its own; here every line lines up with cells in other columns, so each line
+/// is the label of that row. Each row must also fill the next column (a group label's sub-rows
+/// don't), and a phrase broken across lines or header lines stay whole.
+#[allow(clippy::too_many_arguments)]
+fn split_row_stacks(
+    units: &[DUnit],
+    idx: &[usize],
+    l: &Logits,
+    cells: &mut Vec<Vec<usize>>,
+    cb: &mut Vec<[f64; 4]>,
+    rows: &mut [Vec<usize>],
+    r_in: &mut Vec<Vec<usize>>,
+    c_in: &mut Vec<Vec<usize>>,
+) {
+    let ub = |i: usize| units[idx[i]].bx;
+    for c in 0..cells.len() {
+        let n = r_in[c].len();
+        if n < 2 || cells[c].len() != n || cells[c].iter().any(|&i| l.node(idx[i], 1) > 0.0) {
+            continue;
+        }
+        // every spanned row has its own cell in the next column: a group label over its sub-rows
+        // ("Demographic" / "Information" beside "Age (mean (SD))" / "") leaves a gap there
+        let next = c_in[c].iter().max().map_or(0, |&q| q + 1);
+        if !r_in[c].iter().all(|&r| {
+            rows[r]
+                .iter()
+                .any(|&o| o != c && r_in[o].len() == 1 && c_in[o].contains(&next))
+        }) {
+            continue;
+        }
+        // each spanned row's centre, from its one-row cells in other columns
+        let centres: Option<Vec<f64>> = r_in[c]
+            .iter()
+            .map(|&r| {
+                let ys: Vec<f64> = rows[r]
+                    .iter()
+                    .filter(|&&o| o != c && r_in[o].len() == 1)
+                    .filter(|&&o| c_in[o].iter().all(|q| !c_in[c].contains(q)))
+                    .map(|&o| (cb[o][1] + cb[o][3]) / 2.0)
+                    .collect();
+                (!ys.is_empty()).then(|| ys.iter().sum::<f64>() / ys.len() as f64)
+            })
+            .collect();
+        let Some(centres) = centres else { continue };
+        // every line on a different row, close to that row's centre
+        let mut line_row = Vec::with_capacity(n);
+        for &i in &cells[c] {
+            let b = ub(i);
+            let (y, h) = ((b[1] + b[3]) / 2.0, b[3] - b[1]);
+            let k = (0..n)
+                .min_by(|&a, &b| {
+                    (centres[a] - y)
+                        .abs()
+                        .partial_cmp(&(centres[b] - y).abs())
+                        .unwrap()
+                })
+                .unwrap();
+            if (centres[k] - y).abs() > 0.35 * h || line_row.contains(&k) {
+                break;
+            }
+            line_row.push(k);
+        }
+        if line_row.len() != n {
+            continue;
+        }
+        // a phrase or list broken across the lines ("rs2228099," / "rs4379678", "Annual" /
+        // "household", "...implementation;" / "Electoral rules") is one cell spanning the rows,
+        // however its lines fall
+        let mut by_y = cells[c].clone();
+        by_y.sort_by(|&a, &b| ub(a)[1].partial_cmp(&ub(b)[1]).unwrap());
+        if by_y.windows(2).any(|w| {
+            let above = &units[idx[w[0]]].text;
+            above.trim_end().ends_with(';') || continues(above, &units[idx[w[1]]].text)
+        }) {
+            continue;
+        }
+        let group = std::mem::take(&mut cells[c]);
+        for (j, (&i, &k)) in group.iter().zip(&line_row).enumerate() {
+            let r = r_in[c][k];
+            let t = if j == 0 {
+                cells[c] = vec![i];
+                c
+            } else {
+                cells.push(vec![i]);
+                cb.push([0.0; 4]);
+                r_in.push(Vec::new());
+                c_in.push(c_in[c].clone());
+                cells.len() - 1
+            };
+            cb[t] = ub(i);
+            if t != c {
+                rows[r].push(t);
+                r_in[t] = vec![r];
+            } else {
+                for &rr in &r_in[c] {
+                    if rr != r {
+                        rows[rr].retain(|&o| o != c);
+                    }
+                }
+            }
+        }
+        r_in[c] = vec![r_in[c][line_row[0]]];
     }
 }
 
@@ -2250,5 +2382,154 @@ mod tests {
         let (mut head, mut n) = (vec![0], 2);
         fold_header_wraps(&mut tail, &mut head, &mut n);
         assert_eq!(n, 2);
+    }
+
+    /// Units `(text, row, col, y0)`; pair logits: same row / same column by the given slots,
+    /// and same cell (weakly, as the model scores it) for the listed unit pairs.
+    fn grid_of(us: &[(&str, usize, usize, f64)], same_cell: &[(usize, usize)]) -> Grid {
+        let n = us.len();
+        let units: Vec<DUnit> = us
+            .iter()
+            .map(|&(t, _, c, y)| DUnit {
+                bx: [10.0 + 100.0 * c as f64, y, 50.0 + 100.0 * c as f64, y + 5.7],
+                text: t.to_string(),
+                h: 5.7 / 1.4,
+            })
+            .collect();
+        // a unit read into one cell with another shares that unit's row too
+        let rows_of = |i: usize| -> Vec<usize> {
+            let mut r = vec![us[i].1];
+            for &(a, b) in same_cell {
+                if a == i || b == i {
+                    r.push(us[a + b - i].1);
+                }
+            }
+            r
+        };
+        let mut pair = vec![-4.0f32; 4 * n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let row = rows_of(i).iter().any(|r| rows_of(j).contains(r));
+                let cell = i == j || same_cell.contains(&(i.min(j), i.max(j)));
+                pair[(n + i) * n + j] = if row { 4.0 } else { -4.0 };
+                pair[(2 * n + i) * n + j] = if us[i].2 == us[j].2 { 4.0 } else { -4.0 };
+                pair[(3 * n + i) * n + j] = if cell { 0.5 } else { -4.0 };
+            }
+        }
+        let l = Logits {
+            n,
+            node: vec![-1.0; n * 2],
+            pair,
+            cls: Vec::new(),
+            n_cls: 0,
+            n_pair: 4,
+            order: Vec::new(),
+            x: Vec::new(),
+        };
+        let idx: Vec<usize> = (0..n).collect();
+        decode_grid(&units, &idx, &l, &DecodeOptions::default())
+    }
+
+    #[test]
+    fn spanning_cell_leaves_column_order_alone() {
+        // issue #757: a group label read into the first column and an otherwise empty last one
+        // pulled that column's mean centre left of the middle column's
+        let us: [(&str, [f64; 4]); 7] = [
+            ("A", [10.0, 0.0, 50.0, 5.7]),
+            ("B", [110.0, 0.0, 150.0, 5.7]),
+            ("C", [160.0, 0.0, 200.0, 5.7]),
+            ("Group", [10.0, 10.0, 70.0, 15.7]),
+            ("a1", [10.0, 20.0, 50.0, 25.7]),
+            ("b1", [110.0, 20.0, 150.0, 25.7]),
+            ("a2", [10.0, 30.0, 50.0, 35.7]),
+        ];
+        let col = [0, 1, 2, 9, 0, 1, 0];
+        let n = us.len();
+        let units: Vec<DUnit> = us
+            .iter()
+            .map(|&(t, bx)| DUnit {
+                bx,
+                text: t.to_string(),
+                h: 5.7 / 1.4,
+            })
+            .collect();
+        let mut pair = vec![-4.0f32; 4 * n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let row = (us[i].1[1] - us[j].1[1]).abs() < 1.0;
+                // "Group" reads as in the first column and the last
+                let span = |a: usize, b: usize| col[a] == 9 && (col[b] == 0 || col[b] == 2);
+                let same_col = col[i] == col[j] || span(i, j) || span(j, i);
+                pair[(n + i) * n + j] = if row { 4.0 } else { -4.0 };
+                pair[(2 * n + i) * n + j] = if same_col { 8.0 } else { -4.0 };
+                pair[(3 * n + i) * n + j] = if i == j { 0.5 } else { -4.0 };
+            }
+        }
+        let l = Logits {
+            n,
+            node: vec![-1.0; n * 2],
+            pair,
+            cls: Vec::new(),
+            n_cls: 0,
+            n_pair: 4,
+            order: Vec::new(),
+            x: Vec::new(),
+        };
+        let idx: Vec<usize> = (0..n).collect();
+        let g = decode_grid(&units, &idx, &l, &DecodeOptions::default());
+        let col_of = |t: &str| g.cells.iter().find(|x| x.text == t).map(|x| x.c0);
+        assert_eq!(g.n_cols, 3);
+        assert_eq!(col_of("A"), Some(0));
+        assert_eq!(col_of("B"), Some(1));
+        assert_eq!(col_of("C"), Some(2));
+        assert_eq!(col_of("b1"), Some(1));
+    }
+
+    #[test]
+    fn row_labels_read_as_one_cell_split_onto_their_rows() {
+        // issue #692: "Emilia-Romagna" / "Friuli-Venezia Giulia" scored as one cell
+        let g = grid_of(
+            &[
+                ("Campania", 0, 0, 296.0),
+                ("30.343", 0, 1, 296.0),
+                ("Emilia-Romagna", 1, 0, 302.9),
+                ("44.937", 1, 1, 302.9),
+                ("Friuli-Venezia Giulia", 2, 0, 309.8),
+                ("13.642", 2, 1, 309.8),
+            ],
+            &[(2, 4)],
+        );
+        let at = |r: usize, c: usize| {
+            g.cells
+                .iter()
+                .find(|x| x.r0 == r && x.c0 == c)
+                .map(|x| (x.text.as_str(), x.r1))
+        };
+        assert_eq!(g.n_rows, 3);
+        assert_eq!(at(1, 0), Some(("Emilia-Romagna", 1)));
+        assert_eq!(at(2, 0), Some(("Friuli-Venezia Giulia", 2)));
+        assert_eq!(at(2, 1), Some(("13.642", 2)));
+    }
+
+    #[test]
+    fn wrapped_label_stays_one_cell() {
+        // the second line has no value of its own: a wrap, not a row
+        let g = grid_of(
+            &[
+                ("Campania", 0, 0, 296.0),
+                ("30.343", 0, 1, 296.0),
+                ("Trentino-Alto", 1, 0, 302.9),
+                ("11.440", 1, 1, 302.9),
+                ("Adige", 1, 0, 309.8),
+                ("Umbria", 2, 0, 316.7),
+                ("9.785", 2, 1, 316.7),
+            ],
+            &[(2, 4)],
+        );
+        assert!(
+            g.cells
+                .iter()
+                .any(|c| c.c0 == 0 && c.text == "Trentino-Alto Adige")
+        );
     }
 }

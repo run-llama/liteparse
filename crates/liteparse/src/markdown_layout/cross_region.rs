@@ -53,6 +53,11 @@ const CR_PROSE_VFILL: f32 = 0.55;
 /// characters: table cells ("1,644,143", "Rooms Occupied") stay under it, a narrow newsletter
 /// column's lines ("based on generations of") run 20 and more.
 const CR_PROSE_LEAF_MIN_CHARS: f32 = 16.0;
+/// ...and is made of words. A leaf with digits on every line, and this fraction or more of
+/// its letters and digits digits, is a column of codes or values ("CHUJP 347u8,4 O845AP",
+/// "8.33 ± 0.24Å") however long its cells run. Prose, address and name-card leaves stay
+/// under 0.2; a contact card's "Email:" line keeps it prose despite the phone numbers.
+const CR_CODE_LEAF_MIN_DIGIT_FRAC: f32 = 0.3;
 /// A prose side is dominated by single-cell lines: when this fraction or more
 /// of a side's lines split into ≥2 cells, it's a sliced table half (row
 /// fragments with internal column gaps), not flowing text.
@@ -74,13 +79,21 @@ const CR_TWO_COL_MIN_ROWS: usize = 3;
 /// this multiple of line height of the previous label line's bottom.
 const CR_LABEL_WRAP_GAP_FACTOR: f32 = 1.5;
 
-/// A validated cross-region merge: replace `lines[start..end]` with `merged`
-/// (all sharing one synthetic region path) and hand `runs` (indices local to
-/// `merged`) to the region classifier so the table emission is guaranteed.
+/// Band retry: a line with this many words (tokens more letters than digits)
+/// inside the band is a sentence, not a row of labels and cells.
+const CR_BAND_MAX_LINE_WORDS: usize = 10;
+
+/// A validated cross-region merge: replace `lines[start..end]` with `before`,
+/// `merged` (all sharing one synthetic region path) and `after`, and hand
+/// `runs` (indices local to `merged`) to the region classifier so the table
+/// emission is guaranteed. `before` and `after` are lines of a tall side above
+/// and below the table band (see `band_trim`), kept in their own regions.
 pub(super) struct CrossRegionMerge {
     pub(super) start: usize,
     pub(super) end: usize,
+    pub(super) before: Vec<ProjectedLine>,
     pub(super) merged: Vec<ProjectedLine>,
+    pub(super) after: Vec<ProjectedLine>,
     pub(super) runs: Vec<TableRun>,
 }
 
@@ -179,6 +192,26 @@ fn side_prose_metrics(side: &[&ProjectedLine], side_x0: f32, side_x1: f32) -> (f
     (med_width / side_width, sum_h / (y1 - y0).max(1.0))
 }
 
+/// A leaf of codes or values: digits on every line and a large share of digits overall.
+fn is_code_leaf(lines: &[&ProjectedLine]) -> bool {
+    if !lines
+        .iter()
+        .all(|l| l.text.chars().any(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let (mut digits, mut alnum) = (0usize, 0usize);
+    for c in lines.iter().flat_map(|l| l.text.chars()) {
+        if c.is_alphanumeric() {
+            alnum += 1;
+            if c.is_ascii_digit() {
+                digits += 1;
+            }
+        }
+    }
+    digits as f32 >= CR_CODE_LEAF_MIN_DIGIT_FRAC * alnum as f32
+}
+
 fn side_looks_like_prose(side: &[&ProjectedLine], side_x0: f32, side_x1: f32) -> bool {
     if side.len() < CR_PROSE_MIN_LINES {
         return false;
@@ -209,6 +242,70 @@ impl<'a> Cluster<'a> {
 
 /// Cluster the set's lines into baseline rows: lines whose y-centers fall
 /// within `tol` of the cluster seed share a row.
+/// A pair's lines split by the y-band of its shorter side: the tall side's
+/// lines above the band, the lines in it (both sides), and the tall side's
+/// lines below it.
+struct BandTrim<'a> {
+    before: Vec<&'a ProjectedLine>,
+    band: Vec<(&'a ProjectedLine, bool)>,
+    after: Vec<&'a ProjectedLine>,
+}
+
+/// When one side runs well above or below the other (a page-body leaf beside
+/// a short column of amounts), only the band the shorter side spans can be a
+/// table. `None` when the tall side has no lines outside that band.
+fn band_trim<'a>(
+    set: &[(&'a ProjectedLine, bool)],
+    left: &[&ProjectedLine],
+    right: &[&ProjectedLine],
+    tol: f32,
+) -> Option<BandTrim<'a>> {
+    let extent = |side: &[&ProjectedLine]| {
+        side.iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(y0, y1), l| {
+                (y0.min(l.bbox.y), y1.max(l.bbox.y + l.bbox.height))
+            })
+    };
+    let ((ly0, ly1), (ry0, ry1)) = (extent(left), extent(right));
+    let (short, tall_is_left) = if ly1 - ly0 > ry1 - ry0 {
+        ((ry0, ry1), true)
+    } else {
+        ((ly0, ly1), false)
+    };
+    let (lo, hi) = (short.0 - tol, short.1 + tol);
+    let mut trim = BandTrim {
+        before: Vec::new(),
+        band: Vec::new(),
+        after: Vec::new(),
+    };
+    for &(l, is_left) in set {
+        let mid = l.bbox.y + l.bbox.height * 0.5;
+        if is_left == tall_is_left && mid < lo {
+            trim.before.push(l);
+        } else if is_left == tall_is_left && mid > hi {
+            trim.after.push(l);
+        } else {
+            // A table band holds row labels and cells: a sentence on either
+            // side is a footnote or body text set beside a table, which the
+            // band must not fuse into the table's rows.
+            let words = l
+                .text
+                .split_whitespace()
+                .filter(|w| {
+                    let letters = w.chars().filter(|c| c.is_alphabetic()).count();
+                    letters > w.chars().filter(char::is_ascii_digit).count()
+                })
+                .count();
+            let sentence = words >= CR_BAND_MAX_LINE_WORDS;
+            if sentence {
+                return None;
+            }
+            trim.band.push((l, is_left));
+        }
+    }
+    (!trim.before.is_empty() || !trim.after.is_empty()).then_some(trim)
+}
+
 fn cluster_rows<'a>(set: &[(&'a ProjectedLine, bool)], tol: f32) -> Vec<Cluster<'a>> {
     let mut sorted: Vec<&(&ProjectedLine, bool)> = set.iter().collect();
     sorted.sort_by(|a, b| {
@@ -670,7 +767,7 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             // A side made of several leaves (two columns left of a third) is judged leaf by
             // leaf as well: lumped together its lines fill only part of the side's width. A
             // leaf holding one table column fills its own width too, so a prose leaf must also
-            // run to sentence-length lines.
+            // run to sentence-length lines of words, not codes.
             let leaf_is_prose = || {
                 set_leaves.len() > 2
                     && set_leaves.iter().any(|&k| {
@@ -682,6 +779,7 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
                                 .collect(),
                         );
                         chars >= CR_PROSE_LEAF_MIN_CHARS
+                            && !is_code_leaf(&ls)
                             && side_looks_like_prose(&ls, leaf.x0, leaf.x1)
                     })
             };
@@ -721,27 +819,67 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             let merged: Vec<ProjectedLine> =
                 clusters.iter().map(|c| fuse_cluster(c, &path)).collect();
 
-            let runs = validate_via_detectors(&merged)
-                .or_else(|| try_two_col_direct(&clusters, merged.len(), tol));
-            let Some(runs) = runs else {
-                if debug {
-                    eprintln!(
-                        "[cross-region] reject cut@{cut_x:.1}: fused zone failed table validation"
-                    );
+            let validate = |clusters: &[Cluster], merged: &[ProjectedLine]| {
+                validate_via_detectors(merged)
+                    .or_else(|| try_two_col_direct(clusters, merged.len(), tol))
+            };
+            let (before, merged, after, runs) = match validate(&clusters, &merged) {
+                Some(runs) => (Vec::new(), merged, Vec::new(), runs),
+                None => {
+                    // The fused zone may be mostly one tall side's lines above
+                    // and below the band the other side's slice holds (a body
+                    // leaf beside a column of amounts). Retry on that band.
+                    let Some(trim) = band_trim(&set, &left_lines, &right_lines, tol) else {
+                        if debug {
+                            eprintln!(
+                                "[cross-region] reject cut@{cut_x:.1}: fused zone failed table validation"
+                            );
+                        }
+                        continue;
+                    };
+                    if debug {
+                        for (l, is_left) in &trim.band {
+                            let side = if *is_left { "L" } else { "R" };
+                            eprintln!("[cross-region] band {side} {:.60}", l.text);
+                        }
+                    }
+                    let clusters = cluster_rows(&trim.band, tol);
+                    let aligned = clusters
+                        .iter()
+                        .filter(|c| !c.left.is_empty() && !c.right.is_empty())
+                        .count();
+                    let merged: Vec<ProjectedLine> =
+                        clusters.iter().map(|c| fuse_cluster(c, &path)).collect();
+                    let runs = (aligned >= CR_MIN_ALIGNED_ROWS)
+                        .then(|| validate(&clusters, &merged))
+                        .flatten();
+                    let Some(runs) = runs else {
+                        if debug {
+                            eprintln!(
+                                "[cross-region] reject cut@{cut_x:.1}: fused zone and its band failed table validation"
+                            );
+                        }
+                        continue;
+                    };
+                    let owned = |ls: Vec<&ProjectedLine>| ls.into_iter().cloned().collect();
+                    (owned(trim.before), merged, owned(trim.after), runs)
                 }
-                continue;
             };
             if debug {
                 eprintln!(
-                    "[cross-region] MERGE cut@{cut_x:.1}: lines [{lo},{hi}) -> {} fused rows, {} run(s)",
+                    "[cross-region] MERGE cut@{cut_x:.1}: lines [{lo},{hi}) -> {} + {} fused rows + {}, {} run(s)",
+                    before.len(),
                     merged.len(),
+                    after.len(),
                     runs.len()
                 );
             }
             return Some(CrossRegionMerge {
                 start: lo,
                 end: hi,
+                before,
                 merged,
+                after,
                 runs,
             });
         }
@@ -800,6 +938,92 @@ mod tests {
         assert!(m.merged[0].text.contains("MANILA"));
         assert!(m.merged[0].text.contains("2454"));
         assert!(m.merged[0].text.contains("6125"));
+    }
+
+    /// A body leaf runs the height of the page beside a short leaf of prices
+    /// and amounts set against its item and total rows: the table is the band
+    /// the amounts span, and the body lines above and below it stay out of the
+    /// fused rows.
+    #[test]
+    fn amounts_beside_a_tall_body_leaf_fuse_within_their_band() {
+        let body = |text: &str, y: f32| at_region(line_with_spans(&[(text, 50.0)], y, 10.0), &[0]);
+        let amounts =
+            |cells: &[(&str, f32)], y: f32| at_region(line_with_spans(cells, y, 10.0), &[1]);
+        let mut lines = vec![
+            body("Invoice to Contoso Trading", 100.0),
+            body("Industrieweg 40", 114.0),
+            body("2700 AB Zoetermeer", 128.0),
+            body("Qty Unit", 200.0),
+            body("3 pcs", 216.0),
+            body("Net amount", 232.0),
+            body("VAT 21%", 248.0),
+            body("Total to pay", 264.0),
+            body("Please pay to NL00 BANK", 300.0),
+            body("Payment terms: Net 30 days", 314.0),
+        ];
+        lines.extend([
+            amounts(&[("Unit price", 380.0), ("Amount", 450.0)], 200.0),
+            amounts(&[("100,00", 390.0), ("300,00", 450.0)], 216.0),
+            amounts(&[("300,00 EUR", 420.0)], 232.0),
+            amounts(&[("63,00 EUR", 425.0)], 248.0),
+            amounts(&[("363,00 EUR", 420.0)], 264.0),
+        ]);
+        let m = find_cross_region_table_merge(&lines).expect("should merge");
+        assert_eq!((m.start, m.end), (0, 15));
+        let texts = |ls: &[ProjectedLine]| ls.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&m.before), texts(&lines[0..3]));
+        assert_eq!(texts(&m.after), texts(&lines[8..10]));
+        assert_eq!(m.merged.len(), 5);
+        assert!(m.merged[4].text.contains("Total to pay"));
+        assert!(m.merged[4].text.contains("363,00 EUR"));
+    }
+
+    #[test]
+    fn band_retry_leaves_sentences_beside_a_table_alone() {
+        let body = |text: &str, y: f32| at_region(line_with_spans(&[(text, 50.0)], y, 10.0), &[0]);
+        let values =
+            |cells: &[(&str, f32)], y: f32| at_region(line_with_spans(cells, y, 10.0), &[1]);
+        // Enough body above and below that only the band retry could fuse it.
+        let mut lines: Vec<ProjectedLine> = ["Energy", "Scope 1 and 2", "Water", "Waste"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| body(t, 100.0 + i as f32 * 16.0))
+            .collect();
+        for (i, note) in [
+            "1 Information is collected and reported to CDP annually for every site we run",
+            "2 Data assumptions and calculations are consistent with the Greenhouse Gas Protocol",
+            "3 Energy consumption is in megawatt hours and is revised from prior disclosures",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(body(note, 200.0 + i as f32 * 16.0));
+        }
+        for (i, t) in [
+            "Energy breakdown by source",
+            "Electricity",
+            "Natural gas",
+            "Diesel",
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(body(t, 300.0 + i as f32 * 16.0));
+        }
+        for (i, (year, a, b)) in [
+            ("FY24", "0.2", "11.8"),
+            ("CY23", "0.2", "11.4"),
+            ("CY22", "0.2", "10.9"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            lines.push(values(
+                &[(year, 480.0), (a, 520.0), (b, 560.0)],
+                200.0 + i as f32 * 16.0,
+            ));
+        }
+        assert!(find_cross_region_table_merge(&lines).is_none());
     }
 
     fn interleaved_three_column_table(wide_top_prose: bool) -> Vec<ProjectedLine> {
@@ -1013,6 +1237,42 @@ mod tests {
         assert!(header[1].text.contains("Year Two"));
         assert!(header[2].text.is_empty());
         assert!(header[3].text.contains("Total"));
+    }
+
+    /// A purchase-order description column ("CHUJP 347u8,4 O845AP") runs to sentence length
+    /// and fills its leaf, but its cells are codes: it must not veto the row merge (#701).
+    #[test]
+    fn long_code_column_does_not_read_as_prose() {
+        let columns = [
+            (40.0, ["17", "63", "20", "53"]),
+            (
+                120.0,
+                [
+                    "CHUJP 347u8,4 O845AP",
+                    "YGJHH 372d5,5 Q061AC",
+                    "CJECU 785e9,0 E801DQ",
+                    "DHAUF 836z8,0 B194AV",
+                ],
+            ),
+            (
+                270.0,
+                ["23241,3528", "08081,3017", "52230,9958", "28377,5207"],
+            ),
+            (350.0, ["13120,09", "19679,58", "54327,16", "48533,82"]),
+        ];
+        let mut lines = Vec::new();
+        for (column, (x, body)) in columns.iter().enumerate() {
+            for (row, text) in body.iter().enumerate() {
+                lines.push(at_region(
+                    line_with_spans(&[(text, *x)], 100.0 + row as f32 * 15.0, 8.0),
+                    &[column as u16, 0],
+                ));
+            }
+        }
+        let m = find_cross_region_table_merge(&lines).expect("code column should not veto");
+        assert!(m.merged[0].text.contains("17"));
+        assert!(m.merged[0].text.contains("CHUJP 347u8,4 O845AP"));
+        assert!(m.merged[0].text.contains("13120,09"));
     }
 
     #[test]

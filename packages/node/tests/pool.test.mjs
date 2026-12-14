@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { readFileSync, writeFileSync, mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 
 import { LiteParse, ParseTimeoutError } from "../dist/lib.js";
 
@@ -38,6 +39,81 @@ function poolWithHangingWorkers(options) {
   }
 }
 
+/** A minimal one-page PDF with a single line of text. */
+function onePagePdf() {
+  const content = "BT /F1 12 Tf 72 720 Td (pool) Tj ET";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " +
+      "/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = objects.map((body, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+    return offset;
+  });
+  const xref = offsets.map((off) => `${String(off).padStart(10, "0")} 00000 n \n`).join("");
+  const xrefOffset = pdf.length;
+  pdf +=
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${xref}` +
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, "latin1");
+}
+
+for (const { name, args, stdin = false, inline = false } of [
+  { name: "module stdin", args: ["--input-type=module"], stdin: true },
+  { name: "CommonJS stdin", args: ["--input-type=commonjs"], stdin: true },
+  { name: "module eval", args: ["--input-type=module", "--eval"] },
+  { name: "separate input type", args: ["--input-type", "module", "-e"] },
+  { name: "CommonJS print/eval", args: ["--input-type=commonjs", "-pe"] },
+  { name: "inline eval", args: ["--input-type=module"], inline: true },
+  { name: "ordinary eval", args: ["-e"] },
+  { name: "ordinary print", args: ["-p"] },
+]) {
+  test(`pool starts and parses from ${name}`, () => {
+    const code = `
+      if (process.env.LITEPARSE_TEST_EVAL_GUARD === "1") {
+        throw new Error("parent eval source ran in a worker");
+      }
+      process.env.LITEPARSE_TEST_EVAL_GUARD = "1";
+      (async () => {
+        const { LiteParse } = await import(${JSON.stringify(new URL("../dist/lib.js", import.meta.url).href)});
+        const originalArgs = JSON.stringify(process.execArgv);
+        const parser = new LiteParse({ quiet: true, ocrEnabled: false, poolSize: 1 });
+        try {
+          await parser.warmUp();
+          const result = await parser.parse(
+            Buffer.from(${JSON.stringify(onePagePdf().toString("base64"))}, "base64"),
+          );
+          console.log("POOL_RESULT=" + JSON.stringify({
+            pages: result.pages.length,
+            argsUnchanged: originalArgs === JSON.stringify(process.execArgv),
+          }));
+        } finally {
+          parser.close();
+        }
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    const child = spawnSync(
+      process.execPath,
+      [...args, ...(stdin ? [] : [inline ? `--eval=${code}` : code])],
+      {
+        input: stdin ? code : undefined,
+        encoding: "utf8",
+        timeout: 10_000,
+        env: { ...process.env, LITEPARSE_TEST_EVAL_GUARD: "" },
+      },
+    );
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.match(child.stdout, /POOL_RESULT=\{"pages":1,"argsUnchanged":true\}/);
+  });
+}
+
 test("pool matches in-process results", { skip: !existsSync(SAMPLE_PDF) }, async () => {
   const inproc = new LiteParse(CFG);
   const expected = await inproc.parse(SAMPLE_PDF);
@@ -55,6 +131,34 @@ test("pool matches in-process results", { skip: !existsSync(SAMPLE_PDF) }, async
 
 test("parseTimeoutMs requires poolSize", () => {
   assert.throws(() => new LiteParse({ parseTimeoutMs: 5000 }), /poolSize/);
+});
+
+for (const timeout of [
+  Infinity,
+  2_147_483_648,
+  Number.MAX_SAFE_INTEGER,
+  Number.MAX_VALUE,
+]) {
+  test(`parseTimeoutMs rejects a deadline outside the timer range: ${timeout}`, () => {
+    let parser;
+    try {
+      assert.throws(() => {
+        parser = new LiteParse({ ...CFG, poolSize: 1, parseTimeoutMs: timeout });
+      }, /parseTimeoutMs/);
+    } finally {
+      parser?.close();
+    }
+  });
+}
+
+test("parseTimeoutMs accepts the maximum supported timer delay", { skip: !existsSync(SAMPLE_PDF) }, async () => {
+  const parser = new LiteParse({ ...CFG, poolSize: 1, parseTimeoutMs: 2_147_483_647 });
+  try {
+    const result = await parser.parse(SAMPLE_PDF);
+    assert.ok(result.pages.length > 0);
+  } finally {
+    parser.close();
+  }
 });
 
 test("timeout kills worker and pool recovers", { skip: !existsSync(SAMPLE_PDF) }, async () => {

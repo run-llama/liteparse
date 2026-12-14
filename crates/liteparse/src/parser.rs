@@ -28,6 +28,28 @@ use pdfium::Library;
 #[cfg(target_arch = "wasm32")]
 pub type OcrPageCallback<'a> = dyn Fn(&ParsedPage) -> Result<(), LiteParseError> + 'a;
 
+/// Projection signal collection for a parse with OCR previews, on from `start` until dropped.
+/// Collection is per thread: a parse that fails mid-OCR would otherwise leave it on, and the
+/// next parse would read its stale signals.
+#[cfg(target_arch = "wasm32")]
+struct PreviewSignals;
+
+#[cfg(target_arch = "wasm32")]
+impl PreviewSignals {
+    fn start() -> Self {
+        crate::projection::collect_signals(true);
+        PreviewSignals
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for PreviewSignals {
+    fn drop(&mut self) {
+        crate::projection::collect_signals(false);
+        crate::projection::take_signals();
+    }
+}
+
 /// Result of parsing a document.
 pub struct ParseResult {
     /// Total number of pages in the source document, before `target_pages` or
@@ -348,6 +370,7 @@ impl LiteParse {
                 extract_structure_tree: self.config.extract_structure_tree,
                 split_scripts: self.style_runs(),
                 keep_clipped_text: self.config.keep_clipped_text,
+                preserve_punctuation: !self.config.normalize_punctuation,
             },
         }
     }
@@ -538,6 +561,7 @@ impl LiteParse {
                     output: stages::ExtractionOutputOptions {
                         continue_on_page_error: self.config.continue_on_page_error,
                         keep_clipped_text: self.config.keep_clipped_text,
+                        preserve_punctuation: !self.config.normalize_punctuation,
                         ..Default::default()
                     },
                 },
@@ -805,10 +829,13 @@ impl LiteParse {
             // With OCR on, the table inputs' page renders (nearly all of their cost) are made
             // inside the OCR loop instead, overlapping recognition, from the document each round
             // reopens. A reopened document renders the same only when extraction flattened
-            // nothing. The units still come from this document: PDFium reports slightly
-            // different character boxes on a page extraction has run on.
-            let defer_table_inputs =
-                table_net.is_some() && ocr_engine.is_some() && !extracted.flattened_form_widgets;
+            // nothing and turned no page upright (a reopen keeps neither). The units still come
+            // from this document: PDFium reports slightly different character boxes on a page
+            // extraction has run on.
+            let defer_table_inputs = table_net.is_some()
+                && ocr_engine.is_some()
+                && !extracted.flattened_form_widgets
+                && extracted.pages.iter().all(|p| p.auto_upright_turns == 0);
             let stages::ExtractedPages {
                 pages,
                 page_errors,
@@ -892,6 +919,12 @@ impl LiteParse {
         let mut pages = pages;
         #[cfg(target_arch = "wasm32")]
         let mut projected_previews = std::collections::HashMap::new();
+        // OCR previews project their pages during the OCR loop and the final result reuses
+        // those projections, so the layout model's projection signals must be recorded from
+        // here on (collection only records). Without them an OCR page gets no layout model.
+        #[cfg(target_arch = "wasm32")]
+        let _preview_signals =
+            (on_ocr_page.is_some() && !table_inputs.is_empty()).then(PreviewSignals::start);
         let t1 = web_time::Instant::now();
 
         if let Some(engine) = ocr_engine {
@@ -948,11 +981,14 @@ impl LiteParse {
                             );
                             let mut preview = vec![raw];
                             stages::apply_content_filters(&mut preview, &self.content_filters());
+                            // the page is moved out of `pages` here, so mark its layout input
+                            // now rather than with the other pages after OCR
+                            stages::mark_ocr_layout_inputs(&preview, &mut table_inputs);
                             let preview = self.project(preview).pop().expect("one projected page");
                             // Final pages are rotated back after layout; give the
                             // callback the same output frame without touching the
                             // stored (still upright) preview.
-                            if preview.ocr_deskew.is_some() {
+                            if preview.ocr_deskew.is_some() || preview.auto_upright_turns != 0 {
                                 let mut shown = [preview.clone()];
                                 stages::rotate_back_ocr_deskew(&mut shown);
                                 callback(&shown[0])?;
@@ -1506,9 +1542,53 @@ mod tests {
     use super::*;
     use crate::types::{Page, TextItem};
 
+    /// The skewed invoice scan of issue #719, replayed from its OCR detections:
+    /// deskewed, the amounts line up with their labels and nothing crosses the
+    /// gap left of them, which must not split them off as a column.
+    #[test]
+    fn skewed_invoice_keeps_amounts_in_their_tables() {
+        use crate::ocr_merge::{PageOcrOutcome, merge_ocr_results};
+
+        let mut page = page_with_text_metadata();
+        page.text_items.clear();
+        (page.page_width, page.page_height) = (595.68, 841.92);
+        let mut pages = vec![page];
+        let outcome = PageOcrOutcome {
+            page_number: 1,
+            dpi: 150.0,
+            has_native_text: false,
+            image_rects: Vec::new(),
+            replace_native: false,
+            results: serde_json::from_str(include_str!(
+                "../tests/fixtures/skewed_invoice_ocr.json"
+            ))
+            .unwrap(),
+            error: None,
+        };
+        merge_ocr_results(&mut pages, vec![outcome], false, true).unwrap();
+        assert!(pages[0].ocr_deskew.is_some());
+        let parser = LiteParse::new(LiteParseConfig {
+            output_format: crate::config::OutputFormat::Markdown,
+            ..Default::default()
+        });
+        let md = parser.parse_from_pages(pages, vec![]).pages[0]
+            .markdown
+            .clone();
+        for row in [
+            "| Pos | Our item code | Description | Qty Unit | Unit price | Amount |",
+            "| 10 | NW-DESK-120 | Office desk 120x80, flat packed | 3 pcs | 100,00 | 300,00 |",
+            "| Net amount | 300,00 EUR |",
+            "| VAT 21% | 63,00 EUR |",
+            "| Total to pay | 363,00 EUR |",
+        ] {
+            assert!(md.contains(row), "missing {row:?} in\n{md}");
+        }
+    }
+
     fn page_with_text_metadata() -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,
@@ -1892,6 +1972,7 @@ mod tests {
             structure_tree: None,
             blocks: None,
             ocr_deskew: None,
+            auto_upright_turns: 0,
         }];
         let mut full_text = pages[0].markdown.clone();
         let images = vec![

@@ -255,6 +255,8 @@ impl OcrTaskPool {
             dpi: raster.dpi,
             request_fields: raster.request_fields.clone(),
             tiling: self.tiling,
+            // masked as `mask_native_text` does (a replaced OCR layer is no text to keep)
+            native_text: raster.has_native_text && !raster.replace_native,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1960,6 +1962,7 @@ fn upright_rotated_scan(page: &mut Page) {
     if q != 2 {
         (page.page_width, page.page_height) = (h, w);
     }
+    page.auto_upright_turns = q as u8;
 }
 
 /// 0, 90, 180 or 270 for an item rotation in degrees.
@@ -3359,6 +3362,7 @@ mod tests {
         fn page(items: Vec<TextItem>) -> Page {
             Page {
                 ocr_deskew: None,
+                auto_upright_turns: 0,
                 page_number: 1,
                 page_label: None,
                 page_width: 612.0,
@@ -3699,6 +3703,7 @@ mod tests {
     fn make_blank_page(page_number: usize) -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number,
             page_label: None,
             page_width: 100.0,
@@ -4286,6 +4291,7 @@ mod tests {
     fn make_native_text_page(page_number: usize) -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number,
             page_label: None,
             page_width: 100.0,
@@ -4316,6 +4322,7 @@ mod tests {
     fn make_low_coverage_text_page(page_number: usize) -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number,
             page_label: None,
             page_width: 100.0,
