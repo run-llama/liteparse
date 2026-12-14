@@ -81,6 +81,10 @@ pub struct OcrOptions {
     /// Read large pages of dense small text in overlapping tiles (see
     /// `LiteParseConfig::ocr_tiling`). Only ocria-nano tiles; the other engines ignore it.
     pub tiling: bool,
+    /// The page has native text the merge keeps, blanked out of the image: OCR only reads
+    /// what the text layer doesn't cover. ocria-nano then skips the sideways checks meant for
+    /// scans whose detection came back empty; the other engines ignore it.
+    pub native_text: bool,
 }
 
 /// On native targets, `OcrEngine` and its returned futures must be `Send` so
@@ -194,6 +198,7 @@ mod tests {
             dpi: 150.0,
             request_fields: Default::default(),
             tiling: false,
+            native_text: false,
         };
         let r = engine.recognize(&[], 1, 1, &opts).await.unwrap();
         assert_eq!(r.len(), 1);

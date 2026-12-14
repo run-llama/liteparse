@@ -28,6 +28,28 @@ use pdfium::Library;
 #[cfg(target_arch = "wasm32")]
 pub type OcrPageCallback<'a> = dyn Fn(&ParsedPage) -> Result<(), LiteParseError> + 'a;
 
+/// Projection signal collection for a parse with OCR previews, on from `start` until dropped.
+/// Collection is per thread: a parse that fails mid-OCR would otherwise leave it on, and the
+/// next parse would read its stale signals.
+#[cfg(target_arch = "wasm32")]
+struct PreviewSignals;
+
+#[cfg(target_arch = "wasm32")]
+impl PreviewSignals {
+    fn start() -> Self {
+        crate::projection::collect_signals(true);
+        PreviewSignals
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for PreviewSignals {
+    fn drop(&mut self) {
+        crate::projection::collect_signals(false);
+        crate::projection::take_signals();
+    }
+}
+
 /// Result of parsing a document.
 pub struct ParseResult {
     /// Total number of pages in the source document, before `target_pages` or
@@ -806,10 +828,13 @@ impl LiteParse {
             // With OCR on, the table inputs' page renders (nearly all of their cost) are made
             // inside the OCR loop instead, overlapping recognition, from the document each round
             // reopens. A reopened document renders the same only when extraction flattened
-            // nothing. The units still come from this document: PDFium reports slightly
-            // different character boxes on a page extraction has run on.
-            let defer_table_inputs =
-                table_net.is_some() && ocr_engine.is_some() && !extracted.flattened_form_widgets;
+            // nothing and turned no page upright (a reopen keeps neither). The units still come
+            // from this document: PDFium reports slightly different character boxes on a page
+            // extraction has run on.
+            let defer_table_inputs = table_net.is_some()
+                && ocr_engine.is_some()
+                && !extracted.flattened_form_widgets
+                && extracted.pages.iter().all(|p| p.auto_upright_turns == 0);
             let stages::ExtractedPages {
                 pages,
                 page_errors,
@@ -893,6 +918,12 @@ impl LiteParse {
         let mut pages = pages;
         #[cfg(target_arch = "wasm32")]
         let mut projected_previews = std::collections::HashMap::new();
+        // OCR previews project their pages during the OCR loop and the final result reuses
+        // those projections, so the layout model's projection signals must be recorded from
+        // here on (collection only records). Without them an OCR page gets no layout model.
+        #[cfg(target_arch = "wasm32")]
+        let _preview_signals =
+            (on_ocr_page.is_some() && !table_inputs.is_empty()).then(PreviewSignals::start);
         let t1 = web_time::Instant::now();
 
         if let Some(engine) = ocr_engine {
@@ -949,6 +980,9 @@ impl LiteParse {
                             );
                             let mut preview = vec![raw];
                             stages::apply_content_filters(&mut preview, &self.content_filters());
+                            // the page is moved out of `pages` here, so mark its layout input
+                            // now rather than with the other pages after OCR
+                            stages::mark_ocr_layout_inputs(&preview, &mut table_inputs);
                             let preview = self.project(preview).pop().expect("one projected page");
                             // Final pages are rotated back after layout; give the
                             // callback the same output frame without touching the

@@ -854,9 +854,36 @@ pub struct RawRaster {
     stride: usize,
     bpp: usize,
     buf: Vec<u8>,
+    /// pixels per inch (72 points)
+    dpi: f32,
 }
 
 impl RawRaster {
+    /// A page image the caller already has (a page screenshot): `rgb` is row-major, 3 bytes per
+    /// pixel, `w` x `h`, at `dpi`. Kept in grey with the weights [`Self::grey`] gives a PDFium
+    /// render (OpenCV's RGB2GRAY weights on BGR order, as the training renders were made), so
+    /// the same page reads the same either way. `None` when `rgb` is not `w * h * 3` bytes.
+    pub fn from_rgb(w: usize, h: usize, rgb: &[u8], dpi: f32) -> Option<Self> {
+        if w == 0 || h == 0 || rgb.len() != w * h * 3 || !dpi.is_finite() || dpi <= 0.0 {
+            return None;
+        }
+        let buf = rgb
+            .chunks_exact(3)
+            .map(|p| {
+                ((4899 * p[2] as u32 + 9617 * p[1] as u32 + 1868 * p[0] as u32 + (1 << 13)) >> 14)
+                    as u8
+            })
+            .collect();
+        Some(Self {
+            w,
+            h,
+            stride: w,
+            bpp: 1,
+            buf,
+            dpi,
+        })
+    }
+
     /// The render in grey (row-major, `w * h`): OpenCV's integer RGB2GRAY weights on PDFium's
     /// BGR(x) channel order, as the training renders were made.
     fn grey(&self) -> Vec<u8> {
@@ -893,6 +920,7 @@ pub fn render_raw(page: &pdfium::Page) -> Option<RawRaster> {
         stride: bmp.stride() as usize,
         bpp: bmp.format().bytes_per_pixel()?,
         buf: bmp.buffer().to_vec(),
+        dpi: RULES_DPI,
     })
 }
 
@@ -922,10 +950,10 @@ pub fn process_raster(
             w: tw,
             h: th,
             px: resample_area(&gray, w, h, tw, th),
-            k: RULES_DPI / 72.0 * s,
+            k: raw.dpi / 72.0 * s,
         }
     });
-    let rules = with_rules.then(|| detect_rules(&gray, w, h, RULES_DPI / 72.0));
+    let rules = with_rules.then(|| detect_rules(&gray, w, h, raw.dpi / 72.0));
     (rules, img)
 }
 
@@ -1188,6 +1216,61 @@ mod raster_identity {
             stride,
             bpp,
             buf,
+            dpi: RULES_DPI,
+        }
+    }
+
+    /// The BGR(x) pixels of a 4-byte render, as RGB.
+    fn rgb_of(r: &RawRaster) -> Vec<u8> {
+        let mut out = Vec::with_capacity(r.w * r.h * 3);
+        for y in 0..r.h {
+            for p in r.buf[y * r.stride..y * r.stride + r.w * r.bpp].chunks_exact(r.bpp) {
+                out.extend_from_slice(&[p[2], p[1], p[0]]);
+            }
+        }
+        out
+    }
+
+    /// A caller's RGB image of a page reads exactly as PDFium's BGR render of it.
+    #[test]
+    fn rgb_image_reads_as_the_render() {
+        let r = raw(1275, 1650, 4, 0x0051_ED27);
+        let image = RawRaster::from_rgb(r.w, r.h, &rgb_of(&r), RULES_DPI).unwrap();
+        for (rules, img) in [(true, true), (true, false), (false, true)] {
+            assert_eq!(
+                format!("{:?}", process_raster(&image, rules, img)),
+                format!("{:?}", process_raster(&r, rules, img)),
+            );
+        }
+        assert!(RawRaster::from_rgb(r.w, r.h, &[0u8; 5], RULES_DPI).is_none());
+    }
+
+    /// Ruling lines are in page points whatever the image's resolution: the same ruled page at
+    /// half the dpi finds its rules at the same places, to within a pixel of the coarser image.
+    #[test]
+    fn rules_scale_with_the_image_dpi() {
+        let page = |dpi: f32| {
+            let (w, h) = ((8.5 * dpi) as usize, (11.0 * dpi) as usize);
+            let mut rgb = vec![255u8; w * h * 3];
+            let px = |pt: f32| (pt * dpi / 72.0) as usize;
+            for x in px(72.0)..px(540.0) {
+                for y in [px(144.0), px(288.0)] {
+                    for t in 0..(dpi / 75.0).ceil() as usize {
+                        rgb[((y + t) * w + x) * 3..((y + t) * w + x) * 3 + 3].fill(0);
+                    }
+                }
+            }
+            process_raster(&RawRaster::from_rgb(w, h, &rgb, dpi).unwrap(), true, false)
+                .0
+                .unwrap()
+        };
+        let (fine, coarse) = (page(150.0), page(75.0));
+        assert_eq!(fine.h.len(), 2);
+        assert_eq!(coarse.h.len(), 2);
+        for (a, b) in fine.h.iter().zip(&coarse.h) {
+            for k in 0..3 {
+                assert!((a[k] - b[k]).abs() <= 72.0 / 75.0 + 0.01, "{a:?} vs {b:?}");
+            }
         }
     }
 

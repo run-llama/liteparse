@@ -6,6 +6,8 @@
  * Usage: OCRIA_MODELS=<ocria-nano model dir> [EXPECT_TEXT=<substring>[|<substring>...]] [EXPECT_LAYOUT=1] node scripts/edge-compat/wasm-ocria-test.mjs [file.pdf|file.png]
  *
  * EXPECT_LAYOUT=1 fails the test unless LayoutNet loaded (it is optional, and loads silently off).
+ * OCR_PREVIEW=1 parses with an onOcrPage callback (the final result then reuses the preview
+ * pages' layout) and fails the test unless it was called.
  *
  * Requires: miniflare (npm i -D miniflare)
  * Expects:  packages/wasm/pkg/ to contain the built WASM files
@@ -64,9 +66,11 @@ export default {
         tablenet: u8("tablenet.onnx") ?? u8("tablenet.bin"), tablenetAxial: u8("tablenet_axial.bin"),
       });
       const t1 = Date.now();
-      const parser = LiteParse.withOcriaNano({ ocrEnabled: true, outputFormat: "markdown" }, ocria);
+      let previews = 0;
+      const parser = LiteParse.withOcriaNano({ ocrEnabled: true, outputFormat: "markdown",
+        ${process.env.OCR_PREVIEW ? "onOcrPage: () => { previews++; }," : ""} }, ocria);
       const result = await parser.parse(new Uint8Array(await request.arrayBuffer()));
-      return Response.json({ ok: true, layout: ocria.hasLayoutModel, pages: result.pages.length, textLength: result.text.length,
+      return Response.json({ ok: true, layout: ocria.hasLayoutModel, previews, pages: result.pages.length, textLength: result.text.length,
         loadMs: t1 - t0, parseMs: Date.now() - t1, head: result.text.slice(0, 200) });
     } catch (err) {
       return Response.json({ ok: false, error: err.message || String(err), stack: err.stack }, { status: 500 });
@@ -108,7 +112,11 @@ async function main() {
       console.error("FAIL: LayoutNet did not load");
       process.exit(1);
     }
-    console.log(`PASS: ${result.pages} pages, LayoutNet ${result.layout}, ${result.textLength} chars, models ${result.loadMs} ms, parse ${result.parseMs} ms`);
+    if (process.env.OCR_PREVIEW && result.previews === 0) {
+      console.error("FAIL: onOcrPage was never called");
+      process.exit(1);
+    }
+    console.log(`PASS: ${result.pages} pages, LayoutNet ${result.layout}, OCR previews ${result.previews}, ${result.textLength} chars, models ${result.loadMs} ms, parse ${result.parseMs} ms`);
     console.log(result.head);
   } finally {
     await mf.dispose();

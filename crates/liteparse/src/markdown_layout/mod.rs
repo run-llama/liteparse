@@ -8,6 +8,7 @@
 
 mod blocks;
 mod classify;
+pub(crate) use classify::frame_page_box;
 mod cross_region;
 mod flags;
 mod headings;

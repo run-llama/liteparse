@@ -72,6 +72,16 @@ impl PageInput {
         }
         self.raw = features::render_raw(page).map(|r| (r, with_rules, with_img));
     }
+
+    /// [`Self::attach_render`] from a page image the caller already has (see
+    /// [`features::RawRaster::from_rgb`]) instead of a PDFium render. The image must show the
+    /// whole page in the frame the units were read in.
+    pub fn attach_image(&mut self, raw: features::RawRaster, with_rules: bool, with_img: bool) {
+        if !(with_rules || with_img) {
+            return;
+        }
+        self.raw = Some((raw, with_rules, with_img));
+    }
 }
 
 /// Units and ruling lines of a page. A page without a usable text layer (under 20 characters)
@@ -101,7 +111,8 @@ pub fn page_input(page: &pdfium::Page, with_rules: bool, with_img: bool) -> Opti
 
 /// An OCR page's units and their projection signals, straight from LiteParse's projected OCR
 /// items (units.py `_lit_ocr_units`): one unit per item, box in page points, height un-padded
-/// (/1.4), leaf ids numbered in item order.
+/// (/1.4), leaf ids numbered in item order; an item bridging a column gutter is then cut there
+/// ([`units::split_ocr`]).
 fn ocr_units(
     input: &PageInput,
     sig: &crate::projection::ProjSignals,
@@ -171,6 +182,20 @@ fn ocr_units(
             leaf,
         }));
     }
+    // a detector box bridging two cells splits back into them; each piece keeps its item's signals
+    let (from, us): (Vec<usize>, Vec<units::Unit>) = units::split_ocr(us).into_iter().unzip();
+    let proj = from
+        .iter()
+        .zip(&us)
+        .map(|(&i, u)| {
+            proj[i].clone().map(|mut p| {
+                if p.feat_text.is_some() {
+                    p.feat_text = Some(faint_mask(&u.text));
+                }
+                p
+            })
+        })
+        .collect();
     (us, proj)
 }
 
