@@ -12,6 +12,9 @@ use liteparse::{LiteParse, LiteParseConfig};
 /// break, so the word stays whole. The fourth line is how InDesign marks a hyphenation
 /// point: a zero-width space inside `/Span << /ActualText (\xAD) >>`, between the two
 /// halves of the word. It stands for a soft hyphen, not a space, so the word stays whole.
+/// The fifth line is a thin space the way PMC sets one inside a token ("n = 7,505"): a
+/// zero-width space inside `/Span << /ActualText <FEFF2009> >>`. It's typographic spacing,
+/// not a word break.
 fn heading_pdf() -> Vec<u8> {
     let content = "BT /F1 1 Tf 12 0 0 12 72 700 Tm (51-8.1)Tj 2.84 0 Td ( )Tj 0.16 0 Td \
 (Savings Provisions)Tj ET\n\
@@ -19,7 +22,9 @@ BT /F1 1 Tf 12 0 0 12 72 670 Tm (51-9.1 Auth)Tj (ority)Tj ET\n\
 BT /F1 1 Tf 12 0 0 12 72 640 Tm [(Ch) -30 (apter)]TJ ET\n\
 BT /F1 1 Tf 12 0 0 12 85 640 Tm ( )Tj ET\n\
 BT /F1 1 Tf 0 TL 12 0 0 12 72 610 Tm (com)Tj /Span << /ActualText (\\255) >> BDC 2.1 0 Td \
-( )Tj EMC T* (parability)Tj ET";
+( )Tj EMC T* (parability)Tj ET\n\
+BT /F1 1 Tf 12 0 0 12 72 580 Tm (12)Tj /Span << /ActualText <FEFF2009> >> BDC 1.112 0 Td \
+( )Tj EMC 0.05 0 Td (345)Tj ET";
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -73,7 +78,8 @@ async fn lone_space_object_keeps_word_break() {
             "51-8.1 Savings Provisions",
             "51-9.1 Authority",
             "Chapter",
-            "comparability"
+            "comparability",
+            "12345"
         ]
     );
 }

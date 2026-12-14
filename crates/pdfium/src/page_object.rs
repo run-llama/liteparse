@@ -262,11 +262,13 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
     /// The `/ActualText` of the innermost marked-content section around the object that
     /// has one (`/Span << /ActualText (...) >> BDC`): the text the object stands for, which
     /// replaces what it draws. `None` when no mark carries one, or when the PDFium build
-    /// lacks the calls.
+    /// lacks the calls. Read as raw bytes and decoded as a PDF text string here, since
+    /// `FPDFPageObjMark_GetParamStringValue` reads the bytes as UTF-8 (`<feff2009>`, a thin
+    /// space, comes back as " \t").
     pub fn actual_text(&self) -> Option<String> {
         let count_marks = crate::ffi_fn!(FPDFPageObj_CountMarks)?;
         let get_mark = crate::ffi_fn!(FPDFPageObj_GetMark)?;
-        let get_string = crate::ffi_fn!(FPDFPageObjMark_GetParamStringValue)?;
+        let get_blob = crate::ffi_fn!(FPDFPageObjMark_GetParamBlobValue)?;
         // SAFETY: `handle` is a live page object; marks are read by index below its count.
         let n = unsafe { count_marks(self.handle) };
         let key = c"ActualText";
@@ -277,16 +279,16 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
             }
             let mut len: std::os::raw::c_ulong = 0;
             // SAFETY: a null buffer with length 0 only asks for the needed size in bytes.
-            if unsafe { get_string(mark, key.as_ptr(), std::ptr::null_mut(), 0, &mut len) } == 0 {
+            if unsafe { get_blob(mark, key.as_ptr(), std::ptr::null_mut(), 0, &mut len) } == 0 {
                 continue;
             }
-            let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+            let mut buf = vec![0u8; len as usize];
             // SAFETY: `buf` holds `len` bytes.
-            if unsafe { get_string(mark, key.as_ptr(), buf.as_mut_ptr(), len, &mut len) } == 0 {
+            if unsafe { get_blob(mark, key.as_ptr(), buf.as_mut_ptr(), len, &mut len) } == 0 {
                 continue;
             }
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            return Some(String::from_utf16_lossy(&buf[..end]));
+            buf.truncate(len as usize);
+            return Some(decode_pdf_text_string(&buf));
         }
         None
     }
@@ -621,5 +623,22 @@ mod tests {
         assert_eq!(&buffer[..2], &[0x00, 0xff]);
         assert_eq!(&buffer[stride..stride + 2], &[0xff, 0x00]);
         assert!(page.object(0).unwrap().image_bitmap().is_none());
+    }
+}
+
+/// A PDF text string (PDF 32000-1 7.9.2.2): UTF-16BE or UTF-8 behind a byte-order mark,
+/// PDFDocEncoding otherwise. PDFDocEncoding is read as Latin-1, which it matches outside
+/// 0x18-0x1F and 0x80-0x9F (typographic marks, none of them whitespace).
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if let Some(utf16) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = utf16
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(utf8) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(utf8).into_owned()
+    } else {
+        bytes.iter().map(|&b| b as char).collect()
     }
 }

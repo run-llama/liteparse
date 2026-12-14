@@ -1955,14 +1955,21 @@ fn tracking_line(
 /// recovery can honour it. Objects that draw nothing (an empty `()Tj`, or a `BT`…`ET` that
 /// only sets a font, which many generators emit mid-word) are not word breaks, and neither
 /// is a space marked as standing for other text: InDesign draws one at each hyphenation
-/// point inside `/Span << /ActualText (\xAD) >>` ("com-parability"), and PDFium reads that
-/// soft hyphen back as an empty string. Built only
-/// when the recovery first needs it, once per page for both extraction passes.
+/// point inside `/Span << /ActualText (\xAD) >>` ("com-parability"). Nor is a thin space
+/// (`/ActualText <feff2009>`), which PMC sets around operators ("n = 7,505", "< 0.001") where
+/// the text has none. Built only when the recovery first needs it, once per page for both
+/// extraction passes.
 struct DroppedSpaces {
     /// (y, x, content-stream index) of each such object, sorted by y.
     origins: Vec<(f32, f32, usize)>,
     /// Content-stream index of every top-level text object, by `PageObject::id`.
     order: std::collections::HashMap<usize, usize>,
+}
+
+/// Thin, hair, six-per-em and narrow no-break spaces: spacing inside a token, not a word
+/// break.
+fn is_thin_space(c: char) -> bool {
+    matches!(c, '\u{2006}' | '\u{2009}' | '\u{200A}' | '\u{202F}')
 }
 
 impl DroppedSpaces {
@@ -1983,9 +1990,9 @@ impl DroppedSpaces {
             if (b.right - b.left).abs() < 0.01
                 && (b.top - b.bottom).abs() < 0.01
                 && object.glyph_codes().is_some_and(|c| !c.is_empty())
-                && object
-                    .actual_text()
-                    .is_none_or(|t| !t.is_empty() && t.chars().all(char::is_whitespace))
+                && object.actual_text().is_none_or(|t| {
+                    !t.is_empty() && t.chars().all(|c| c.is_whitespace() && !is_thin_space(c))
+                })
             {
                 let (x, y) = vp_xform.transform_point(b.left, b.bottom);
                 origins.push((y, x, index));
@@ -2753,8 +2760,13 @@ fn extract_page_text_items_pass(
                 // A space the PDF draws as its own zero-width object (see `DroppedSpaces`):
                 // the glyph after it starts past the previous glyph, so the word break is real
                 // even when the gap is narrower than the threshold above.
+                let next_object = cv.text_object().map(|o| o as usize);
                 let drawn_space = || {
                     loose_gap > 0.0
+                        // a space object lies between two different text objects; checked
+                        // first so a gap inside one object never builds the page scan
+                        && seg.last_char_object.is_some_and(|o| Some(o) != next_object)
+                        && next_object.is_some()
                         && seg.rotation_deg.abs() < 1.0
                         && !seg.dir_is_rtl(c)
                         && baseline.is_some_and(|b| {
@@ -2764,7 +2776,7 @@ fn extract_page_text_items_pass(
                                     b,
                                     0.2 * em_vp,
                                     (seg.last_char_loose_left, vp_loose.left.min(vp_strict.left)),
-                                    (seg.last_char_object, cv.text_object().map(|o| o as usize)),
+                                    (seg.last_char_object, next_object),
                                 )
                         })
                 };
