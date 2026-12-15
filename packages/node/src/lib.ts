@@ -348,9 +348,10 @@ export interface LayoutCell {
    */
   bbox?: Rect;
   /**
-   * Merge spans, present only on `merged_table` cells (and only when > 1).
-   * A cell absorbed by a neighbour's span is absent from its row entirely,
-   * matching HTML's occupancy model.
+   * Merge spans, present only when > 1. In a `merged_table`, a cell that a
+   * neighbour's span covers is absent from its row (the HTML model). In a
+   * `table`, the covered cell stays in its row as an empty cell without a
+   * box, so each row keeps one cell per column.
    */
   colspan?: number;
   rowspan?: number;
