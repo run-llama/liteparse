@@ -417,10 +417,10 @@ pub use crate::table_model::PageInput as LayoutInput;
 /// text units, so it runs with any OCR engine, or none.
 pub use crate::table_model::net::TableNet as LayoutModel;
 
-/// Load LayoutNet weights, once per process (later calls return the first
-/// model whatever their path). A `.bin` runs on the built-in Rust kernels; a
-/// `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and otherwise falls
-/// back to the `.bin` beside it. `None` when neither loads.
+/// Load LayoutNet weights, cached per path. A `.bin` runs on the built-in Rust
+/// kernels; a `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and
+/// otherwise falls back to the `.bin` beside it. `None` when neither loads
+/// (without poisoning later calls with a valid path).
 pub fn load_layout_model(path: &std::path::Path) -> Option<&'static LayoutModel> {
     crate::table_model::load(path)
 }
