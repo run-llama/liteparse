@@ -348,6 +348,14 @@ export interface LayoutCell {
    */
   bbox?: Rect;
   /**
+   * Merge spans, present only when > 1. In a `merged_table`, a cell that a
+   * neighbour's span covers is absent from its row (the HTML model). In a
+   * `table`, the covered cell stays in its row as an empty cell without a
+   * box, so each row keeps one cell per column.
+   */
+  colspan?: number;
+  rowspan?: number;
+  /**
    * Indices into the page's `textItems` of the items the cell was read from,
    * in reading order. Empty for padding cells.
    */
@@ -362,6 +370,7 @@ export interface LayoutBlock {
     | "list_item"
     | "code"
     | "table"
+    | "merged_table"
     | "grid_fallback"
     | "rule"
     | "figure";
@@ -378,9 +387,16 @@ export interface LayoutBlock {
   lines?: string[];
   /** Best-effort language hint for `code`. */
   lang?: string;
-  /** `table` only. */
+  /** `table`: the header row, when one was detected. */
   header?: LayoutCell[];
+  /**
+   * `table`: the body rows. `merged_table`: all rows (header rows lead,
+   * counted by `headerRows`); rows are ragged — cells covered by a
+   * neighbour's span are absent.
+   */
   rows?: LayoutCell[][];
+  /** `merged_table`: how many leading rows of `rows` are header rows. */
+  headerRows?: number;
   /** `figure` only, matching the `img_{id}.{format}` Markdown target. */
   id?: string;
   format?: string;

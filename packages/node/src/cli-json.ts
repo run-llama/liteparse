@@ -221,6 +221,8 @@ function layoutCellToCliJson(cell: LayoutCell) {
           },
         }
       : {}),
+    ...(cell.colspan !== undefined ? { colspan: cell.colspan } : {}),
+    ...(cell.rowspan !== undefined ? { rowspan: cell.rowspan } : {}),
     text_item_indices: cell.textItemIndices,
   };
 }
@@ -241,6 +243,9 @@ function layoutBlockToCliJson(block: LayoutBlock) {
       : {}),
     ...(block.rows !== undefined
       ? { rows: block.rows.map((row) => row.map(layoutCellToCliJson)) }
+      : {}),
+    ...(block.headerRows !== undefined
+      ? { header_rows: block.headerRows }
       : {}),
     ...(block.id !== undefined ? { id: block.id } : {}),
     ...(block.format !== undefined ? { format: block.format } : {}),

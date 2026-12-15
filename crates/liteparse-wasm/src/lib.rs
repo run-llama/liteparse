@@ -572,6 +572,14 @@ pub struct LayoutCell {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<AnnotationRect>,
+    /// Merge spans, present only when > 1. In a `merged_table`, a cell that a
+    /// neighbour's span covers is absent from its row (the HTML model). In a
+    /// `table`, the covered cell stays in its row as an empty cell without a
+    /// box, so each row keeps one cell per column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colspan: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rowspan: Option<u16>,
     /// Indices into the page's `textItems` of the items the cell was read
     /// from, in reading order. Empty for padding cells.
     pub text_item_indices: Vec<usize>,
@@ -587,7 +595,7 @@ pub struct LayoutCell {
 #[serde(rename_all = "camelCase")]
 pub struct LayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
     pub kind: String,
     /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text
@@ -618,9 +626,14 @@ pub struct LayoutBlock {
     /// `table`: the header row, when one was detected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<Vec<LayoutCell>>,
-    /// `table`: the body rows.
+    /// `table`: the body rows. `merged_table`: all rows (header rows lead,
+    /// counted by `headerRows`); rows are ragged — cells covered by a
+    /// neighbour's span are absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<Vec<LayoutCell>>>,
+    /// `merged_table`: how many leading rows of `rows` are header rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_rows: Option<usize>,
     /// `figure`: the image's page-scoped id and encoded format, matching the
     /// `img_{id}.{format}` target the markdown renderer emits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -652,6 +665,8 @@ impl LayoutCell {
         Self {
             text: cell.text.clone(),
             bbox: cell.bbox.as_ref().map(to_annotation_rect),
+            colspan: cell.colspan,
+            rowspan: cell.rowspan,
             text_item_indices: cell.text_item_indices.clone(),
         }
     }
@@ -677,6 +692,7 @@ impl LayoutBlock {
                 .rows
                 .as_ref()
                 .map(|rows| rows.iter().map(&cells).collect()),
+            header_rows: block.header_rows,
             id: block.id.clone(),
             format: block.format.clone(),
             bbox: block.bbox.as_ref().map(to_annotation_rect),

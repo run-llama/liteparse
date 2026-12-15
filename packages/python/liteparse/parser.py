@@ -61,6 +61,8 @@ def _convert_cell(cell: Any) -> LayoutCell:
     return LayoutCell(
         text=cell.text,
         bbox=_convert_rect(cell.bbox),
+        colspan=cell.colspan,
+        rowspan=cell.rowspan,
         text_item_indices=list(cell.text_item_indices),
     )
 
@@ -86,6 +88,7 @@ def _convert_block(block: Any) -> LayoutBlock:
             if block.rows is not None
             else None
         ),
+        header_rows=block.header_rows,
         id=block.id,
         format=block.format,
         bbox=_convert_rect(block.bbox),
