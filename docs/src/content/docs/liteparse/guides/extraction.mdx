@@ -277,7 +277,7 @@ Only the fields that apply to a block's `kind` are present:
 
 | Field | Kinds | Meaning |
 |-------|-------|---------|
-| `kind` | all | `heading`, `paragraph`, `list_item`, `code`, `table`, `grid_fallback`, `rule`, `figure` |
+| `kind` | all | `heading`, `paragraph`, `list_item`, `code`, `table`, `merged_table`, `grid_fallback`, `rule`, `figure` |
 | `bbox` | all | Region occupied, in the same coordinate space as `text_items` |
 | `text_item_indices` | all | Indices into `text_items` of the items the block was read from, sorted. Empty for `figure` and for a `rule` drawn as a stroke |
 | `text` | `heading`, `paragraph`, `list_item` | Rendered text |
@@ -286,6 +286,7 @@ Only the fields that apply to a block's `kind` are present:
 | `ordered`, `marker` | `list_item` | Whether the list is ordered, and the marker as it appeared (`138.`, `iii)`, `•`) |
 | `lines`, `lang` | `code`, `grid_fallback` | Verbatim source lines, and a best-effort language hint |
 | `header`, `rows` | `table` | Cells, each with its own `text`, `bbox` and `text_item_indices` |
+| `rows`, `header_rows` | `merged_table` | All rows, header rows first. `header_rows` gives the number of header rows. A cell can have `colspan` and `rowspan` |
 | `id`, `format` | `figure` | Matches the `img_{id}.{format}` target in Markdown output |
 
 `bbox` is the union of every source line that fed the block, so a wrapped heading or multi-line paragraph reports the whole band it occupies — not just its first line.
@@ -311,6 +312,8 @@ Table cells are objects, not bare strings: each carries its own `bbox` and `text
   "text_item_indices": [41, 42, 43, 44]
 }
 ```
+
+A table with cells that span columns or rows has the kind `merged_table`. Its `rows` start with the `header_rows` header rows, and it has no `header` field. A cell that spans has `colspan` or `rowspan`. A cell that a span covers is not in its row, so the rows can have different lengths. This is the same model as an HTML table. The CLI JSON output and the Rust API give these fields. The Node.js, Python and WASM packages do not give `colspan`, `rowspan` and `header_rows` yet. The dataframe example below reads only `table` blocks.
 
 For a ruled table, a cell's box is the drawn grid cell. For a borderless one, it is the extent of the spans the cell was built from. Cells that exist only to square off a ragged grid have no `bbox` — there is no ink behind them. A text item that straddles a column boundary is split across cells, so its index appears in each of them.
 
