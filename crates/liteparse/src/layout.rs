@@ -138,8 +138,10 @@ pub struct LayoutBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<Rect>,
     /// Indices into the page's `text_items` of every item the block was read
-    /// from, sorted. For tables, the union of the cells'. Empty for `figure`
-    /// and for a `rule` drawn as a stroke.
+    /// from, sorted. For tables, the union of the cells' (plus text read inside
+    /// the table that no cell holds). For `figure`, the text read inside it
+    /// (chart labels), when the layout model is on; else empty, as for a `rule`
+    /// drawn as a stroke.
     #[serde(default)]
     pub text_item_indices: Vec<usize>,
 }
@@ -269,9 +271,10 @@ impl From<&PositionedBlock> for LayoutBlock {
 /// The page's layout blocks with a joint model's blocks in place of the
 /// heuristic text blocks: heuristic figures and tables stay (their rows / ids come from those
 /// paths), every model block whose centre falls in a kept table is dropped, and the rest are
-/// emitted by class (heading / title, page header / footer, list item, code, else paragraph;
-/// table and figure-text classes are left to the heuristic blocks). Text the model blocks leave
-/// unclaimed keeps its heuristic block, so every item the Markdown renders is in some block.
+/// emitted by class (heading / title, page header / footer, list item, code, else paragraph,
+/// which also takes a table block no kept table covers; figure text is left to the figures).
+/// Text the model blocks leave unclaimed links to the kept table or figure holding it, else
+/// keeps its heuristic block, so every item the Markdown renders is in some block.
 pub(crate) fn with_model_blocks(
     page: &ParsedPage,
     heuristic: Vec<LayoutBlock>,
@@ -310,7 +313,12 @@ pub(crate) fn with_model_blocks(
                 "PageFooter" => ("page_footer", None),
                 "List" => ("list_item", None),
                 "Code" => ("code", None),
-                "Table" | "FigureText" => continue,
+                // figure text (chart labels, a diagram's words) is the figure's: it links to the
+                // figure holding it below, rather than becoming a block over the picture
+                "FigureText" => continue,
+                // a Table block no kept table covers (those were dropped above) is most often a
+                // misread (an address, key/value lines, a numbered list): its text keeps the
+                // model's grouping and box, as a paragraph (#787)
                 _ => ("paragraph", None),
             };
         let mut b = LayoutBlock::of(kind, Some(m.bbox.clone()));
@@ -377,6 +385,35 @@ pub(crate) fn with_model_blocks(
             continue;
         }
         claimed.extend(orphans.iter().copied());
+        // text read inside a kept table (a line the table's cells didn't match, emitted beside it
+        // in the Markdown) or figure (chart labels) links to the block holding it rather than
+        // becoming a block over it; item by item, as one such line can cross two tables
+        let table_at = |i: usize| {
+            let it = &page.text_items[i];
+            let (cx, cy) = (it.x + it.width / 2.0, it.y + it.height / 2.0);
+            kept.iter().position(|t| {
+                t.bbox.as_ref().is_some_and(|b| {
+                    b.x <= cx && cx <= b.x + b.width && b.y <= cy && cy <= b.y + b.height
+                })
+            })
+        };
+        let mut outside: Vec<usize> = Vec::new();
+        for i in orphans {
+            match table_at(i) {
+                // `out` starts with the kept blocks, in order
+                Some(k) => {
+                    let t = &mut out[k].text_item_indices;
+                    if let Err(at) = t.binary_search(&i) {
+                        t.insert(at, i);
+                    }
+                }
+                None => outside.push(i),
+            }
+        }
+        let orphans = outside;
+        if orphans.is_empty() {
+            continue;
+        }
         if orphans.len() == own.len() {
             out.push(h.clone());
             continue;
