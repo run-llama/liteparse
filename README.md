@@ -689,6 +689,9 @@ lit models rm ocria-nano       # remove
 - Once pulled, OCRia-nano-1.5 is the default backend and pages are rendered at 250 dpi (150 with
   Tesseract); `--dpi` overrides it. LayoutNet runs whenever OCRia-nano-1.5 is the backend, also with
   `--no-ocr`.
+- Pulling again is a no-op while the installed version is current and complete, so an app can call
+  `pull` on every start. An upgrade or repair installs alongside and swaps in only once it has
+  verified, so a failed pull (say, files in use on Windows) leaves the working install untouched.
 - Offline / air-gapped machines: `lit models pull ocria-nano --from <dir>` installs from a directory
   holding the package files. `LITEPARSE_MODEL_DIR` moves the model directory (default
   `~/.cache/liteparse/models`), and `ORT_DYLIB_PATH` points at an existing ONNX Runtime library.
