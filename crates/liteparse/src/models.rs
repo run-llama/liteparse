@@ -142,19 +142,30 @@ fn hf_token() -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Whether a download from `url` that came back with `status` should be tried again with the
+/// user's Hugging Face token. Downloads go out without it first: the released models are public,
+/// and a saved token that has expired or been revoked makes Hugging Face answer 401 even for a
+/// public file. Only a private (pre-release) repo refuses the anonymous request (401/403, or 404
+/// for a repo the caller can't see), and only huggingface.co ever gets the token.
+fn retry_with_hf_token(url: &str, status: reqwest::StatusCode) -> bool {
+    url.starts_with("https://huggingface.co/") && matches!(status.as_u16(), 401 | 403 | 404)
+}
+
 async fn download(url: &str, dst: &Path, quiet: bool) -> Result<(), LiteParseError> {
-    let mut req = reqwest::Client::new().get(url);
-    // a private (pre-release) model repo needs the user's Hugging Face token; sent only there
-    if url.starts_with("https://huggingface.co/")
+    let client = reqwest::Client::new();
+    let fail = |e: reqwest::Error| err(format!("download {url}: {e}"));
+    let mut resp = client.get(url).send().await.map_err(fail)?;
+    if retry_with_hf_token(url, resp.status())
         && let Some(token) = hf_token()
     {
-        req = req.bearer_auth(token);
+        resp = client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(fail)?;
     }
-    let mut resp = req
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| err(format!("download {url}: {e}")))?;
+    let mut resp = resp.error_for_status().map_err(fail)?;
     let total = resp.content_length();
     let mut f = std::fs::File::create(dst).map_err(|e| err(format!("{}: {e}", dst.display())))?;
     let mut done = 0u64;
@@ -619,6 +630,33 @@ mod tests {
             z.write_all(data).unwrap();
         }
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn hf_token_only_retried_on_a_refused_huggingface_download() {
+        use reqwest::StatusCode;
+        let hf = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.0/det.onnx";
+        // a public model downloads without the token, so a stale saved one can't break it
+        assert!(!super::retry_with_hf_token(hf, StatusCode::OK));
+        // a private repo refuses the anonymous request; then the token is sent
+        for code in [401, 403, 404] {
+            assert!(super::retry_with_hf_token(
+                hf,
+                StatusCode::from_u16(code).unwrap()
+            ));
+        }
+        assert!(!super::retry_with_hf_token(
+            hf,
+            StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        // the token never goes to any other host
+        for url in [
+            "https://github.com/microsoft/onnxruntime/releases/download/x.tgz",
+            "https://huggingface.co.evil.example/x",
+            "http://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.0/det.onnx",
+        ] {
+            assert!(!super::retry_with_hf_token(url, StatusCode::UNAUTHORIZED));
+        }
     }
 
     #[test]
