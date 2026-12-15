@@ -33,6 +33,7 @@ export interface PoolOptions {
   poolSize?: number;
   /**
    * Hard per-parse deadline in milliseconds. Requires `poolSize`.
+   * Must be finite, greater than 0, and at most 2,147,483,647 (Node's timer limit).
    * The pool enforces the deadline by SIGKILLing the worker. On expiry
    * the parse rejects with {@link ParseTimeoutError} (naming the document)
    * and a fresh worker replaces the killed one.
@@ -84,6 +85,8 @@ export interface LiteParseConfig {
   tableModel?: string;
   /** Keep text hidden by rectangular clips (e.g. overflow from a fixed-height table cell) instead of dropping it (default: false). */
   keepClippedText: boolean;
+  /** Fold native typographic quotes and dashes to ASCII (default: true). */
+  normalizePunctuation: boolean;
   /** Extract all PDF annotations into each parsed page (default: false). */
   extractAnnotations: boolean;
   /** Extract AcroForm widget fields and values (default: false). */
@@ -345,6 +348,14 @@ export interface LayoutCell {
    */
   bbox?: Rect;
   /**
+   * Merge spans, present only when > 1. In a `merged_table`, a cell that a
+   * neighbour's span covers is absent from its row (the HTML model). In a
+   * `table`, the covered cell stays in its row as an empty cell without a
+   * box, so each row keeps one cell per column.
+   */
+  colspan?: number;
+  rowspan?: number;
+  /**
    * Indices into the page's `textItems` of the items the cell was read from,
    * in reading order. Empty for padding cells.
    */
@@ -359,6 +370,7 @@ export interface LayoutBlock {
     | "list_item"
     | "code"
     | "table"
+    | "merged_table"
     | "grid_fallback"
     | "rule"
     | "figure";
@@ -375,9 +387,16 @@ export interface LayoutBlock {
   lines?: string[];
   /** Best-effort language hint for `code`. */
   lang?: string;
-  /** `table` only. */
+  /** `table`: the header row, when one was detected. */
   header?: LayoutCell[];
+  /**
+   * `table`: the body rows. `merged_table`: all rows (header rows lead,
+   * counted by `headerRows`); rows are ragged — cells covered by a
+   * neighbour's span are absent.
+   */
   rows?: LayoutCell[][];
+  /** `merged_table`: how many leading rows of `rows` are header rows. */
+  headerRows?: number;
   /** `figure` only, matching the `img_{id}.{format}` Markdown target. */
   id?: string;
   format?: string;
@@ -494,10 +513,23 @@ export interface ExtractedImage {
   bytes: Buffer;
 }
 
+/** One bookmark with a destination in the source document. */
+export interface OutlineTarget {
+  /** One-based nesting depth. */
+  level: number;
+  title: string;
+  /** Zero-based source-document page index. */
+  pageIndex: number;
+  /** Optional vertical destination in PDF coordinates (bottom-left origin). */
+  yPdf?: number;
+}
+
 export interface ParseResult {
   /** Total source-document pages before `targetPages` or `maxPages` filtering. */
   totalPages: number;
   pages: ParsedPage[];
+  /** Document bookmarks in tree order, including pages outside any selection. */
+  outline: OutlineTarget[];
   /** Page-level PDFium extraction failures when tolerance is enabled. */
   pageErrors: Array<{ pageNum: number; message: string }>;
   text: string;
@@ -715,6 +747,7 @@ export class LiteParse {
       keepHeadersFooters: userConfig.keepHeadersFooters,
       tableModel: userConfig.tableModel,
       keepClippedText: userConfig.keepClippedText,
+      normalizePunctuation: userConfig.normalizePunctuation,
       extractAnnotations: userConfig.extractAnnotations,
       extractFormFields: userConfig.extractFormFields,
       extractStructureTree: userConfig.extractStructureTree,
@@ -782,6 +815,7 @@ export class LiteParse {
       keepHeadersFooters: resolved.keepHeadersFooters ?? false,
       tableModel: resolved.tableModel ?? undefined,
       keepClippedText: resolved.keepClippedText ?? false,
+      normalizePunctuation: resolved.normalizePunctuation ?? true,
       extractAnnotations: resolved.extractAnnotations ?? false,
       extractFormFields: resolved.extractFormFields ?? false,
       extractStructureTree: resolved.extractStructureTree ?? false,
@@ -989,6 +1023,7 @@ export function toParseResult(result: NativeParseResult): ParseResult {
   return {
     totalPages: result.totalPages,
     pages: result.pages.map(toPage),
+    outline: result.outline ?? [],
     pageErrors: result.pageErrors ?? [],
     text: result.text,
     images: (result.images ?? []).map(toImage),

@@ -2,6 +2,8 @@ import type {
   DocumentAnnotation,
   FormField,
   ExtractedImage,
+  LayoutBlock,
+  LayoutCell,
   PageComplexityStats,
   ParseResult,
   TextItem,
@@ -206,6 +208,61 @@ function imageToCliJson(image: ExtractedImage) {
   };
 }
 
+function layoutCellToCliJson(cell: LayoutCell) {
+  return {
+    text: cell.text,
+    ...(cell.bbox !== undefined
+      ? {
+          bbox: {
+            x: cell.bbox.x,
+            y: cell.bbox.y,
+            width: cell.bbox.width,
+            height: cell.bbox.height,
+          },
+        }
+      : {}),
+    ...(cell.colspan !== undefined ? { colspan: cell.colspan } : {}),
+    ...(cell.rowspan !== undefined ? { rowspan: cell.rowspan } : {}),
+    text_item_indices: cell.textItemIndices,
+  };
+}
+
+function layoutBlockToCliJson(block: LayoutBlock) {
+  return {
+    kind: block.kind,
+    ...(block.text !== undefined ? { text: block.text } : {}),
+    ...(block.level !== undefined ? { level: block.level } : {}),
+    ...(block.bold ? { bold: true } : {}),
+    ...(block.italic ? { italic: true } : {}),
+    ...(block.ordered !== undefined ? { ordered: block.ordered } : {}),
+    ...(block.marker !== undefined ? { marker: block.marker } : {}),
+    ...(block.lines !== undefined ? { lines: block.lines } : {}),
+    ...(block.lang !== undefined ? { lang: block.lang } : {}),
+    ...(block.header !== undefined
+      ? { header: block.header.map(layoutCellToCliJson) }
+      : {}),
+    ...(block.rows !== undefined
+      ? { rows: block.rows.map((row) => row.map(layoutCellToCliJson)) }
+      : {}),
+    ...(block.headerRows !== undefined
+      ? { header_rows: block.headerRows }
+      : {}),
+    ...(block.id !== undefined ? { id: block.id } : {}),
+    ...(block.format !== undefined ? { format: block.format } : {}),
+    ...(block.bbox !== undefined
+      ? {
+          bbox: {
+            x: block.bbox.x,
+            y: block.bbox.y,
+            width: block.bbox.width,
+            height: block.bbox.height,
+          },
+        }
+      : {}),
+    text_item_indices: block.textItemIndices,
+  };
+}
+
 /** Project the camelCase Node API result into the Rust CLI JSON schema. */
 export function parseResultToCliJson(
   result: ParseResult,
@@ -213,6 +270,12 @@ export function parseResultToCliJson(
 ) {
   const extractTextMetadata = options.extractTextMetadata ?? false;
   return {
+    outline: result.outline.map((entry) => ({
+      level: entry.level,
+      title: entry.title,
+      page_index: entry.pageIndex,
+      y_pdf: entry.yPdf ?? null,
+    })),
     pages: result.pages.map((page) => ({
       page: page.pageNum,
       width: page.width,
@@ -249,6 +312,9 @@ export function parseResultToCliJson(
               roots: page.structureTree.roots.map(structureTreeElementToCliJson),
             },
           }
+        : {}),
+      ...(page.blocks !== undefined
+        ? { blocks: page.blocks.map(layoutBlockToCliJson) }
         : {}),
     })),
     ...(result.images.length

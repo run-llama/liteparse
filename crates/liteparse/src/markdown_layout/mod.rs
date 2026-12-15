@@ -8,6 +8,7 @@
 
 mod blocks;
 mod classify;
+pub(crate) use classify::frame_page_box;
 mod cross_region;
 mod flags;
 mod headings;
@@ -28,6 +29,7 @@ pub(crate) use classify::line_page_boxes;
 pub use headings::{build_heading_map, compute_body_size};
 pub use inline::{apply_link, escape_inline};
 pub use repetition::{compute_header_footer_set, detect_single_page_chrome, model_furniture_lines};
+pub use table_fix::merge_spanned_tables;
 pub use tables::detect_table_rects;
 pub(crate) use tables::{
     TableGrid, count_text_table_runs, detect_table_grids, validated_ruled_table_rects,
@@ -42,3 +44,6 @@ const MIN_ROW_HEIGHT_PT: f32 = 8.0;
 
 #[cfg(test)]
 pub(crate) mod test_helpers;
+
+#[cfg(test)]
+mod wrapped_outline_tests;

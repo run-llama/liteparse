@@ -72,6 +72,8 @@ pub struct LiteParseConfig {
     /// Keep text hidden by rectangular clips (e.g. overflow from a
     /// fixed-height table cell) instead of dropping it. Default false.
     keep_clipped_text: Option<bool>,
+    /// Fold native typographic quotes and dashes to ASCII. Default true.
+    normalize_punctuation: Option<bool>,
     extract_annotations: Option<bool>,
     extract_form_fields: Option<bool>,
     extract_structure_tree: Option<bool>,
@@ -215,6 +217,9 @@ impl LiteParseConfig {
         if let Some(v) = self.keep_clipped_text {
             cfg.keep_clipped_text = v;
         }
+        if let Some(v) = self.normalize_punctuation {
+            cfg.normalize_punctuation = v;
+        }
         if let Some(v) = self.extract_annotations {
             cfg.extract_annotations = v;
         }
@@ -324,6 +329,7 @@ impl LiteParseConfig {
             extract_links: Some(cfg.extract_links),
             keep_headers_footers: Some(cfg.keep_headers_footers),
             keep_clipped_text: Some(cfg.keep_clipped_text),
+            normalize_punctuation: Some(cfg.normalize_punctuation),
             extract_annotations: Some(cfg.extract_annotations),
             extract_form_fields: Some(cfg.extract_form_fields),
             extract_structure_tree: Some(cfg.extract_structure_tree),
@@ -566,6 +572,14 @@ pub struct LayoutCell {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<AnnotationRect>,
+    /// Merge spans, present only when > 1. In a `merged_table`, a cell that a
+    /// neighbour's span covers is absent from its row (the HTML model). In a
+    /// `table`, the covered cell stays in its row as an empty cell without a
+    /// box, so each row keeps one cell per column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colspan: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rowspan: Option<u16>,
     /// Indices into the page's `textItems` of the items the cell was read
     /// from, in reading order. Empty for padding cells.
     pub text_item_indices: Vec<usize>,
@@ -581,7 +595,7 @@ pub struct LayoutCell {
 #[serde(rename_all = "camelCase")]
 pub struct LayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
     pub kind: String,
     /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text
@@ -612,9 +626,14 @@ pub struct LayoutBlock {
     /// `table`: the header row, when one was detected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub header: Option<Vec<LayoutCell>>,
-    /// `table`: the body rows.
+    /// `table`: the body rows. `merged_table`: all rows (header rows lead,
+    /// counted by `headerRows`); rows are ragged — cells covered by a
+    /// neighbour's span are absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<Vec<LayoutCell>>>,
+    /// `merged_table`: how many leading rows of `rows` are header rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_rows: Option<usize>,
     /// `figure`: the image's page-scoped id and encoded format, matching the
     /// `img_{id}.{format}` target the markdown renderer emits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -646,6 +665,8 @@ impl LayoutCell {
         Self {
             text: cell.text.clone(),
             bbox: cell.bbox.as_ref().map(to_annotation_rect),
+            colspan: cell.colspan,
+            rowspan: cell.rowspan,
             text_item_indices: cell.text_item_indices.clone(),
         }
     }
@@ -671,6 +692,7 @@ impl LayoutBlock {
                 .rows
                 .as_ref()
                 .map(|rows| rows.iter().map(&cells).collect()),
+            header_rows: block.header_rows,
             id: block.id.clone(),
             format: block.format.clone(),
             bbox: block.bbox.as_ref().map(to_annotation_rect),
@@ -1122,7 +1144,9 @@ export interface OcriaNanoRecognizer {
 }
 
 /** The files of an ocria-nano model package as bytes (see `OcriaNano.load`). Recognizers left
- * out fall back to the Latin one; without `tablenet` the learned table / layout model is off. */
+ * out fall back to the Latin one; without `tablenet` the learned table / layout model is off.
+ * `tablenet` is `tablenet.onnx` (with `tablenetAxial`, `tablenet_axial.bin`, when the package has
+ * it) or, from older packages, `tablenet.bin`. */
 export interface OcriaNanoModels {
   det: Uint8Array;
   detMeta?: Uint8Array;
@@ -1132,6 +1156,7 @@ export interface OcriaNanoModels {
   recRtl?: OcriaNanoRecognizer;
   recWorld?: OcriaNanoRecognizer;
   tablenet?: Uint8Array;
+  tablenetAxial?: Uint8Array;
 }
 
 /** What `OcriaNano.fromUrl` downloads, and from where. */
@@ -1140,7 +1165,7 @@ export interface OcriaNanoFromUrlOptions {
   baseUrl?: string;
   /** Recognizers to download; Latin is always included. Default: all of them. */
   scripts?: Array<"latin" | "cjk" | "rtl" | "world">;
-  /** Download LayoutNet, the learned table / layout model (17 MB). Default: true. */
+  /** Download LayoutNet, the learned table / layout model (about 27 MB). Default: true. */
   layout?: boolean;
   /** Check every file's size and sha256 against the release pins. Default: true. */
   verify?: boolean;
@@ -1178,16 +1203,21 @@ impl OcriaNano {
     fn from_parts(
         files: &liteparse::ocr::ocria::OcriaModels,
         tablenet: Option<Vec<u8>>,
+        tablenet_axial: Option<Vec<u8>>,
     ) -> Result<OcriaNano, JsError> {
         let engine = liteparse::ocr::ocria::OcriaEngine::from_models(files, Default::default())
             .map_err(|e| JsError::new(&e.to_string()))?;
         let table_net = match tablenet {
-            Some(b) => Some(
-                liteparse::table_model::load_bytes(&b)
-                    .map_err(|e| JsError::new(&format!("tablenet: {e}")))?,
-            ),
+            // `tablenet.bin` (Rust weights, older packages) or the ONNX export on tract
+            Some(b) if b.starts_with(b"TNET") => Some(liteparse::table_model::load_bytes(&b)),
+            Some(b) => Some(liteparse::table_model::load_onnx_bytes(
+                &b,
+                tablenet_axial.as_deref(),
+            )),
             None => None,
-        };
+        }
+        .transpose()
+        .map_err(|e| JsError::new(&format!("tablenet: {e}")))?;
         Ok(OcriaNano {
             engine: std::sync::Arc::new(engine),
             table_net,
@@ -1289,7 +1319,11 @@ impl OcriaNano {
             rtl: js_rec(&m, "recRtl")?,
             world: js_rec(&m, "recWorld")?,
         };
-        Self::from_parts(&files, js_bytes(&m, "tablenet")?)
+        Self::from_parts(
+            &files,
+            js_bytes(&m, "tablenet")?,
+            js_bytes(&m, "tablenetAxial")?,
+        )
     }
 
     /// Download the ocria-nano model files (see `OcriaNanoFromUrlOptions`) with the global
@@ -1332,6 +1366,11 @@ impl OcriaNano {
         let layout = opt("layout").as_bool().unwrap_or(true);
         let verify = opt("verify").as_bool().unwrap_or(true);
 
+        let pinned = |name: &str| {
+            liteparse::ocr::ocria::package::OCRIA_NANO_FILES
+                .iter()
+                .any(|f| f.name == name)
+        };
         let mut names: Vec<String> = vec![
             "det.onnx".into(),
             "det.meta.json".into(),
@@ -1341,13 +1380,22 @@ impl OcriaNano {
             if g == "latin" || scripts.iter().any(|s| s == g) {
                 names.push(format!("rec_{g}.onnx"));
                 names.push(format!("rec_{g}.charset.json"));
-                if g == "rtl" {
-                    names.push("rec_rtl.meta.json".into());
+                let meta = format!("rec_{g}.meta.json");
+                if pinned(&meta) {
+                    names.push(meta);
                 }
             }
         }
+        // LayoutNet as the package ships it: the ONNX export (+ its axial head), else `.bin`
         if layout {
-            names.push("tablenet.bin".into());
+            if pinned("tablenet.onnx") {
+                names.push("tablenet.onnx".into());
+                if pinned("tablenet_axial.bin") {
+                    names.push("tablenet_axial.bin".into());
+                }
+            } else if pinned("tablenet.bin") {
+                names.push("tablenet.bin".into());
+            }
         }
         let fetched = futures_util::future::try_join_all(
             names.iter().map(|n| fetch_bytes(format!("{base}/{n}"))),
@@ -1377,7 +1425,10 @@ impl OcriaNano {
             rtl,
             world,
         };
-        Self::from_parts(&models, files.remove("tablenet.bin"))
+        let tablenet = files
+            .remove("tablenet.onnx")
+            .or_else(|| files.remove("tablenet.bin"));
+        Self::from_parts(&models, tablenet, files.remove("tablenet_axial.bin"))
     }
 
     /// Whether LayoutNet (`tablenet`) was loaded.

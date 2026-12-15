@@ -69,6 +69,12 @@ class LayoutCell:
     """
     text: str
     bbox: Optional[AnnotationRect] = None
+    #: Merge spans, present only when > 1. In a ``merged_table``, a cell that
+    #: a neighbour's span covers is absent from its row (the HTML model). In a
+    #: ``table``, the covered cell stays in its row as an empty cell without a
+    #: box, so each row keeps one cell per column.
+    colspan: Optional[int] = None
+    rowspan: Optional[int] = None
     #: Indices into the page's ``text_items`` of the items the cell was read
     #: from, in reading order. Empty for padding cells.
     text_item_indices: List[int] = field(default_factory=list)
@@ -79,7 +85,7 @@ class LayoutBlock:
     """A classified block of page content, discriminated by ``kind``.
 
     ``kind`` is one of ``heading``, ``paragraph``, ``list_item``, ``code``,
-    ``table``, ``grid_fallback``, ``rule``, ``figure``. Fields that do not
+    ``table``, ``merged_table``, ``grid_fallback``, ``rule``, ``figure``. Fields that do not
     apply to a block's kind are ``None``.
     """
     kind: str
@@ -96,9 +102,14 @@ class LayoutBlock:
     lines: Optional[List[str]] = None
     #: Best-effort language hint for ``code``.
     lang: Optional[str] = None
-    #: ``table`` only.
+    #: ``table``: the header row, when one was detected.
     header: Optional[List[LayoutCell]] = None
+    #: ``table``: the body rows. ``merged_table``: all rows (header rows lead,
+    #: counted by ``header_rows``); rows are ragged -- cells covered by a
+    #: neighbour's span are absent.
     rows: Optional[List[List[LayoutCell]]] = None
+    #: ``merged_table``: how many leading rows of ``rows`` are header rows.
+    header_rows: Optional[int] = None
     #: ``figure`` only, matching the ``img_{id}.{format}`` Markdown target.
     id: Optional[str] = None
     format: Optional[str] = None
@@ -312,6 +323,20 @@ class PageError:
 
 
 @dataclass
+class OutlineTarget:
+    """A bookmark with a destination in the source document.
+
+    ``level`` is 1-based, ``page_index`` is zero-based, and ``y_pdf`` is an
+    optional vertical destination in PDF coordinates (origin bottom-left).
+    """
+
+    level: int
+    title: str
+    page_index: int
+    y_pdf: Optional[float]
+
+
+@dataclass
 class ParseResult:
     """Result of parsing a document."""
     pages: List[ParsedPage]
@@ -334,6 +359,8 @@ class ParseResult:
     doc_meta: Optional[DocumentMetadata] = None
     #: Raw XFA packets; present only when ``extract_xfa_packets=True``.
     xfa_packets: Optional[List[XfaPacket]] = None
+    #: Document bookmarks in tree order, including pages outside any selection.
+    outline: List[OutlineTarget] = field(default_factory=list)
 
     @property
     def num_pages(self) -> int:
@@ -507,6 +534,8 @@ class LiteParseConfig:
     #: Keep text hidden by rectangular clips (e.g. overflow from a
     #: fixed-height table cell) instead of dropping it.
     keep_clipped_text: bool = False
+    #: Fold native typographic quotes and dashes to ASCII.
+    normalize_punctuation: bool = True
     extract_images: bool = False
     extract_vector_graphics: bool = False
     extract_xfa_packets: bool = False
