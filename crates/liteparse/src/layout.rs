@@ -338,6 +338,11 @@ pub(crate) fn with_model_blocks(
             continue;
         }
         claimed.extend(b.text_item_indices.iter().copied());
+        // the box covers the text it now carries: an item can reach past the model block that
+        // holds its centre (one item split over several model blocks, the rest dropped)
+        if let Some(r) = items_bbox(&page.text_items, &b.text_item_indices) {
+            Rect::extend(&mut b.bbox, &r);
+        }
         let lines = item_lines(&page.text_items, &b.text_item_indices);
         if kind == "code" {
             b.lines = Some(lines);
@@ -569,7 +574,41 @@ pub(crate) fn blocks_for_page(page: &ParsedPage, blocks: &[PositionedBlock]) -> 
         }
     }
     if !page.projected_item_frames.is_empty() {
+        // A table's boxes go through the quarter turn, which carries its empty cells and the
+        // grid's borders (see `remap_to_page_frame`); its cells' item links (#787) must not turn
+        // them into the union of the items read, which drops both. It is remapped without its
+        // links, then gets them back.
+        let is_table = |b: &LayoutBlock| matches!(b.kind.as_str(), "table" | "merged_table");
+        let mut links: Vec<(usize, Vec<Vec<usize>>)> = Vec::new();
+        for (k, block) in out.iter_mut().enumerate() {
+            if !is_table(block) {
+                continue;
+            }
+            let mut saved = vec![std::mem::take(&mut block.text_item_indices)];
+            for cell in block
+                .header
+                .iter_mut()
+                .flatten()
+                .chain(block.rows.iter_mut().flatten().flatten())
+            {
+                saved.push(std::mem::take(&mut cell.text_item_indices));
+            }
+            links.push((k, saved));
+        }
         remap_to_page_frame(&mut out, &page.text_items, &page.projected_item_frames);
+        for (k, saved) in links {
+            let block = &mut out[k];
+            let mut saved = saved.into_iter();
+            block.text_item_indices = saved.next().unwrap_or_default();
+            for cell in block
+                .header
+                .iter_mut()
+                .flatten()
+                .chain(block.rows.iter_mut().flatten().flatten())
+            {
+                cell.text_item_indices = saved.next().unwrap_or_default();
+            }
+        }
     }
     clip_to_page(&mut out, page.page_width, page.page_height);
     out
@@ -1209,6 +1248,9 @@ mod tests {
             ]
         );
         assert_eq!(out[3].text_item_indices, vec![4]);
+        // a model block's box grows to cover the items it reads (the heading item is wider)
+        let h = out[1].bbox.as_ref().unwrap();
+        assert!(h.x <= 48.0 && h.x + h.width >= 203.0);
         let b = out[3].bbox.as_ref().unwrap();
         assert_eq!((b.y, b.height), (312.0, 10.0));
     }
