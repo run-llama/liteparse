@@ -331,11 +331,18 @@ pub(crate) fn with_model_blocks(
             })
             .map(|(i, _)| i)
             .collect();
+        // the text is the claimed items', as the Markdown renders them: the model's own unit text
+        // is raw PDFium characters (no ligature or glyph-name recovery, its own word spacing,
+        // `minor` runs left out), and a block with no items behind it has no text on the page
+        if b.text_item_indices.is_empty() {
+            continue;
+        }
         claimed.extend(b.text_item_indices.iter().copied());
+        let lines = item_lines(&page.text_items, &b.text_item_indices);
         if kind == "code" {
-            b.lines = Some(vec![m.text.clone()]);
+            b.lines = Some(lines);
         } else {
-            b.text = Some(m.text.clone());
+            b.text = Some(lines.join(" "));
         }
         out.push(b);
     }
@@ -388,7 +395,9 @@ pub(crate) fn with_model_blocks(
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-/// The text of `items[idxs]` as lines, top to bottom, each line's items left to right.
+/// The text of `items[idxs]` as lines, top to bottom, each line's items in reading order (left
+/// to right, or right to left on a right-to-left line). Items that touch join without a space,
+/// so a word split across items (a style change mid-word) stays whole.
 fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
     let mut sorted: Vec<&TextItem> = idxs.iter().filter_map(|&i| items.get(i)).collect();
     sorted.sort_by(|a, b| (a.y + a.height / 2.0).total_cmp(&(b.y + b.height / 2.0)));
@@ -408,10 +417,33 @@ fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
         .into_iter()
         .map(|mut l| {
             l.sort_by(|a, b| a.x.total_cmp(&b.x));
-            l.iter()
-                .map(|it| it.text.trim())
-                .collect::<Vec<_>>()
-                .join(" ")
+            let rtl = crate::bidi::is_rtl_pieces(l.iter().map(|it| it.text.as_str()));
+            if rtl {
+                l.reverse();
+            }
+            let mut out = String::new();
+            let mut prev: Option<&TextItem> = None;
+            for it in l {
+                let t = it.text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(p) = prev {
+                    let gap = if rtl {
+                        p.x - (it.x + it.width)
+                    } else {
+                        it.x - (p.x + p.width)
+                    };
+                    let spaced = p.text.ends_with(char::is_whitespace)
+                        || it.text.starts_with(char::is_whitespace);
+                    if spaced || gap > 0.1 * p.height.max(it.height) {
+                        out.push(' ');
+                    }
+                }
+                out.push_str(t);
+                prev = Some(it);
+            }
+            out
         })
         .collect()
 }
@@ -1081,6 +1113,27 @@ mod tests {
     }
 
     #[test]
+    fn item_lines_join_touching_items_and_read_rtl_lines_right_to_left() {
+        let it = |t: &str, x: f32, w: f32| TextItem {
+            text: t.to_string(),
+            ..item(rect(x, 100.0, w, 10.0))
+        };
+        // a word split across two items (a style change mid-word), then a spaced word
+        let items = vec![
+            it("Impor", 50.0, 30.0),
+            it("tant", 80.0, 22.0),
+            it("note", 110.0, 24.0),
+        ];
+        assert_eq!(item_lines(&items, &[2, 0, 1]), vec!["Important note"]);
+        // a space PDFium kept at the end of an item is a word break even with no gap
+        let items = vec![it("big ", 50.0, 24.0), it("cat", 74.0, 20.0)];
+        assert_eq!(item_lines(&items, &[0, 1]), vec!["big cat"]);
+        // right to left: the rightmost item reads first
+        let items = vec![it("עולם", 50.0, 30.0), it("שלום", 90.0, 30.0)];
+        assert_eq!(item_lines(&items, &[0, 1]), vec!["שלום עולם"]);
+    }
+
+    #[test]
     fn model_blocks_keep_text_the_model_leaves_unclaimed() {
         // An address the model calls a Table (no table on the page), a heading it reads as Text,
         // and a two-line paragraph whose second line lies outside every model block (#787).
@@ -1103,7 +1156,14 @@ mod tests {
                     rect(48.0, 198.0, 155.0, 18.0),
                     "INVOICE No. 2024-0815",
                 ),
-                ("Text", rect(48.0, 298.0, 105.0, 12.0), "We thank you for"),
+                // the unit text has a raw ligature code where the item has "fl"
+                (
+                    "Text",
+                    rect(48.0, 298.0, 105.0, 12.0),
+                    "We thank you \u{1f}or",
+                ),
+                // a stray block with no item behind it
+                ("Title", rect(300.0, 50.0, 9.0, 12.0), "L"),
             ],
         );
         let heuristic = vec![
@@ -1142,6 +1202,7 @@ mod tests {
                 // the Table-labelled address keeps its heuristic block, whole
                 ("paragraph", "Jane Doe 34 Placeholder Street"),
                 ("heading", "INVOICE No. 2024-0815"),
+                // its text is the item's, not the model's unit text
                 ("paragraph", "We thank you for"),
                 // the line the model block missed: its part of the heuristic paragraph
                 ("paragraph", "your order."),
