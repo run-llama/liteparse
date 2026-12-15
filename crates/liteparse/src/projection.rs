@@ -3320,6 +3320,9 @@ const FRAME_MIN_LINES_PER_CELL: usize = 6;
 const FRAME_MIN_FILL: f32 = 0.6;
 /// Rule pairs closer than this bound no text cell (a double rule, a border's inner line).
 const FRAME_MIN_CELL_WIDTH_PT: f32 = 20.0;
+/// Rule pairs closer than this bound no row of text: the gap inside a double rule, as under
+/// a header row. Even 6 pt print needs a taller band.
+const FRAME_MIN_CELL_HEIGHT_PT: f32 = 4.0;
 /// A frame holds running text: letters make up at least this share of the non-space
 /// characters in its cells. A ruled table of figures without row rules also has tall cells
 /// of lines that fill them, but they are mostly digits.
@@ -3350,6 +3353,7 @@ fn is_layout_frame(grid: &crate::markdown_layout::TableGrid, items: &[TextItem])
             || xs[col] == cx
             || ys[row] == cy
             || xs[col] - xs[col - 1] < FRAME_MIN_CELL_WIDTH_PT
+            || ys[row] - ys[row - 1] < FRAME_MIN_CELL_HEIGHT_PT
         {
             continue;
         }
@@ -3390,7 +3394,11 @@ fn is_layout_frame(grid: &crate::markdown_layout::TableGrid, items: &[TextItem])
         .windows(2)
         .filter(|w| w[1] - w[0] >= FRAME_MIN_CELL_WIDTH_PT)
         .count();
-    if n_rows >= 2 && text_columns >= 2 && stats.len() == text_columns * n_rows {
+    let text_rows = ys
+        .windows(2)
+        .filter(|w| w[1] - w[0] >= FRAME_MIN_CELL_HEIGHT_PT)
+        .count();
+    if text_rows >= 2 && text_columns >= 2 && stats.len() == text_columns * text_rows {
         return false;
     }
     let (letters, chars) = placed
@@ -3864,8 +3872,8 @@ const XY_MIN_V_VALLEY_PT: f32 = 8.0;
 const XY_MIN_V_VALLEY_FACTOR: f32 = 0.6;
 const XY_MIN_V_VALLEY_FLOOR_PT: f32 = 4.0;
 /// A gutter narrower than `XY_MIN_V_VALLEY_PT` only counts when the content on each side of
-/// it, out to the region's edge, spans at least this many line heights: small-print prose
-/// columns do, while the narrow gap beside a table's column of figures does not.
+/// it, up to the next gutter or the region's edge, spans at least this many line heights:
+/// small-print prose columns do, while a table's columns of figures do not.
 const XY_NARROW_GUTTER_MIN_SIDE_LINES: f32 = 8.0;
 /// Minimum horizontal-cut (row gap) valley width, expressed as a multiple of
 /// the median line height.
@@ -4226,7 +4234,8 @@ fn xy_find_best_cut(
     };
     let min_valley_buckets = ((min_valley_pt / bucket_pt).ceil() as usize).max(1);
 
-    let mut best: Option<CutCandidate> = None;
+    // Every valley wide enough to cut, as bucket ranges [s, e).
+    let mut valleys: Vec<(usize, usize)> = Vec::new();
     let mut i = first_dense + 1;
     while i <= last_dense {
         if density[i] <= threshold {
@@ -4234,37 +4243,47 @@ fn xy_find_best_cut(
             while i <= last_dense && density[i] <= threshold {
                 i += 1;
             }
-            let e = i; // exclusive
-            let width = e - s;
-            let narrow_ok = axis == CutAxis::Horizontal
-                || width as f32 * bucket_pt >= XY_MIN_V_VALLEY_PT
-                || ((s - first_dense) as f32 * bucket_pt
-                    >= XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h
-                    && (last_dense + 1 - e) as f32 * bucket_pt
-                        >= XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h);
-            if width >= min_valley_buckets && narrow_ok {
-                let mean: f32 = density[s..e].iter().sum::<f32>() / width as f32;
-                let depth = (1.0 - mean / median).max(0.0);
-                let score = width as f32 * depth;
-                let mid = (s as f32 + e as f32) * 0.5;
-                let position = origin + mid * bucket_pt;
-                // Density-stamping alone isn't always enough to push the
-                // gutter inside a table region below threshold — the
-                // inter-cell gaps win on tables with sparsely-filled cells
-                // (docs 120/180/150). Hard-reject any cut line that passes
-                // strictly through an obstacle rect intersecting `bbox`.
-                if !cut_line_passes_through_obstacle(axis, position, bbox, figures)
-                    && best.as_ref().is_none_or(|b| score > b.score)
-                {
-                    best = Some(CutCandidate {
-                        axis,
-                        position,
-                        score,
-                    });
-                }
+            if i - s >= min_valley_buckets {
+                valleys.push((s, i));
             }
         } else {
             i += 1;
+        }
+    }
+
+    let mut best: Option<CutCandidate> = None;
+    for (k, &(s, e)) in valleys.iter().enumerate() {
+        let width = e - s;
+        // A narrow gutter needs a wide run of content on each side, up to the next gutter
+        // (or the region's edge): prose columns are wide, a table's columns of figures are not.
+        let min_side = XY_NARROW_GUTTER_MIN_SIDE_LINES * median_h;
+        let left = k.checked_sub(1).map_or(first_dense, |j| valleys[j].1);
+        let right = valleys.get(k + 1).map_or(last_dense + 1, |v| v.0);
+        let narrow_ok = axis == CutAxis::Horizontal
+            || width as f32 * bucket_pt >= XY_MIN_V_VALLEY_PT
+            || ((s - left) as f32 * bucket_pt >= min_side
+                && (right - e) as f32 * bucket_pt >= min_side);
+        if !narrow_ok {
+            continue;
+        }
+        let mean: f32 = density[s..e].iter().sum::<f32>() / width as f32;
+        let depth = (1.0 - mean / median).max(0.0);
+        let score = width as f32 * depth;
+        let mid = (s as f32 + e as f32) * 0.5;
+        let position = origin + mid * bucket_pt;
+        // Density-stamping alone isn't always enough to push the
+        // gutter inside a table region below threshold — the
+        // inter-cell gaps win on tables with sparsely-filled cells
+        // (docs 120/180/150). Hard-reject any cut line that passes
+        // strictly through an obstacle rect intersecting `bbox`.
+        if !cut_line_passes_through_obstacle(axis, position, bbox, figures)
+            && best.as_ref().is_none_or(|b| score > b.score)
+        {
+            best = Some(CutCandidate {
+                axis,
+                position,
+                score,
+            });
         }
     }
     best
@@ -6933,6 +6952,30 @@ mod tests {
         assert!(xy_find_best_cut(&items, &idxs, &bbox, CutAxis::Vertical, 7.0, &[]).is_none());
     }
 
+    #[test]
+    fn narrow_gutters_between_table_columns_do_not_split_the_table() {
+        // A 7 pt statement: a wide label column, then five 30 pt columns of figures, 7 pt
+        // apart. Measured out to the region's edge, every gap has content on both sides, but
+        // the run up to the next gap is one narrow column of figures: no column gutter.
+        let mut items = Vec::new();
+        for row in 0..36 {
+            let y = 100.0 + row as f32 * 9.0;
+            items.push(item_at("Net revenue from operations", 50.0, y, 150.0, 7.0));
+            for col in 0..5 {
+                let x = 207.0 + col as f32 * 37.0;
+                items.push(item_at("12,345.6", x, y, 30.0, 7.0));
+            }
+        }
+        let idxs: Vec<usize> = (0..items.len()).collect();
+        let bbox = Rect {
+            x: 50.0,
+            y: 100.0,
+            width: 342.0,
+            height: 36.0 * 9.0,
+        };
+        assert!(xy_find_best_cut(&items, &idxs, &bbox, CutAxis::Vertical, 7.0, &[]).is_none());
+    }
+
     fn text_item(text: &str, x: f32, y: f32, width: f32, height: f32) -> TextItem {
         TextItem {
             text: text.to_string(),
@@ -6988,6 +7031,7 @@ mod tests {
             annotations: None,
             form_fields: None,
             structure_tree: None,
+            auto_upright_turns: 0,
         }
     }
 
@@ -7097,6 +7141,10 @@ mod tests {
             ));
         }
         assert!(!is_layout_frame(&grid(&xs, &ys), &items));
+        // A double rule under the header leaves a thin empty band between its two lines;
+        // that band is no row, so every cell still holds text.
+        let double_ruled = [90.0, 110.0, 111.5, 200.0, 500.0];
+        assert!(!is_layout_frame(&grid(&xs, &double_ruled), &items));
 
         // The same rules around two prose columns, with the other cells empty (a headline
         // band, a picture), are a frame.
