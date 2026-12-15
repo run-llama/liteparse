@@ -258,7 +258,7 @@ Related: `render_form_fields` draws filled-in field appearances into rendered ra
 
 ## Layout blocks
 
-`extract_blocks` returns the page decomposed into blocks — headings, paragraphs, list items, tables, code, rules, and figures — each with the region of the page it came from. This is the same classification the Markdown renderer runs on.
+`extract_blocks` returns the page decomposed into blocks — headings, paragraphs, list items, tables, code, rules, and figures — each with the region of the page it came from. This is the same classification the Markdown renderer runs on. With OCRia-nano-1.5's LayoutNet installed, text blocks follow the model's layout instead (tables and figures still match the Markdown), so they can be grouped differently from the Markdown's paragraphs. Either way, every text item the Markdown renders belongs to a block.
 
 ```bash
 lit parse document.pdf --format json --extract-blocks

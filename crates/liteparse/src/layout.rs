@@ -270,20 +270,18 @@ impl From<&PositionedBlock> for LayoutBlock {
 /// heuristic text blocks: heuristic figures and tables stay (their rows / ids come from those
 /// paths), every model block whose centre falls in a kept table is dropped, and the rest are
 /// emitted by class (heading / title, page header / footer, list item, code, else paragraph;
-/// table and figure-text classes are left to the heuristic blocks).
+/// table and figure-text classes are left to the heuristic blocks). Text the model blocks leave
+/// unclaimed keeps its heuristic block, so every item the Markdown renders is in some block.
 pub(crate) fn with_model_blocks(
     page: &ParsedPage,
     heuristic: Vec<LayoutBlock>,
 ) -> Vec<LayoutBlock> {
-    let kept: Vec<LayoutBlock> = heuristic
-        .into_iter()
-        .filter(|b| {
-            matches!(
-                b.kind.as_str(),
-                "table" | "merged_table" | "grid_fallback" | "figure"
-            )
-        })
-        .collect();
+    let (kept, rest): (Vec<LayoutBlock>, Vec<LayoutBlock>) = heuristic.into_iter().partition(|b| {
+        matches!(
+            b.kind.as_str(),
+            "table" | "merged_table" | "grid_fallback" | "figure"
+        )
+    });
     let inside = |r: &Rect| {
         let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
         kept.iter().any(|t| {
@@ -341,10 +339,98 @@ pub(crate) fn with_model_blocks(
         }
         out.push(b);
     }
+    // Text no model block claimed: a Table / FigureText region with no kept table over it (often
+    // a misread: an address or key/value lines), part of a block dropped for centring in a table,
+    // or items outside every model block. Each such item keeps the heuristic block it is in, as
+    // the Markdown renders it: the whole block when none of its text was claimed, else the
+    // unclaimed part (#787).
+    let has_text = |i: &usize| {
+        page.text_items
+            .get(*i)
+            .is_some_and(|it| !it.text.trim().is_empty())
+    };
+    for h in &rest {
+        let own: Vec<usize> = h
+            .text_item_indices
+            .iter()
+            .copied()
+            .filter(has_text)
+            .collect();
+        let orphans: Vec<usize> = own
+            .iter()
+            .copied()
+            .filter(|i| !claimed.contains(i))
+            .collect();
+        if orphans.is_empty() {
+            continue;
+        }
+        claimed.extend(orphans.iter().copied());
+        if orphans.len() == own.len() {
+            out.push(h.clone());
+            continue;
+        }
+        let lines = item_lines(&page.text_items, &orphans);
+        let mut b = LayoutBlock {
+            bbox: items_bbox(&page.text_items, &orphans),
+            text_item_indices: orphans,
+            ..h.clone()
+        };
+        if b.lines.is_some() {
+            b.lines = Some(lines);
+        } else {
+            b.text = Some(lines.join(" "));
+        }
+        out.push(b);
+    }
     clip_to_page(&mut out, page.page_width, page.page_height);
     let order = xy_cut_order(&out, page.page_width * page.page_height);
     let mut slots: Vec<Option<LayoutBlock>> = out.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// The text of `items[idxs]` as lines, top to bottom, each line's items left to right.
+fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
+    let mut sorted: Vec<&TextItem> = idxs.iter().filter_map(|&i| items.get(i)).collect();
+    sorted.sort_by(|a, b| (a.y + a.height / 2.0).total_cmp(&(b.y + b.height / 2.0)));
+    let mut lines: Vec<Vec<&TextItem>> = Vec::new();
+    for it in sorted {
+        let cy = it.y + it.height / 2.0;
+        match lines.last_mut() {
+            Some(l)
+                if (cy - (l[0].y + l[0].height / 2.0)).abs() < 0.5 * l[0].height.max(it.height) =>
+            {
+                l.push(it)
+            }
+            _ => lines.push(vec![it]),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|mut l| {
+            l.sort_by(|a, b| a.x.total_cmp(&b.x));
+            l.iter()
+                .map(|it| it.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// The union of the boxes of `items[idxs]`.
+fn items_bbox(items: &[TextItem], idxs: &[usize]) -> Option<Rect> {
+    let mut r: Option<Rect> = None;
+    for it in idxs.iter().filter_map(|&i| items.get(i)) {
+        Rect::extend(
+            &mut r,
+            &Rect {
+                x: it.x,
+                y: it.y,
+                width: it.width,
+                height: it.height,
+            },
+        );
+    }
+    r
 }
 
 /// Block indices in reading order by recursive XY-cut over the block boxes: a region splits at a
@@ -940,5 +1026,129 @@ mod tests {
             out[1].rows.as_ref().unwrap()[0][0].text_item_indices,
             vec![1]
         );
+    }
+
+    /// A page with `items` (text, box) and the layout model's `blocks` (class, box, text).
+    fn model_page(items: &[(&str, Rect)], blocks: &[(&str, Rect, &str)]) -> ParsedPage {
+        let class = |name: &str| {
+            crate::table_model::BLOCK_CLASSES
+                .iter()
+                .position(|c| *c == name)
+                .unwrap()
+        };
+        ParsedPage {
+            page_number: 1,
+            page_label: None,
+            page_width: 612.0,
+            page_height: 792.0,
+            content_bounds: None,
+            text: String::new(),
+            markdown: String::new(),
+            text_items: items
+                .iter()
+                .map(|(t, r)| TextItem {
+                    text: t.to_string(),
+                    ..item(r.clone())
+                })
+                .collect(),
+            projected_lines: vec![],
+            regions: crate::types::Region::default(),
+            graphics: vec![],
+            vector_graphics: None,
+            figures: vec![],
+            projected_item_frames: vec![],
+            struct_nodes: vec![],
+            image_refs: vec![],
+            complexity: None,
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            blocks: None,
+            ocr_deskew: None,
+            auto_upright_turns: 0,
+            model_tables: Vec::new(),
+            model_classes: Vec::new(),
+            model_blocks: blocks
+                .iter()
+                .map(|(c, r, t)| crate::table_model::ModelBlock {
+                    bbox: r.clone(),
+                    class: class(c),
+                    text: t.to_string(),
+                    prec: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn model_blocks_keep_text_the_model_leaves_unclaimed() {
+        // An address the model calls a Table (no table on the page), a heading it reads as Text,
+        // and a two-line paragraph whose second line lies outside every model block (#787).
+        let page = model_page(
+            &[
+                ("Jane Doe", rect(50.0, 100.0, 60.0, 10.0)),
+                ("34 Placeholder Street", rect(50.0, 112.0, 120.0, 10.0)),
+                ("INVOICE No. 2024-0815", rect(50.0, 200.0, 150.0, 14.0)),
+                ("We thank you for", rect(50.0, 300.0, 100.0, 10.0)),
+                ("your order.", rect(50.0, 312.0, 60.0, 10.0)),
+            ],
+            &[
+                (
+                    "Table",
+                    rect(48.0, 98.0, 125.0, 26.0),
+                    "Jane Doe 34 Placeholder Street",
+                ),
+                (
+                    "Heading",
+                    rect(48.0, 198.0, 155.0, 18.0),
+                    "INVOICE No. 2024-0815",
+                ),
+                ("Text", rect(48.0, 298.0, 105.0, 12.0), "We thank you for"),
+            ],
+        );
+        let heuristic = vec![
+            LayoutBlock {
+                text: Some("Jane Doe 34 Placeholder Street".into()),
+                text_item_indices: vec![0, 1],
+                ..LayoutBlock::of("paragraph", Some(rect(50.0, 100.0, 120.0, 22.0)))
+            },
+            LayoutBlock {
+                text: Some("INVOICE No. 2024-0815".into()),
+                level: Some(1),
+                text_item_indices: vec![2],
+                ..LayoutBlock::of("heading", Some(rect(50.0, 200.0, 150.0, 14.0)))
+            },
+            LayoutBlock {
+                text: Some("We thank you for your order.".into()),
+                text_item_indices: vec![3, 4],
+                ..LayoutBlock::of("paragraph", Some(rect(50.0, 300.0, 100.0, 22.0)))
+            },
+        ];
+        let out = with_model_blocks(&page, heuristic);
+        let mut linked: Vec<usize> = out
+            .iter()
+            .flat_map(|b| b.text_item_indices.iter().copied())
+            .collect();
+        linked.sort_unstable();
+        assert_eq!(linked, vec![0, 1, 2, 3, 4], "every item is in one block");
+
+        let texts: Vec<(&str, &str)> = out
+            .iter()
+            .map(|b| (b.kind.as_str(), b.text.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                // the Table-labelled address keeps its heuristic block, whole
+                ("paragraph", "Jane Doe 34 Placeholder Street"),
+                ("heading", "INVOICE No. 2024-0815"),
+                ("paragraph", "We thank you for"),
+                // the line the model block missed: its part of the heuristic paragraph
+                ("paragraph", "your order."),
+            ]
+        );
+        assert_eq!(out[3].text_item_indices, vec![4]);
+        let b = out[3].bbox.as_ref().unwrap();
+        assert_eq!((b.y, b.height), (312.0, 10.0));
     }
 }

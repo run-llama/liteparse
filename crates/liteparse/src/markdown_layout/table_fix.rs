@@ -21,6 +21,8 @@ struct DCell {
     cs: usize,
     text: String,
     bbox: Option<Rect>,
+    /// `text_item_indices` of the cell, moved along with its text by the rules below
+    items: Vec<usize>,
 }
 
 struct Dense {
@@ -330,6 +332,7 @@ fn from_span_rows(rows: &[Vec<SpanCell>], header_rows: usize) -> Option<Dense> {
                 cs,
                 text: sc.text.clone(),
                 bbox: sc.bbox.clone(),
+                items: sc.text_item_indices.clone(),
             });
             c += cs;
         }
@@ -349,6 +352,7 @@ fn from_span_rows(rows: &[Vec<SpanCell>], header_rows: usize) -> Option<Dense> {
                     cs: 1,
                     text: String::new(),
                     bbox: None,
+                    items: Vec::new(),
                 });
             }
         }
@@ -371,7 +375,7 @@ fn to_span_rows(d: &Dense) -> (Vec<Vec<SpanCell>>, usize) {
                 colspan: c.cs as u16,
                 rowspan: c.rs as u16,
                 bbox: c.bbox.clone(),
-                text_item_indices: Vec::new(),
+                text_item_indices: c.items.clone(),
             },
         ));
     }
@@ -468,6 +472,8 @@ fn move_currency(d: &mut Dense) -> Vec<usize> {
             if CURRENCY.contains(&ta.as_str()) {
                 d.cells[b].text = format!("{ta} {}", d.cells[b].text.trim());
                 d.cells[a].text.clear();
+                let moved = std::mem::take(&mut d.cells[a].items);
+                prepend_items(&mut d.cells[b].items, &moved);
                 if !emptied.contains(&c) {
                     emptied.push(c);
                 }
@@ -480,6 +486,9 @@ fn move_currency(d: &mut Dense) -> Vec<usize> {
             {
                 d.cells[a].text = head.trim_end().to_string();
                 d.cells[b].text = format!("{sym} {}", d.cells[b].text.trim());
+                // the symbol came off the end of a's text, so from a's last item
+                let last: Vec<usize> = d.cells[a].items.last().copied().into_iter().collect();
+                prepend_items(&mut d.cells[b].items, &last);
             }
         }
     }
@@ -603,6 +612,8 @@ fn fold_continuation_rows(d: &mut Dense) {
                     if let (Some(x), Some(y)) = (d.cells[j].bbox.clone(), d.cells[k].bbox.clone()) {
                         d.cells[j].bbox = Some(union(x, y));
                     }
+                    let moved = std::mem::take(&mut d.cells[k].items);
+                    append_items(&mut d.cells[j].items, &moved);
                 }
                 remove_row(d, r);
                 continue;
@@ -674,6 +685,8 @@ fn fold_continuation_rows(d: &mut Dense) {
             if let (Some(x), Some(y)) = (d.cells[a].bbox.clone(), d.cells[b].bbox.clone()) {
                 d.cells[a].bbox = Some(union(x, y));
             }
+            let moved = std::mem::take(&mut d.cells[b].items);
+            append_items(&mut d.cells[a].items, &moved);
         }
         remove_row(d, r);
     }
@@ -697,6 +710,22 @@ fn remove_row(d: &mut Dense, r: usize) {
         }
     }
     d.n_rows -= 1;
+}
+
+/// Add `more` after `items`, keeping each index once (the cell's reading order).
+fn append_items(items: &mut Vec<usize>, more: &[usize]) {
+    for &i in more {
+        if !items.contains(&i) {
+            items.push(i);
+        }
+    }
+}
+
+/// Put `more` before `items` (text moved in ahead of the cell's own), keeping each index once.
+fn prepend_items(items: &mut Vec<usize>, more: &[usize]) {
+    let mut out = more.to_vec();
+    append_items(&mut out, items);
+    *items = out;
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -1012,6 +1041,101 @@ mod tests {
                 vec!["Bath", "6,485", "4.1"]
             ]
         );
+    }
+
+    /// A cell read from the text items `items`.
+    fn sci(t: &str, items: &[usize]) -> SpanCell {
+        SpanCell {
+            text_item_indices: items.to_vec(),
+            ..sc(t)
+        }
+    }
+
+    fn item_ids(rows: &[Vec<SpanCell>]) -> Vec<Vec<Vec<usize>>> {
+        rows.iter()
+            .map(|r| r.iter().map(|c| c.text_item_indices.clone()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn cleanup_keeps_each_cells_text_items() {
+        // a plain table, unchanged by the rules, keeps its cells' items (#787)
+        let mut b = Block::Table {
+            header: Some(vec![
+                Cell::sourced("Item", Rect::default(), vec![0]),
+                Cell::sourced("2024", Rect::default(), vec![1]),
+            ]),
+            rows: vec![vec![
+                Cell::sourced("Cash", Rect::default(), vec![2]),
+                Cell::sourced("10", Rect::default(), vec![3]),
+            ]],
+        };
+        fix_block(&mut b);
+        let Block::Table { header, rows } = &b else {
+            panic!()
+        };
+        assert_eq!(header.as_ref().unwrap()[1].text_item_indices, vec![1]);
+        assert_eq!(rows[0][0].text_item_indices, vec![2]);
+
+        // a currency cell's item moves with its symbol, ahead of the value's
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sci("Item", &[0]), sc(""), sci("2024", &[1])],
+                vec![sci("Appliances", &[2]), sci("$", &[3]), sci("14,046", &[4])],
+                vec![sci("Bath", &[5]), sc(""), sci("6,485", &[6])],
+            ],
+            header_rows: 1,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(texts(&rows)[1], vec!["Appliances", "$ 14,046"]);
+        assert_eq!(item_ids(&rows)[1], vec![vec![2], vec![3, 4]]);
+
+        // a symbol glued to a value: its item feeds both cells
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sci("A", &[0]), sci("8.8 % $", &[1]), sci("13,917", &[2])],
+                vec![sci("B", &[3]), sci("4.3", &[4]), sci("6,630", &[5])],
+            ],
+            header_rows: 0,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(item_ids(&rows)[0], vec![vec![0], vec![1], vec![1, 2]]);
+
+        // a folded continuation row's items join the cell it continues
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sci("Title", &[0]), sci("Page", &[1]), sci("Dated", &[2])],
+                vec![
+                    sci("Independent Distributors", &[3]),
+                    sci("CW-CGL", &[4]),
+                    sci("06/01/18", &[5]),
+                ],
+                vec![sc(""), sci("FOOD.EXCLPRODUCTS", &[6]), sc("")],
+                vec![
+                    sci("Independent Distributors", &[7]),
+                    sci("CW-CGL", &[8]),
+                    sci("06/01/18", &[9]),
+                ],
+                vec![
+                    sci("Other", &[10]),
+                    sci("CW-X", &[11]),
+                    sci("06/01/18", &[12]),
+                ],
+            ],
+            header_rows: 1,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(texts(&rows)[1][1], "CW-CGL FOOD.EXCLPRODUCTS");
+        assert_eq!(item_ids(&rows)[1][1], vec![4, 6]);
     }
 
     #[test]
