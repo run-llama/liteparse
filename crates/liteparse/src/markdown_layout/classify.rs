@@ -4,7 +4,7 @@ use super::blocks::{Block, Cell, PositionedBlock, paragraph_from_accum};
 use super::headings::{
     HEADING_MAX_TEXT_CHARS, MAX_HEADING_LEVELS, heading_level_for, heading_size_of,
     is_caption_line, is_toc_title, looks_like_bold_heading, looks_like_numbered_bold_heading,
-    outline_heading_level, page_is_toc, struct_heading_level,
+    normalize_outline_text, outline_heading_match, page_is_toc, struct_heading_level,
 };
 use super::hr::detect_horizontal_rules;
 use super::inline::{
@@ -77,10 +77,73 @@ enum Interruption {
     /// A divider rule, carrying the region of the stroke that produced it.
     Hr(crate::types::Rect),
     Figure(crate::types::ImageRef),
-    /// A ruled table detected by the global pass, already fully built. Emitted
-    /// at its top-y position like other interruptions; its lines were pulled
-    /// out of the region pipeline so it won't be re-detected per-region.
+    /// A ruled table that the global pass built, or a caption of that table.
+    /// The classifier puts it at its top y, the same as other interruptions.
+    /// The global pass removes its lines from the region pipeline, so the
+    /// region pass does not find the table again.
     Table(super::blocks::PositionedBlock),
+}
+
+#[derive(Clone, Copy)]
+struct HeadingRun<'a> {
+    level: u8,
+    last_line: usize,
+    outline: Option<&'a OutlineTarget>,
+}
+
+/// Find a complete wrapped bookmark title without consuming any lines on a
+/// partial match. The normal heading-flow checks still decide how to emit it.
+fn complete_outline_heading(
+    lines: &[ProjectedLine],
+    start: usize,
+    entry: &OutlineTarget,
+    page: &ParsedPage,
+    outline: &[OutlineTarget],
+    table_covered: &std::collections::HashSet<usize>,
+    interruptions: &[f32],
+) -> Option<usize> {
+    let title = normalize_outline_text(&entry.title);
+    let mut matched = normalize_outline_text(lines[start].text.trim());
+    if matched.is_empty() || matched == title || !title.starts_with(&matched) {
+        return None;
+    }
+    if title.chars().count() > HEADING_MAX_TEXT_CHARS {
+        return None;
+    }
+    // A short bounded lookahead avoids considering an entire paragraph as a
+    // title while supporting ordinary wrapped headings.
+    const MAX_OUTLINE_HEADING_LINES: usize = 8;
+    for end in (start + 1)..lines.len().min(start + MAX_OUTLINE_HEADING_LINES) {
+        let previous = &lines[end - 1];
+        let next = &lines[end];
+        let text = next.text.trim();
+        if text.is_empty()
+            || table_covered.contains(&end)
+            || next.all_mono
+            || next.in_figure
+            || is_rotated_line(next)
+            || decorative_divider_kind(text).is_some()
+            || parse_list_marker(text).is_some()
+            || struct_heading_level(next, &page.struct_nodes).is_some()
+            || outline_heading_match(next, page.page_height, outline, text, Some(entry)).is_some()
+            || next.bbox.y <= previous.bbox.y
+            || interruptions
+                .iter()
+                .any(|y| *y > previous.bbox.y && *y <= next.bbox.y)
+            || !continues_heading(previous, next)
+        {
+            return None;
+        }
+        matched.push(' ');
+        matched.push_str(&normalize_outline_text(text));
+        if matched == title {
+            return Some(end);
+        }
+        if !title.starts_with(&matched) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Returns true if any span on the line is rotated more than ~5° off
@@ -496,6 +559,27 @@ pub fn classify_page_with_filters(
             .iter()
             .map(|&i| lines[i].bbox.y)
             .fold(f32::INFINITY, f32::min);
+        // The run's interstitials (a caption above a ruled grid, see
+        // `tables::take_title_rows`) come from consumed lines, so they print
+        // here, above the table. The sort below is stable, so they stay first.
+        for note in run
+            .interstitials
+            .iter()
+            .filter(|n| !n.text.trim().is_empty())
+        {
+            global_ruled_tables.push((
+                top_y,
+                PositionedBlock::sourced(
+                    Block::Paragraph {
+                        text: escape_inline(&collapse_whitespace(&note.text)),
+                        bold: false,
+                        italic: false,
+                    },
+                    note.bbox.clone(),
+                    note.text_item_indices.clone(),
+                ),
+            ));
+        }
         global_ruled_tables.push((
             top_y,
             PositionedBlock::sourced(run.block, run.bbox, run.item_indices),
@@ -524,7 +608,10 @@ pub fn classify_page_with_filters(
     // TOC pages are skipped: their split number/title/page-number leaves
     // baseline-align perfectly and fuse into a convincing-but-wrong table.
     let mut cross_merged_owned: Option<Vec<ProjectedLine>> = None;
-    let mut cross_region_runs: Vec<(Vec<u16>, Vec<super::tables::TableRun>)> = Vec::new();
+    // Paths are not unique: separate merges can share an ancestor.
+    // Cache against the exact fused line range, updating it after each splice.
+    let mut cross_region_runs: Vec<(std::ops::Range<usize>, Vec<super::tables::TableRun>)> =
+        Vec::new();
     for _ in 0..3 {
         if toc_page {
             break;
@@ -535,10 +622,26 @@ pub fn classify_page_with_filters(
         };
         let mut next: Vec<ProjectedLine> = Vec::with_capacity(cur.len());
         next.extend_from_slice(&cur[..m.start]);
-        let merged_path = m.merged[0].region_path.clone();
+        let merged_start = m.start + m.before.len();
+        let merged_end = merged_start + m.merged.len();
+        let spliced_end = merged_end + m.after.len();
+        next.extend(m.before);
         next.extend(m.merged);
+        next.extend(m.after);
         next.extend_from_slice(&cur[m.end..]);
-        cross_region_runs.push((merged_path, m.runs));
+        cross_region_runs.retain_mut(|(range, _)| {
+            if range.end <= m.start {
+                true
+            } else if range.start >= m.end {
+                range.start = spliced_end + (range.start - m.end);
+                range.end = spliced_end + (range.end - m.end);
+                true
+            } else {
+                // A later merge consumed these rows; its runs replace theirs.
+                false
+            }
+        });
+        cross_region_runs.push((merged_start..merged_end, m.runs));
         cross_merged_owned = Some(next);
     }
     let lines: &[ProjectedLine] = cross_merged_owned.as_deref().unwrap_or(lines);
@@ -559,7 +662,14 @@ pub fn classify_page_with_filters(
         while s < lines.len() {
             let path = &lines[s].region_path;
             let mut e = s + 1;
-            while e < lines.len() && lines[e].region_path == *path {
+            // Adjacent merges may share a path. Keep their validated table
+            // slices separate so each exact-range cache remains usable.
+            while e < lines.len()
+                && lines[e].region_path == *path
+                && !cross_region_runs
+                    .iter()
+                    .any(|(range, _)| range.start == e || range.end == e)
+            {
                 e += 1;
             }
             region_ranges.push((s, e));
@@ -637,7 +747,7 @@ pub fn classify_page_with_filters(
         let region_start = blocks.len();
         let precomputed_tables = cross_region_runs
             .iter()
-            .find(|(path, _)| *path == lines[rstart].region_path)
+            .find(|(range, _)| *range == (rstart..rend))
             .map(|(_, runs)| runs.clone());
         let region_blocks = classify_region(
             region_lines,
@@ -667,8 +777,14 @@ pub fn classify_page_with_filters(
     // detection and cross-column paragraph continuation.
     let mut blocks = stitch_regions(blocks, &region_boundaries);
     for b in blocks.iter_mut() {
-        super::table_fix::fix_block(&mut b.block);
-        super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        // A table with covered cells gets its clean-up and its decorations in
+        // `merge_spanned_tables`, after the repeated-header split.
+        if super::table_fix::has_covered_cells(&b.block) {
+            super::table_fix::defer_fix(&mut b.block);
+        } else {
+            super::table_fix::fix_block(&mut b.block);
+            super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        }
     }
     blocks.extend(footer_lines.iter().map(|line| {
         PositionedBlock::sourced(
@@ -833,8 +949,10 @@ fn classify_region(
 ) -> Vec<PositionedBlock> {
     let mut blocks: Vec<PositionedBlock> = Vec::new();
     let mut state = FlowState::default();
-    let mut heading_run: Option<(u8, usize)> = None;
+    let mut heading_run: Option<HeadingRun<'_>> = None;
     let rotated_content = rotated_text_is_content(page);
+    // (first line, last line, outline level) for a fully verified title.
+    let mut outline_heading_run: Option<(usize, usize, u8)> = None;
     // Track whether we've already emitted a TOC title on this page. Once seen,
     // any subsequent line matching `is_toc_title` (e.g. "Index", "List of
     // Figures") is a TOC entry pointing at that chapter, not another title,
@@ -852,16 +970,25 @@ fn classify_region(
     let heuristic = heuristic_tables_mode(page);
     let ruled_runs = match heuristic {
         // bordered text panels read as ruled tables too: same prose test as the borderless runs
+        // A run with merged cells (`filled_without_merges` is `Some`) passed this
+        // test on its build without merges (see `build_ruled_table_from`). Its
+        // merged cells hold more words, so the test does not read them.
         HeuristicTables::Smart => {
             detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height)
                 .into_iter()
-                .filter(|run| !table_block_is_prose(&run.block))
+                .filter(|run| {
+                    run.filled_without_merges.is_some() || !table_block_is_prose(&run.block)
+                })
                 .collect()
         }
         HeuristicTables::On => {
             detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height)
         }
     };
+    // Invalid cached spans must be redetected from these lines, not clamped:
+    // stale cells could silently replace unrelated text.
+    let precomputed_tables = precomputed_tables
+        .filter(|runs| runs.iter().all(|r| r.start < r.end && r.end <= lines.len()));
     let borderless_runs = match heuristic {
         HeuristicTables::On => precomputed_tables
             .unwrap_or_else(|| detect_tables_banded(lines, rule_segments, page.page_height)),
@@ -878,7 +1005,11 @@ fn classify_region(
     // the cells, so such a run is read as text: every value kept, no grid.
     let (table_runs, vetoed): (Vec<_>, Vec<_>) = merge_table_runs(ruled_runs, borderless_runs)
         .into_iter()
-        .filter(|run| super::tables::run_text_kept(run, lines).is_none_or(|kept| kept >= 0.7))
+        .filter(|run| run.start < run.end && run.end <= lines.len())
+        .filter(|run| {
+            super::tables::run_text_kept(run, lines)
+                .is_none_or(|kept| kept >= super::tables::TABLE_MIN_TEXT_KEPT)
+        })
         .partition(|run| {
             heuristic != HeuristicTables::Smart
                 || !model_vetoes_table(page, &lines[run.start..run.end])
@@ -952,6 +1083,7 @@ fn classify_region(
         .filter(|(y, kind)| matches!(kind, Interruption::Table(_)) || !in_table_band(*y))
         .collect();
     region_interruptions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let interruption_positions: Vec<f32> = region_interruptions.iter().map(|(y, _)| *y).collect();
     let mut interruptions = region_interruptions.into_iter().peekable();
 
     // Outside tables, a line whose only sideways text is a stray OCR glyph
@@ -1103,13 +1235,29 @@ fn classify_region(
         // Promoting them to `##` shreds the document's heading structure (a
         // TOC page is just `# Contents`). Tagged-PDF struct levels are explicit
         // and still win.
-        let outline_level = tagged_level.or_else(|| {
-            if toc_suppress {
-                None
-            } else {
-                outline_heading_level(line, page.page_height, outline, text)
-            }
-        });
+        let outline_match = if tagged_level.is_none() && !toc_suppress {
+            outline_heading_match(line, page.page_height, outline, text, None)
+        } else {
+            None
+        };
+        if let Some(entry) = outline_match
+            && let Some(end) = complete_outline_heading(
+                lines,
+                line_idx,
+                entry,
+                page,
+                outline,
+                &table_covered,
+                &interruption_positions,
+            )
+        {
+            outline_heading_run = Some((line_idx, end, entry.level));
+        }
+        let continuation_level = outline_heading_run
+            .and_then(|(start, end, level)| (line_idx > start && line_idx <= end).then_some(level));
+        let outline_level = tagged_level
+            .or_else(|| outline_match.map(|entry| entry.level))
+            .or(continuation_level);
         // Rotated lines (margin stamps like a sideways "arXiv:…" watermark) are
         // excluded from `build_heading_map`, but their size can still coincide
         // with a map entry built from horizontal text. Suppress font-size
@@ -1260,8 +1408,8 @@ fn classify_region(
         if level.is_none()
             && cont_looks_like_heading
             && heading_directly_above
-            && let Some((run_level, run_idx)) = heading_run.as_ref()
-            && continues_heading(&lines[*run_idx], line)
+            && let Some(run) = heading_run
+            && continues_heading(&lines[run.last_line], line)
             && let Some(PositionedBlock {
                 block:
                     Block::Heading {
@@ -1271,31 +1419,42 @@ fn classify_region(
                 bbox: heading_bbox,
                 text_item_indices: heading_items,
             }) = blocks.last_mut()
-            && *last_level == *run_level
+            && *last_level == run.level
         {
             // The continuation line is part of the same heading.
             Rect::extend(heading_bbox, &line.bbox);
             let combined_chars = htext.chars().count() + 1 + text.chars().count();
             if combined_chars <= HEADING_MAX_TEXT_CHARS {
-                let run_level = *run_level;
                 if debug {
                     eprintln!(
                         "[MD heading-wrap-uncond] merge h{} '{}' <- '{}' (prev_idx={} cur_idx={} combined={})",
-                        run_level,
+                        run.level,
                         htext.chars().take(40).collect::<String>(),
                         text.chars().take(60).collect::<String>(),
-                        run_idx,
+                        run.last_line,
                         line_idx,
                         combined_chars
                     );
                 }
                 append_inline_continuation(htext, text, &collapse_whitespace(text));
                 heading_items.extend_from_slice(&line.span_item_indices);
-                heading_run = Some((run_level, line_idx));
+                heading_run = Some(HeadingRun {
+                    last_line: line_idx,
+                    ..run
+                });
                 continue;
             }
         }
         if let Some(level) = level {
+            // Only a complete match to a different bookmark is an unambiguous
+            // new heading; preserve the normal fallback for partial matches.
+            let starts_new_outline = heading_run
+                .and_then(|run| run.outline)
+                .zip(outline_match)
+                .is_some_and(|(previous, current)| {
+                    !std::ptr::eq(previous, current)
+                        && normalize_outline_text(text) == normalize_outline_text(&current.title)
+                });
             // Merge a wrapped continuation into the heading directly above when
             // it flows as one block: same level, the heading is still the last
             // emitted block, and the line continues the paragraph. A real
@@ -1303,10 +1462,12 @@ fn classify_region(
             // so only a genuinely multi-line heading/caption merges here.
             // Without `heading_directly_above`, demotion below would overwrite
             // the pending paragraph and drop its text.
+            // Two lines matching different bookmarks begin distinct headings.
             if heading_directly_above
-                && let Some((run_level, run_idx)) = heading_run.as_ref()
-                && *run_level == level
-                && continues_heading(&lines[*run_idx], line)
+                && !starts_new_outline
+                && let Some(run) = heading_run
+                && run.level == level
+                && continues_heading(&lines[run.last_line], line)
                 && let Some(PositionedBlock {
                     block:
                         Block::Heading {
@@ -1314,6 +1475,7 @@ fn classify_region(
                             text: htext,
                         },
                     text_item_indices: heading_items,
+                    bbox: heading_bbox,
                     ..
                 }) = blocks.last_mut()
                 && *last_level == level
@@ -1335,17 +1497,21 @@ fn classify_region(
                     state.paragraph = Some(ParaAccum {
                         raw: demoted.clone(),
                         inline: demoted,
-                        last: lines[*run_idx].clone(),
+                        last: lines[run.last_line].clone(),
                         uniform: None,
-                        bbox: Some(lines[*run_idx].bbox.clone()),
+                        bbox: Some(lines[run.last_line].bbox.clone()),
                         item_indices,
                     });
                     heading_run = None;
                     demoted_heading = true;
                 } else {
+                    Rect::extend(heading_bbox, &line.bbox);
                     append_inline_continuation(htext, text, &collapse_whitespace(text));
                     heading_items.extend_from_slice(&line.span_item_indices);
-                    heading_run = Some((level, line_idx));
+                    heading_run = Some(HeadingRun {
+                        last_line: line_idx,
+                        ..run
+                    });
                     continue;
                 }
             }
@@ -1369,7 +1535,11 @@ fn classify_region(
                     Some(line.bbox.clone()),
                     line.span_item_indices.clone(),
                 ));
-                heading_run = Some((level, line_idx));
+                heading_run = Some(HeadingRun {
+                    level,
+                    last_line: line_idx,
+                    outline: outline_match,
+                });
                 continue;
             }
         }
@@ -1512,7 +1682,11 @@ fn classify_region(
             ));
             // Arm the heading_run so a wrapped continuation on the next line
             // merges into this heading instead of emitting as a second one.
-            heading_run = Some((level, line_idx));
+            heading_run = Some(HeadingRun {
+                level,
+                last_line: line_idx,
+                outline: None,
+            });
             continue;
         }
 
@@ -1804,6 +1978,128 @@ mod tests {
     };
     use super::*;
     use crate::types::TextItem;
+
+    // Hand-built multi-sibling paths exercise cache collisions. The binary
+    // control uses the child indices emitted by the current XY-cut projector;
+    // this fixture does not reproduce projection from a PDF.
+    #[test]
+    fn synthetic_separate_tables_with_common_region_path() {
+        for counts in [[8, 7], [7, 8], [8, 8]] {
+            for binary_paths in [false, true] {
+                separate_tables_with_common_region_path(counts, binary_paths);
+            }
+        }
+    }
+
+    fn separate_tables_with_common_region_path(counts: [usize; 2], binary_paths: bool) {
+        let mut lines = Vec::new();
+        for (table, count, top) in [(0, counts[0], 100.0), (1, counts[1], 400.0)] {
+            for side in 0..2 {
+                for row in 0..count {
+                    let label = format!("Item{table}row{row}");
+                    let number = format!("{}", 100 + table * 10 + row);
+                    let cells = if side == 0 {
+                        vec![(label.as_str(), 50.0)]
+                    } else {
+                        vec![(number.as_str(), 250.0), ("42", 350.0)]
+                    };
+                    let mut l = line_with_spans(&cells, top + row as f32 * 20.0, 10.0);
+                    l.region_path = if binary_paths {
+                        if table == 0 {
+                            vec![0, side as u16]
+                        } else {
+                            vec![1, 1, side as u16]
+                        }
+                    } else {
+                        vec![(table * 3 + side) as u16, 0]
+                    };
+                    lines.push(l);
+                }
+            }
+            if table == 0 {
+                let mut divider = line("Separate section", 50.0, 320.0, 10.0, 10.0);
+                divider.region_path = if binary_paths { vec![1, 0] } else { vec![2] };
+                lines.push(divider);
+            }
+        }
+        let p = page(lines);
+        let blocks = classify_page(&p, &[]);
+        let md = render_blocks(&blocks);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b.block, Block::Table { .. }))
+                .count(),
+            2,
+            "{md}"
+        );
+        for (table, count) in counts.into_iter().enumerate() {
+            for row in 0..count {
+                assert_eq!(
+                    md.matches(&format!("Item{table}row{row}")).count(),
+                    1,
+                    "{md}"
+                );
+                assert_eq!(
+                    md.matches(&format!("{}", 100 + table * 10 + row)).count(),
+                    1,
+                    "{md}"
+                );
+            }
+        }
+        assert!(md.contains("Separate section"), "{md}");
+    }
+
+    #[test]
+    fn synthetic_adjacent_direct_tables_keep_cached_runs() {
+        for binary_paths in [false, true] {
+            let mut lines = Vec::new();
+            for table in 0..2 {
+                for side in 0..2 {
+                    for row in 0..4 {
+                        let text = match (side, row) {
+                            (0, 0) => "Area".to_string(),
+                            (1, 0) => "Competence".to_string(),
+                            (0, _) => format!("{row}. Sample label T{table}"),
+                            _ => format!(
+                                "{row}.1 Valuing sustainability {row}.2 Supporting fairness"
+                            ),
+                        };
+                        let mut l = line_with_spans(
+                            &[(&text, if side == 0 { 50.0 } else { 250.0 })],
+                            100.0 + table as f32 * 300.0 + row as f32 * 50.0,
+                            10.0,
+                        );
+                        l.region_path = if binary_paths {
+                            vec![table, side]
+                        } else {
+                            vec![table * 2 + side, 0]
+                        };
+                        lines.push(l);
+                    }
+                }
+            }
+            let blocks = classify_page(&page(lines), &[]);
+            let md = render_blocks(&blocks);
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter(|b| matches!(b.block, Block::Table { .. }))
+                    .count(),
+                2,
+                "{md}"
+            );
+            for table in 0..2 {
+                for row in 1..4 {
+                    assert_eq!(
+                        md.matches(&format!("{row}. Sample label T{table}")).count(),
+                        1,
+                        "{md}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn blocks_report_the_region_they_were_read_from() {
@@ -2721,7 +3017,7 @@ enum HeuristicTables {
 /// text runs on down each column (a cell that doesn't end a sentence over one that
 /// starts lowercase). The same test as `table_model::Grid::is_prose`; the borderless
 /// detector's false tables on multi-column reports look like this, real tables don't.
-fn table_block_is_prose(block: &Block) -> bool {
+pub(super) fn table_block_is_prose(block: &Block) -> bool {
     let grid: Vec<Vec<&str>> = match block {
         Block::Table { header, rows } => header
             .iter()
@@ -2870,7 +3166,7 @@ fn model_heading(page: &ParsedPage, line: &ProjectedLine) -> Option<(f32, f32, f
 /// A projected (upright-frame) box mapped back to page space through the page's
 /// `projected_item_frames`: the union of the original boxes of the items whose projected
 /// centres fall inside it. None when no item does.
-fn frame_page_box(b: &Rect, frames: &[(Rect, Rect)]) -> Option<Rect> {
+pub(crate) fn frame_page_box(b: &Rect, frames: &[(Rect, Rect)]) -> Option<Rect> {
     let mut out: Option<Rect> = None;
     for (proj, orig) in frames {
         let (cx, cy) = (proj.x + proj.width / 2.0, proj.y + proj.height / 2.0);

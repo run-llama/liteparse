@@ -220,6 +220,60 @@ struct PageExtraction {
     flattened_form_widgets: bool,
 }
 
+/// If >= 70% of the page's non-whitespace native glyphs share one non-zero
+/// visual quarter-turn rotation (90°, 180°, or 270°), return the CW quarter
+/// turns (1, 2, or 3) needed to bring the page upright.
+fn detect_native_page_rotation(page: &pdfium::Page) -> u8 {
+    let page_rotation = page.rotation();
+    // Only auto-upright pages that actually carry a non-zero PDF /Rotate;
+    // portrait pages (/Rotate 0) with a sideways landscape table are handled
+    // downstream without rotating the whole page.
+    if page_rotation == 0 {
+        return 0;
+    }
+    let Ok(text_page) = page.text() else {
+        return 0;
+    };
+    let count = text_page.char_count();
+    if count < 20 {
+        return 0;
+    }
+    let mut chars = [0usize; 4];
+    let mut total = 0usize;
+    for i in 0..count {
+        let ch = text_page.char_at_unchecked(i);
+        let u = ch.unicode();
+        if u <= 0x20 || char::from_u32(u).is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let angle = ch.angle();
+        if angle < 0.0 {
+            continue;
+        }
+        let visual = if ch.font_size() < 0.0 {
+            angle + std::f32::consts::PI
+        } else {
+            angle
+        };
+        let deg = adjust_angle_for_rotation(visual, page_rotation).to_degrees();
+        let q = ((deg.rem_euclid(360.0) / 90.0).round() as usize) % 4;
+        chars[q] += 1;
+        total += 1;
+        if total >= 400 {
+            break;
+        }
+    }
+    if total < 20 {
+        return 0;
+    }
+    let (q, &top) = chars.iter().enumerate().max_by_key(|&(_, c)| *c).unwrap();
+    if q != 0 && (top as f32) >= (total as f32) * 0.7 {
+        ((4 - q) % 4) as u8
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_single_page(
     document: &Document,
@@ -234,7 +288,14 @@ fn extract_single_page(
     let mut images = Vec::new();
     let mut image_error_count = 0u32;
     let mut flattened_form_widgets = false;
-    let page = document.page(page_index)?;
+    let mut page = document.page(page_index)?;
+    let auto_upright_turns = detect_native_page_rotation(&page);
+    if auto_upright_turns != 0 {
+        let new_rot = (page.rotation() + auto_upright_turns as i32).rem_euclid(4);
+        page.set_rotation(new_rot);
+        drop(page);
+        page = document.page(page_index)?;
+    }
     let raw_page_width = page.width();
     let raw_page_height = page.height();
     let view_box = page.view_box().unwrap_or(RectF {
@@ -416,6 +477,7 @@ fn extract_single_page(
     Ok(PageExtraction {
         page: LitePage {
             ocr_deskew: None,
+            auto_upright_turns,
             page_number: page_number as usize,
             page_label: document.page_label(page_index),
             page_width,
@@ -522,6 +584,8 @@ pub struct ExtractionOutputOptions {
     pub split_scripts: bool,
     /// Keep native text hidden by rectangular clips (e.g. overflow in a fixed-height cell).
     pub keep_clipped_text: bool,
+    /// Keep native typographic quotes and dashes instead of folding them to ASCII.
+    pub preserve_punctuation: bool,
 }
 
 fn non_empty(value: &Option<String>) -> Option<String> {
@@ -612,6 +676,20 @@ fn assign_links(items: &mut [TextItem], links: &[PdfLink]) {
     const MULTILINE_DROP_FACTOR: f32 = 1.8;
     for link in links {
         let r = &link.rect;
+        // Styled output renders an item's weight pieces, so each takes the link it sits in.
+        for piece in items.iter_mut().flat_map(|it| it.style_pieces.iter_mut()) {
+            let cx = piece.x + piece.width / 2.0;
+            let cy = piece.y + piece.height / 2.0;
+            if piece.link.is_none()
+                && cx >= r.left
+                && cx <= r.right
+                && cy >= r.top
+                && cy <= r.bottom
+                && (r.bottom - r.top) <= MULTILINE_DROP_FACTOR * piece.height
+            {
+                piece.link = Some(link.uri.clone());
+            }
+        }
         let covered: Vec<usize> = items
             .iter()
             .enumerate()
@@ -873,7 +951,16 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
     // 3. Materialize `style_pieces` for items with mixed per-word strike/underline
     for (idx, item) in items.iter_mut().enumerate() {
         let wf = &word_flags[idx];
-        if wf.is_empty() || !item.style_pieces.is_empty() {
+        if !item.style_pieces.is_empty() {
+            // Weight pieces: split each further where its words' decorations change.
+            let pieces = std::mem::take(&mut item.style_pieces);
+            for piece in pieces {
+                item.style_pieces
+                    .extend(decorate_weight_piece(piece, &item.words, wf, item));
+            }
+            continue;
+        }
+        if wf.is_empty() {
             continue;
         }
         let first = wf[0];
@@ -916,6 +1003,63 @@ fn assign_text_decorations(items: &mut [TextItem], graphics: &[GraphicPrimitive]
         item.underline = false;
         item.style_pieces = pieces;
     }
+}
+
+/// A weight piece with the strike / underline of the item's words inside it, split where they
+/// change. A piece whose words reach past its edges (a weight switch inside a word) takes its
+/// words' majority instead.
+fn decorate_weight_piece(
+    mut piece: TextItem,
+    words: &[WordBox],
+    flags: &[(bool, bool)],
+    item: &TextItem,
+) -> Vec<TextItem> {
+    let (x0, x1) = (piece.x, piece.x + piece.width);
+    let inside: Vec<(&WordBox, (bool, bool))> = words
+        .iter()
+        .zip(flags.iter().copied())
+        .filter(|(w, _)| (x0..=x1).contains(&(w.x + w.width * 0.5)))
+        .collect();
+    let Some(&(_, first)) = inside.first() else {
+        piece.strike = item.strike;
+        piece.underline = item.underline;
+        return vec![piece];
+    };
+    let whole = inside
+        .iter()
+        .all(|(w, _)| w.x >= x0 - 0.5 && w.x + w.width <= x1 + 0.5)
+        && inside
+            .iter()
+            .map(|(w, _)| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            == piece.text;
+    if !whole || inside.iter().all(|&(_, f)| f == first) {
+        let n = inside.len();
+        piece.strike = inside.iter().filter(|(_, f)| f.0).count() * 2 > n;
+        piece.underline = inside.iter().filter(|(_, f)| f.1).count() * 2 > n;
+        return vec![piece];
+    }
+    let mut out: Vec<TextItem> = Vec::new();
+    for group in inside.chunk_by(|a, b| a.1 == b.1) {
+        let text = group
+            .iter()
+            .map(|(w, _)| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let left = group.iter().map(|(w, _)| w.x).fold(f32::INFINITY, f32::min);
+        let right = group
+            .iter()
+            .map(|(w, _)| w.x + w.width)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut sub = piece.clone();
+        sub.text = text;
+        sub.x = left;
+        sub.width = (right - left).max(0.0);
+        (sub.strike, sub.underline) = group[0].1;
+        out.push(sub);
+    }
+    out
 }
 
 /// Mark text items whose vertical *middle* band is crossed by a thin horizontal
@@ -1764,13 +1908,19 @@ pub(crate) fn is_combining_mark(c: char) -> bool {
 /// Fold typographic punctuation to its ASCII equivalent so extracted text
 /// matches plain-ASCII transcriptions: curly quotes → `'`/`"`, the dash family
 /// (en/em/figure/non-breaking/minus) → `-`. Applied to every decoded character
-/// at extraction time so all output formats are consistent.
-fn normalize_punct(c: char) -> char {
+/// at extraction time so all output formats are consistent. `keep_typographic`
+/// (the `normalize_punctuation: false` opt-out) skips the quote/dash folding;
+/// math alphanumerics are always folded.
+fn normalize_punct(c: char, keep_typographic: bool) -> char {
     match c {
-        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => '\'',
-        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => '"',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' if !keep_typographic => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' if !keep_typographic => '"',
         '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-        | '\u{2212}' => '-',
+        | '\u{2212}'
+            if !keep_typographic =>
+        {
+            '-'
+        }
         '\u{1D400}'..='\u{1D7FF}' => fold_math_alphanumeric(c),
         _ => c,
     }
@@ -1945,6 +2095,91 @@ fn tracking_line(
     out.1.extend((start..end).map(|k| (k, tracking)));
 }
 
+/// Word spaces PDFium never puts on the text page. Word exports often draw the space
+/// between a heading number and its title as its own text object (`(51-8.1)Tj 1.39 0 Td
+/// ( )Tj 0.16 0 Td (Savings...)Tj`). When the font's space glyph has no outline, that
+/// object's box has zero width and PDFium skips it, so the gap is left to PDFium's own
+/// space heuristic, which misses a word space set narrower than usual ("51-8.1Savings").
+/// The skipped object still marks the word break: this keeps the viewport origin of every
+/// top-level zero-width text object that draws at least one glyph, so the missing-space
+/// recovery can honour it. Objects that draw nothing (an empty `()Tj`, or a `BT`…`ET` that
+/// only sets a font, which many generators emit mid-word) are not word breaks, and neither
+/// is a space marked as standing for other text: InDesign draws one at each hyphenation
+/// point inside `/Span << /ActualText (\xAD) >>` ("com-parability"). Nor is a thin space
+/// (`/ActualText <feff2009>`), which PMC sets around operators ("n = 7,505", "< 0.001") where
+/// the text has none. Built only when the recovery first needs it, once per page for both
+/// extraction passes.
+struct DroppedSpaces {
+    /// (y, x, content-stream index) of each such object, sorted by y.
+    origins: Vec<(f32, f32, usize)>,
+    /// Content-stream index of every top-level text object, by `PageObject::id`.
+    order: std::collections::HashMap<usize, usize>,
+}
+
+/// Thin, hair, six-per-em and narrow no-break spaces: spacing inside a token, not a word
+/// break.
+fn is_thin_space(c: char) -> bool {
+    matches!(c, '\u{2006}' | '\u{2009}' | '\u{200A}' | '\u{202F}')
+}
+
+impl DroppedSpaces {
+    fn new(page: &Page, vp_xform: &pdfium::ViewportTransform) -> Self {
+        let mut origins = Vec::new();
+        let mut order = std::collections::HashMap::new();
+        for index in 0..page.object_count() {
+            let Some(object) = page.object(index) else {
+                continue;
+            };
+            if object.kind() != pdfium::PageObjectKind::Text {
+                continue;
+            }
+            order.insert(object.id(), index);
+            let Some(b) = object.bounds() else {
+                continue;
+            };
+            if (b.right - b.left).abs() < 0.01
+                && (b.top - b.bottom).abs() < 0.01
+                && object.glyph_codes().is_some_and(|c| !c.is_empty())
+                && object.actual_text().is_none_or(|t| {
+                    !t.is_empty() && t.chars().all(|c| c.is_whitespace() && !is_thin_space(c))
+                })
+            {
+                let (x, y) = vp_xform.transform_point(b.left, b.bottom);
+                origins.push((y, x, index));
+            }
+        }
+        origins.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { origins, order }
+    }
+
+    /// Whether a skipped text object sits on `baseline` (within `y_tol`) with its origin
+    /// after `after` and no further than `before` along the line, and is drawn between the
+    /// objects of the two glyphs around the gap (`prev_object`, `next_object`). The content
+    /// order keeps a space object that belongs to other text (a cell's trailing space under a
+    /// right-aligned number, say) from splitting a word it happens to lie inside.
+    fn between(
+        &self,
+        baseline: f32,
+        y_tol: f32,
+        (after, before): (f32, f32),
+        (prev_object, next_object): (Option<usize>, Option<usize>),
+    ) -> bool {
+        let (Some(&prev), Some(&next)) = (
+            prev_object.and_then(|o| self.order.get(&o)),
+            next_object.and_then(|o| self.order.get(&o)),
+        ) else {
+            return false;
+        };
+        let start = self
+            .origins
+            .partition_point(|&(y, _, _)| y < baseline - y_tol);
+        self.origins[start..]
+            .iter()
+            .take_while(|&&(y, _, _)| y <= baseline + y_tol)
+            .any(|&(_, x, index)| x > after && x <= before && prev < index && index < next)
+    }
+}
+
 /// The same subsets' "ft" ligature reads as ">" ("Wirtscha>skriminalität"): a ligature-wide
 /// ">" with lowercase letters on both sides.
 fn misdecoded_ft_ligature(
@@ -2093,14 +2328,15 @@ fn extract_page_text_items(
         output_options,
         math_chars,
     );
-    let (items, cal, tight) = extract_page_text_items_pass(args, None)?;
+    let dropped_spaces = std::cell::OnceCell::new();
+    let (items, cal, tight) = extract_page_text_items_pass(args, &dropped_spaces, None)?;
     if !tight {
         return Ok(items);
     }
     // A font set tighter than its space metric is only known once the page has shown a few
     // of its spaces, so the words before that fused ("believeIamjust"); read the page once
     // more with the calibration known from the start.
-    let (items, _, _) = extract_page_text_items_pass(args, Some(cal))?;
+    let (items, _, _) = extract_page_text_items_pass(args, &dropped_spaces, Some(cal))?;
     Ok(items)
 }
 
@@ -2116,6 +2352,7 @@ fn extract_page_text_items_pass(
         &ExtractionOutputOptions,
         &std::collections::HashSet<i32>,
     ),
+    dropped_spaces: &std::cell::OnceCell<DroppedSpaces>,
     seed_cal: Option<SpaceCal>,
 ) -> Result<(Vec<TextItem>, SpaceCal, bool), LiteParseError> {
     let ExtractionOutputOptions {
@@ -2176,6 +2413,8 @@ fn extract_page_text_items_pass(
     );
 
     let (tracking_spaces, tracking) = tracking_generated_spaces(text_page, char_count);
+    // Built on the first unmapped composite-font glyph; most pages never need it.
+    let mut unicode_coded_fonts: Option<std::collections::HashSet<usize>> = None;
     for i in 0..char_count {
         let ch = text_page.char_at_unchecked(i);
         let cv = CharView {
@@ -2231,6 +2470,29 @@ fn extract_page_text_items_pass(
         let (c, ligature_tail): (char, &str) = if let Some(s) = decoded {
             let mut it = s.chars();
             (it.next().unwrap(), it.as_str())
+        } else if unicode >= 0x20
+            && !is_generated
+            && cv.has_unicode_map_error()
+            && obj_meta
+                .meta_for(&ch, cv.text_object())
+                .font
+                .as_ref()
+                .is_some_and(|f| {
+                    is_composite_font(f.font_type())
+                        && !unicode_coded_fonts
+                            .get_or_insert_with(|| {
+                                unicode_coded_composite_fonts(text_page, char_count)
+                            })
+                            .contains(&(f.handle() as usize))
+                })
+        {
+            // A composite (CID) font glyph with no Unicode mapping: PDFium passes
+            // the raw CID through as the code point, which reads as a real letter
+            // of whatever script that number lands in (Identity-H subscripts come
+            // out as Oriya/Tamil, #727). Emit U+FFFD instead so the loss stays
+            // visible, as other extractors do. Fonts whose codes are Unicode
+            // (Tesseract's GlyphLessFont) keep the raw code: it is the right text.
+            ('\u{FFFD}', "")
         } else {
             match unicode {
                 0x01 => (' ', ""), // SOH → space: buggy subset fonts (e.g. some
@@ -2267,7 +2529,7 @@ fn extract_page_text_items_pass(
                 },
             }
         };
-        let c = normalize_punct(c);
+        let c = normalize_punct(c, output_options.preserve_punctuation);
         let (c, ligature_tail) = if ligature_tail.is_empty()
             && decoded.is_none()
             && misdecoded_ti_ligature(text_page, i, char_count, c, &cv)
@@ -2372,6 +2634,15 @@ fn extract_page_text_items_pass(
             let (x, y) = vp_xform.transform_point(ox as f32, oy as f32);
             frame.y_of(x, y)
         });
+        // A font whose own metrics make its line box several ems tall: every glyph of it gets a
+        // normal line box on its baseline (#529).
+        let vp_loose = normalize_tall_font_box(
+            &vp_loose,
+            &vp_strict,
+            baseline,
+            obj_meta.meta_for(&ch, cv.text_object()).font_em_metrics,
+        )
+        .unwrap_or(vp_loose);
 
         if seg.has_content {
             // Use viewport-space coordinates for gap/overlap checks
@@ -2524,9 +2795,9 @@ fn extract_page_text_items_pass(
             // text it follows. A declared size change alone is no script: producers draw the same
             // visible text with different size / matrix pairs ("290-300." after a reference's
             // "Nat. Energy 2018, 3,"), and splitting those let projection misplace the piece.
-            let size_break = split_scripts
-                && seg.font_height.is_some_and(|sh| {
-                    let m = obj_meta.meta_for(&ch, cv.text_object());
+            let (size_break, weight_switch) = if split_scripts {
+                let m = obj_meta.meta_for(&ch, cv.text_object());
+                let size_break = seg.font_height.is_some_and(|sh| {
                     let fh = if m.font_size > 0.0 {
                         m.scale_y.map(|sy| m.font_size * sy)
                     } else {
@@ -2542,6 +2813,30 @@ fn extract_page_text_items_pass(
                             sh > 0.0 && fh > 0.0 && (fh < sh * 0.78 || sh < fh * 0.78)
                         })
                 });
+                // A switch between bold and regular type keeps the run whole, so every
+                // consumer sees the same item; styled output renders its pieces.
+                let (name, weight, flags) = seg.run_font();
+                let weight_switch = (name != m.font_name.as_deref()
+                    || weight != m.font_weight
+                    || flags != m.font_flags)
+                    && crate::projection::font_is_bold(name, weight, flags)
+                        != crate::projection::font_is_bold(
+                            m.font_name.as_deref(),
+                            m.font_weight,
+                            m.font_flags,
+                        );
+                (size_break, weight_switch.then_some(m))
+            } else {
+                (false, None)
+            };
+            seg.pending_weight_run = weight_switch.map(|m| WeightRun {
+                start: 0,
+                left: vp_loose.left,
+                prev_right: 0.0,
+                font_name: m.font_name.clone(),
+                font_weight: m.font_weight,
+                font_flags: m.font_flags,
+            });
             if !y_overlap || line_changed || gap >= MAX_INLINE_GAP || dot_leader_break || size_break
             {
                 // A break for the size step alone into smaller type: the run keeps its host's band.
@@ -2670,7 +2965,30 @@ fn extract_page_text_items_pass(
                         .map(|cal| cal.max(0.12 * em_vp))
                         .unwrap_or(0.35 * em_vp)
                 };
-                if both_alnum && thresh > 0.0 && loose_gap > thresh {
+                // A space the PDF draws as its own zero-width object (see `DroppedSpaces`):
+                // the glyph after it starts past the previous glyph, so the word break is real
+                // even when the gap is narrower than the threshold above.
+                let next_object = cv.text_object().map(|o| o as usize);
+                let drawn_space = || {
+                    loose_gap > 0.0
+                        // a space object lies between two different text objects; checked
+                        // first so a gap inside one object never builds the page scan
+                        && seg.last_char_object.is_some_and(|o| Some(o) != next_object)
+                        && next_object.is_some()
+                        && seg.rotation_deg.abs() < 1.0
+                        && !seg.dir_is_rtl(c)
+                        && baseline.is_some_and(|b| {
+                            dropped_spaces
+                                .get_or_init(|| DroppedSpaces::new(page, &vp_xform))
+                                .between(
+                                    b,
+                                    0.2 * em_vp,
+                                    (seg.last_char_loose_left, vp_loose.left.min(vp_strict.left)),
+                                    (seg.last_char_object, next_object),
+                                )
+                        })
+                };
+                if (both_alnum && thresh > 0.0 && loose_gap > thresh) || drawn_space() {
                     seg.text.push(' ');
                     seg.break_word();
                 }
@@ -2838,7 +3156,9 @@ fn page_math_spans(
                     })
             })
         });
-        let text = if let Some(c) = named.or_else(|| {
+        let text = if crate::tex_math::always_use_char_code(&font_name) {
+            RawText::Code(cv.char_code())
+        } else if let Some(c) = named.or_else(|| {
             glyph_decoder
                 .decode(&cv, unicode)
                 .and_then(|d| d.chars().next())
@@ -3443,6 +3763,59 @@ fn median_f32(values: &[f32]) -> Option<f32> {
     }
 }
 
+/// Type0 fonts and their CID descendants: their character codes are CIDs
+/// (glyph ids under Identity-H), which carry no Unicode meaning on their own.
+fn is_composite_font(font_type: FontType) -> bool {
+    matches!(
+        font_type,
+        FontType::Type0 | FontType::CidType0 | FontType::CidType2
+    )
+}
+
+/// Composite fonts on the page (by `FPDF_FONT` handle) whose character codes
+/// are Unicode: nearly every glyph PDFium did map has `unicode == char_code`.
+/// Tesseract's GlyphLessFont (the invisible text layer of OCR'd scans) is the
+/// common case: its identity ToUnicode range still leaves some glyphs (curly
+/// quotes, dashes, minus) flagged as unmapped, yet their raw codes are correct.
+fn unicode_coded_composite_fonts(
+    text_page: &TextPage,
+    char_count: i32,
+) -> std::collections::HashSet<usize> {
+    // font handle -> (mapped glyphs, mapped glyphs with unicode == char_code)
+    let mut tally: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut last_obj = None;
+    let mut last_font = None;
+    for i in 0..char_count {
+        let ch = text_page.char_at_unchecked(i);
+        if ch.is_generated() || ch.has_unicode_map_error() {
+            continue;
+        }
+        let unicode = ch.unicode();
+        if unicode <= 0x20 {
+            continue;
+        }
+        let obj = ch.text_object();
+        if obj != last_obj {
+            last_obj = obj;
+            last_font = obj
+                .and_then(|o| unsafe { Font::from_text_object(o) })
+                .filter(|f| is_composite_font(f.font_type()))
+                .map(|f| f.handle() as usize);
+        }
+        if let Some(font) = last_font {
+            let (mapped, same) = tally.entry(font).or_default();
+            *mapped += 1;
+            *same += (unicode == ch.char_code()) as usize;
+        }
+    }
+    tally
+        .into_iter()
+        .filter(|&(_, (mapped, same))| mapped >= 3 && same * 10 >= mapped * 9)
+        .map(|(font, _)| font)
+        .collect()
+}
+
 /// Check if a font is "buggy" based on its name and type.
 pub(crate) fn is_buggy_font(font_name: &str, font_type: FontType) -> bool {
     // TrueType subset fonts: name starts with "TT" or contains "+TT"
@@ -3846,6 +4219,8 @@ struct ObjTextMeta {
     /// fallback size).
     font_ascent: Option<f32>,
     font_descent: Option<f32>,
+    /// The font's ascent and descent per em, independent of any size or scale.
+    font_em_metrics: Option<(f32, f32)>,
     /// Vertical scale of the char matrix (font_height = font_size * scale_y).
     scale_y: Option<f32>,
     /// Mirrors the pre-cache logic: only probed when the font has a base
@@ -3875,6 +4250,8 @@ struct FontMeta {
     is_embedded: bool,
     name_is_buggy: bool,
     space_width_per_em: Option<f32>,
+    /// The font's own ascent and descent per em (descriptor metrics at size 1).
+    em_metrics: Option<(f32, f32)>,
 }
 
 #[derive(Default)]
@@ -3932,6 +4309,7 @@ impl ObjMetaCache {
         let mut font_name_is_buggy = false;
         let mut font_ascent = None;
         let mut font_descent = None;
+        let mut font_em_metrics = None;
         match &font {
             Some(f) => {
                 let handle = f.handle() as usize;
@@ -3962,6 +4340,10 @@ impl ObjMetaCache {
                         is_embedded,
                         name_is_buggy,
                         space_width_per_em,
+                        em_metrics: match (f.ascent(1.0), f.descent(1.0)) {
+                            (Some(a), Some(d)) if a.is_finite() && d.is_finite() => Some((a, d)),
+                            _ => None,
+                        },
                     }
                 });
                 font_name = fm.base_name.clone().or_else(|| fm.info_name.clone());
@@ -3970,6 +4352,7 @@ impl ObjMetaCache {
                 font_is_embedded = fm.is_embedded;
                 font_name_is_buggy = fm.name_is_buggy;
                 font_space_width = fm.space_width_per_em;
+                font_em_metrics = fm.em_metrics;
                 if fs > 0.0 {
                     let (ascent, descent) = *self
                         .metrics
@@ -4003,6 +4386,7 @@ impl ObjMetaCache {
             font_size: fs,
             font_ascent,
             font_descent,
+            font_em_metrics,
             scale_y,
             font_is_embedded,
             font_name_is_buggy,
@@ -4224,6 +4608,65 @@ fn prescan_page_batched(
     (skip_invisible, garbage_fonts)
 }
 
+/// A font's own line box (ascent − descent, per em) above which its vertical metrics are treated
+/// as pathological. Text fonts sit between about 1.0 and 1.6 em. TeX symbol fonts that also hold
+/// big delimiters reach about 4 em (MnSymbol10 in the CI set's trouble_docs_3: 4.01 em) and lay
+/// out correctly with their own boxes, so the bar sits above them. Cambria Math carries 5.58 em
+/// (`/Ascent 3116 /Descent -2463`), and WPS Office and other producers embed those metrics in the
+/// Cambria subsets they use for digits, Latin letters and leader dots (#529).
+const TALL_FONT_LINE_BOX_EM: f32 = 5.0;
+
+/// Ascent and descent, per em, of the line box such a font's glyphs get instead.
+const NORMAL_ASCENT_EM: f32 = 0.8;
+const NORMAL_DESCENT_EM: f32 = 0.2;
+
+/// The loose box a glyph gets when its font's own line box is pathological (#529): one em on the
+/// glyph's baseline, `NORMAL_ASCENT_EM` above and `NORMAL_DESCENT_EM` below, grown to the glyph's
+/// ink where the ink reaches further. `None` keeps the loose box as it is.
+///
+/// A font with Cambria Math's metrics can still draw a glyph taller than one em (a big
+/// delimiter); taking the ink into account keeps such a glyph as tall as it is drawn, while a
+/// digit or a leader dot (ink well inside one em) gets the plain one-em box.
+///
+/// Decided per font, not per glyph, and applied to every glyph of the font, a run's first
+/// included: then a lone period lines up with its neighbours instead of falling out of the line
+/// their boxes define (the problem 2f644f2 fixed for the per-glyph #486 clamp), while short
+/// runs no longer reach over the lines around them. Scale-free like that clamp: the font's em
+/// on the page is the loose height over the font's own line box, so no `Tf`/`Tm` size enters.
+///
+/// Only upright glyphs: the baseline must split the loose box the way the font's ascent and
+/// descent do. A rotated glyph's vertical extent is its advance, which fails that check.
+fn normalize_tall_font_box(
+    vp_loose: &RectF,
+    vp_ink: &RectF,
+    baseline: Option<f32>,
+    em_metrics: Option<(f32, f32)>,
+) -> Option<RectF> {
+    let (ascent, descent) = em_metrics?;
+    let line_box = ascent - descent;
+    if line_box <= TALL_FONT_LINE_BOX_EM {
+        return None;
+    }
+    let baseline = baseline?;
+    let top = vp_loose.top.min(vp_loose.bottom);
+    let em = (vp_loose.bottom - vp_loose.top).abs() / line_box;
+    if em <= 0.0 || ((baseline - top) - ascent * em).abs() > 0.25 * em {
+        return None;
+    }
+    let mut top = baseline - NORMAL_ASCENT_EM * em;
+    let mut bottom = baseline + NORMAL_DESCENT_EM * em;
+    if vp_ink.bottom > vp_ink.top {
+        top = top.min(vp_ink.top);
+        bottom = bottom.max(vp_ink.bottom);
+    }
+    Some(RectF {
+        left: vp_loose.left,
+        top,
+        right: vp_loose.right,
+        bottom,
+    })
+}
+
 /// Maximum loose-box height as a multiple of the INK height before the
 /// vertical extent is treated as pathological. A single glyph in a font
 /// with very tall vertical metrics (e.g. Cambria Math
@@ -4413,6 +4856,8 @@ struct SegmentBuilder {
     // that matches the segment's writing direction.
     last_char_left: f32,
     last_char_loose_left: f32,
+    // Text object that drew the last char (`PageObject::id`); `None` for a generated one.
+    last_char_object: Option<usize>,
     // Writing direction of the segment, latched from its first strong-direction
     // character. Stays `None` through leading neutrals (digits, punctuation) so
     // a segment opening with "(" still picks up RTL from the Hebrew/Arabic
@@ -4478,6 +4923,21 @@ struct SegmentBuilder {
     // The last run that took a host band: (top, bottom, right edge), so a later small-type
     // segment continuing it ("LC" "50" ... "(mg/L)", other cells drawn in between) takes it too.
     last_script: Option<(f32, f32, f32)>,
+    // Runs after a switch between bold and regular type (the first run is the segment's own
+    // font), and the run the next pushed char opens. `flush` turns them into `style_pieces`.
+    weight_runs: Vec<WeightRun>,
+    pending_weight_run: Option<WeightRun>,
+}
+
+/// A run of one weight inside a segment: its byte start in `text`, its frame-space left edge, the
+/// right edge of the run before it, and its font.
+struct WeightRun {
+    start: usize,
+    left: f32,
+    prev_right: f32,
+    font_name: Option<String>,
+    font_weight: Option<i32>,
+    font_flags: Option<i32>,
 }
 
 impl SegmentBuilder {
@@ -4492,6 +4952,7 @@ impl SegmentBuilder {
             last_char_loose_right: f32::MIN,
             last_char_left: f32::MAX,
             last_char_loose_left: f32::MAX,
+            last_char_object: None,
             dir_rtl: None,
             last_char_bottom: f32::MIN,
             last_char_baseline: None,
@@ -4533,7 +4994,66 @@ impl SegmentBuilder {
             rtl_spans: Vec::new(),
             host_band: None,
             last_script: None,
+            weight_runs: Vec::new(),
+            pending_weight_run: None,
         }
+    }
+
+    /// The font of the run the segment is currently in.
+    fn run_font(&self) -> (Option<&str>, Option<i32>, Option<i32>) {
+        match self.weight_runs.last() {
+            Some(r) => (r.font_name.as_deref(), r.font_weight, r.font_flags),
+            None => (self.font_name.as_deref(), self.font_weight, self.font_flags),
+        }
+    }
+
+    /// Split the item into `style_pieces` at its weight runs. Upright left-to-right runs only:
+    /// the pieces are placed by x.
+    fn weight_pieces(&self, item: &TextItem) -> Vec<TextItem> {
+        if self.weight_runs.is_empty()
+            || self.frame != RunFrame::Viewport
+            || self.dir_rtl == Some(true)
+            || !self.rtl_spans.is_empty()
+        {
+            return Vec::new();
+        }
+        let first = WeightRun {
+            start: 0,
+            left: self.vp_left,
+            prev_right: 0.0,
+            font_name: self.font_name.clone(),
+            font_weight: self.font_weight,
+            font_flags: self.font_flags,
+        };
+        let runs: Vec<&WeightRun> = std::iter::once(&first).chain(&self.weight_runs).collect();
+        let mut pieces = Vec::with_capacity(runs.len());
+        for (i, run) in runs.iter().enumerate() {
+            let end = runs.get(i + 1).map_or(self.text.len(), |r| r.start);
+            let Some(text) = self.text.get(run.start..end).map(str::trim) else {
+                return Vec::new();
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let right = runs.get(i + 1).map_or(self.vp_right, |r| r.prev_right);
+            let mut piece = item.clone();
+            piece.text = text.to_string();
+            piece.x = run.left;
+            piece.width = (right - run.left).max(0.0);
+            piece.font_name = run.font_name.clone();
+            piece.font_weight = run.font_weight;
+            piece.font_flags = run.font_flags;
+            piece.words = Vec::new();
+            piece.char_codes = Vec::new();
+            pieces.push(piece);
+        }
+        let bold = |p: &TextItem| {
+            crate::projection::font_is_bold(p.font_name.as_deref(), p.font_weight, p.font_flags)
+        };
+        if pieces.len() < 2 || pieces.iter().all(|p| bold(p) == bold(&pieces[0])) {
+            return Vec::new();
+        }
+        pieces
     }
 
     /// Extend the currently-open word with a character's loose box, opening a
@@ -4629,7 +5149,19 @@ impl SegmentBuilder {
             return 5.0;
         }
         if self.text_width > 0.0 {
-            self.text_width / self.char_count as f32
+            // `text_width` is summed from `font.glyph_width(..., self.font_size)`, which is in
+            // unscaled text-space units when the font size is baked into Tm/CTM (`Tf ≈ 1.0`).
+            // Scale to viewport points using the rendered em height when it is materially larger
+            // than `font_size`, matching the viewport-space `gap` comparisons.
+            let raw = self.text_width / self.char_count as f32;
+            let em_h = self
+                .last_char_loose_height
+                .max((self.vp_bottom - self.vp_top).abs());
+            if self.font_size > 0.0 && self.font_size <= 2.5 && em_h > self.font_size * 2.5 {
+                raw * (em_h / self.font_size)
+            } else {
+                raw
+            }
         } else {
             (self.vp_right - self.vp_left) / self.char_count as f32
         }
@@ -4690,6 +5222,7 @@ impl SegmentBuilder {
         self.last_char_loose_right = vp_loose.right;
         self.last_char_left = vp_strict.left;
         self.last_char_loose_left = vp_loose.left;
+        self.last_char_object = cv.text_object().map(|o| o as usize);
         self.last_char_bottom = vp_strict.bottom;
         self.last_char_baseline = baseline;
         self.last_char_loose_height = (vp_loose.bottom - vp_loose.top).abs();
@@ -4807,6 +5340,11 @@ impl SegmentBuilder {
             self.char_count += 1;
             return;
         }
+        if let Some(mut run) = self.pending_weight_run.take() {
+            run.start = self.text.len();
+            run.prev_right = self.last_char_loose_right;
+            self.weight_runs.push(run);
+        }
         self.text.push(c);
         if crate::bidi::is_rtl_char(c) {
             self.rtl_spans
@@ -4841,6 +5379,7 @@ impl SegmentBuilder {
             self.last_char_loose_right = vp_loose.right;
             self.last_char_left = vp_strict.left;
             self.last_char_loose_left = vp_loose.left;
+            self.last_char_object = cv.text_object().map(|o| o as usize);
             self.last_char_bottom = vp_strict.bottom;
             self.last_char_baseline = baseline;
             self.last_char_loose_height = (vp_loose.bottom - vp_loose.top).abs();
@@ -4982,6 +5521,62 @@ impl SegmentBuilder {
         if self.extract_text_metadata {
             self.char_codes.append(&mut self.pending_space_char_codes);
         }
+        // Visual-order RTL PDFs emit Hebrew/Arabic glyphs left-to-right (increasing x)
+        // within a word/run. Logical RTL always advances right-to-left (decreasing x).
+        // When every RTL letter pair in a pure-RTL segment strictly increases in x,
+        // reverse grapheme clusters (keeping combining marks attached to their base).
+        if self.dir_rtl == Some(true)
+            && self.rtl_spans.len() >= 2
+            && !self
+                .text
+                .chars()
+                .any(|c| c.is_alphabetic() && !is_rtl_char(c))
+        {
+            let mut ltr_steps = 0usize;
+            let mut rtl_steps = 0usize;
+            for w in self.rtl_spans.windows(2) {
+                let cx0 = 0.5 * (w[0].1 + w[0].2);
+                let cx1 = 0.5 * (w[1].1 + w[1].2);
+                if cx1 > cx0 + 0.5 {
+                    ltr_steps += 1;
+                } else if cx1 < cx0 - 0.5 {
+                    rtl_steps += 1;
+                }
+            }
+            if ltr_steps > 0 && rtl_steps == 0 {
+                let mut clusters: Vec<String> = Vec::new();
+                for ch in self.text.chars() {
+                    if is_combining_mark(ch) {
+                        if let Some(last) = clusters.last_mut() {
+                            last.push(ch);
+                        } else {
+                            clusters.push(ch.to_string());
+                        }
+                    } else {
+                        clusters.push(ch.to_string());
+                    }
+                }
+                clusters.reverse();
+                self.text = clusters.concat();
+                for wb in &mut self.words {
+                    let mut wcl: Vec<String> = Vec::new();
+                    for ch in wb.text.chars() {
+                        if is_combining_mark(ch) {
+                            if let Some(last) = wcl.last_mut() {
+                                last.push(ch);
+                            } else {
+                                wcl.push(ch.to_string());
+                            }
+                        } else {
+                            wcl.push(ch.to_string());
+                        }
+                    }
+                    wcl.reverse();
+                    wb.text = wcl.concat();
+                }
+                self.words.reverse();
+            }
+        }
         let trimmed = self.text.trim();
         if !trimmed.is_empty() {
             let (band_top, band_bottom) = self.host_band.unwrap_or((self.vp_top, self.vp_bottom));
@@ -5017,7 +5612,7 @@ impl SegmentBuilder {
                 }
             }
 
-            items.push(TextItem {
+            let mut item = TextItem {
                 text: trimmed.to_string(),
                 x: bbox.left,
                 y: bbox.top,
@@ -5061,7 +5656,9 @@ impl SegmentBuilder {
                 script_geom,
                 math: false,
                 words: std::mem::take(&mut self.words),
-            });
+            };
+            item.style_pieces = self.weight_pieces(&item);
+            items.push(item);
         }
 
         let mut reversed_items = std::mem::take(&mut self.reversed_items);
@@ -5096,7 +5693,11 @@ mod tests {
 
     #[test]
     fn math_alphanumerics_fold_to_plain() {
-        let fold = |s: &str| s.chars().map(normalize_punct).collect::<String>();
+        let fold = |s: &str| {
+            s.chars()
+                .map(|c| normalize_punct(c, false))
+                .collect::<String>()
+        };
         assert_eq!(fold("𝐿𝑜𝑤 𝐵𝐴𝑉 = 𝑅𝑍𝑀𝑆"), "Low BAV = RZMS");
         assert_eq!(fold("𝐱 𝔸 𝟙𝟚 𝛼𝛽 𝚺 ∂"), "x A 12 αβ Σ ∂");
     }
@@ -6021,6 +6622,7 @@ mod tests {
     fn page_with(items: Vec<TextItem>) -> LitePage {
         LitePage {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: 1,
             page_label: None,
             page_width: 100.0,

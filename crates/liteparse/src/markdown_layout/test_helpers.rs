@@ -57,6 +57,7 @@ pub(crate) fn page(lines: Vec<ProjectedLine>) -> ParsedPage {
         structure_tree: None,
         blocks: None,
         ocr_deskew: None,
+        auto_upright_turns: 0,
     }
 }
 
@@ -224,6 +225,7 @@ pub(crate) fn header_footer_page(n: usize, header: &str, footer: &str, body: &st
         structure_tree: None,
         blocks: None,
         ocr_deskew: None,
+        auto_upright_turns: 0,
     }
 }
 
