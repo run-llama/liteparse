@@ -773,7 +773,7 @@ does not change OCR output or the filtering of decorative dot leaders/bullets.
 | `TESSDATA_PREFIX` | Path to a directory containing Tesseract `.traineddata` files. Used for offline/air-gapped environments. |
 | `LITEPARSE_MODEL_DIR` | Directory for optional model packages (`lit models`); default `~/.cache/liteparse/models` (`%LOCALAPPDATA%\liteparse\models` on Windows). |
 | `ORT_DYLIB_PATH` | An ONNX Runtime shared library to use for OCRia-nano-1.5 instead of the one `lit models pull` installs. |
-| `HF_TOKEN` | Hugging Face token, sent only to huggingface.co when pulling models (needed for a private mirror only). |
+| `HF_TOKEN` | Hugging Face token, sent only to huggingface.co when pulling models, and only after a download is refused without it (needed for a private mirror only). |
 
 ## Development
 
