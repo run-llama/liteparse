@@ -15,6 +15,7 @@ class WordBox:
     y: float
     width: float
     height: float
+    confidence: Optional[float] = None
 
 
 @dataclass

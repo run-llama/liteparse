@@ -237,6 +237,8 @@ pub struct WordBox {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
 }
 
 /// Serialization is lossless: every field the later stages read (graphics,
