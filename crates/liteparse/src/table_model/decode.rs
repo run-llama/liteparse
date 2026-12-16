@@ -1527,13 +1527,33 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
     } else {
         (vec![vec![0]], vec![vec![0]])
     };
-    let mean_of = |g: &Vec<usize>, f: &dyn Fn(usize) -> f64| {
-        g.iter().map(|&k| f(k)).sum::<f64>() / g.len() as f64
-    };
+    // a row or column sorts by the cells it holds alone: a cell spanning several (a full-width
+    // group label) sits in each, and its centre would pull an otherwise empty column's place
+    // (an "Annotazioni" column, empty below its header, sorted before "Importo", issue #757)
     let ycen = |k: usize| (cb[k][1] + cb[k][3]) / 2.0;
     let xcen = |k: usize| (cb[k][0] + cb[k][2]) / 2.0;
-    rows.sort_by(|a, b| mean_of(a, &ycen).partial_cmp(&mean_of(b, &ycen)).unwrap());
-    cols.sort_by(|a, b| mean_of(a, &xcen).partial_cmp(&mean_of(b, &xcen)).unwrap());
+    let sort_by_place = |groups: &mut Vec<Vec<usize>>, f: &dyn Fn(usize) -> f64| {
+        let mut n_in = vec![0usize; nc];
+        for &c in groups.iter().flatten() {
+            n_in[c] += 1;
+        }
+        let place: Vec<f64> = groups
+            .iter()
+            .map(|g| {
+                let own: Vec<usize> = g.iter().copied().filter(|&c| n_in[c] == 1).collect();
+                let g = if own.is_empty() { g } else { &own };
+                g.iter().map(|&k| f(k)).sum::<f64>() / g.len() as f64
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by(|&a, &b| place[a].partial_cmp(&place[b]).unwrap());
+        *groups = order
+            .into_iter()
+            .map(|k| std::mem::take(&mut groups[k]))
+            .collect();
+    };
+    sort_by_place(&mut rows, &ycen);
+    sort_by_place(&mut cols, &xcen);
     let mut r_in = vec![Vec::new(); nc];
     let mut c_in = vec![Vec::new(); nc];
     for (k, g) in rows.iter().enumerate() {
@@ -2408,6 +2428,61 @@ mod tests {
         };
         let idx: Vec<usize> = (0..n).collect();
         decode_grid(&units, &idx, &l, &DecodeOptions::default())
+    }
+
+    #[test]
+    fn spanning_cell_leaves_column_order_alone() {
+        // issue #757: a group label read into the first column and an otherwise empty last one
+        // pulled that column's mean centre left of the middle column's
+        let us: [(&str, [f64; 4]); 7] = [
+            ("A", [10.0, 0.0, 50.0, 5.7]),
+            ("B", [110.0, 0.0, 150.0, 5.7]),
+            ("C", [160.0, 0.0, 200.0, 5.7]),
+            ("Group", [10.0, 10.0, 70.0, 15.7]),
+            ("a1", [10.0, 20.0, 50.0, 25.7]),
+            ("b1", [110.0, 20.0, 150.0, 25.7]),
+            ("a2", [10.0, 30.0, 50.0, 35.7]),
+        ];
+        let col = [0, 1, 2, 9, 0, 1, 0];
+        let n = us.len();
+        let units: Vec<DUnit> = us
+            .iter()
+            .map(|&(t, bx)| DUnit {
+                bx,
+                text: t.to_string(),
+                h: 5.7 / 1.4,
+            })
+            .collect();
+        let mut pair = vec![-4.0f32; 4 * n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let row = (us[i].1[1] - us[j].1[1]).abs() < 1.0;
+                // "Group" reads as in the first column and the last
+                let span = |a: usize, b: usize| col[a] == 9 && (col[b] == 0 || col[b] == 2);
+                let same_col = col[i] == col[j] || span(i, j) || span(j, i);
+                pair[(n + i) * n + j] = if row { 4.0 } else { -4.0 };
+                pair[(2 * n + i) * n + j] = if same_col { 8.0 } else { -4.0 };
+                pair[(3 * n + i) * n + j] = if i == j { 0.5 } else { -4.0 };
+            }
+        }
+        let l = Logits {
+            n,
+            node: vec![-1.0; n * 2],
+            pair,
+            cls: Vec::new(),
+            n_cls: 0,
+            n_pair: 4,
+            order: Vec::new(),
+            x: Vec::new(),
+        };
+        let idx: Vec<usize> = (0..n).collect();
+        let g = decode_grid(&units, &idx, &l, &DecodeOptions::default());
+        let col_of = |t: &str| g.cells.iter().find(|x| x.text == t).map(|x| x.c0);
+        assert_eq!(g.n_cols, 3);
+        assert_eq!(col_of("A"), Some(0));
+        assert_eq!(col_of("B"), Some(1));
+        assert_eq!(col_of("C"), Some(2));
+        assert_eq!(col_of("b1"), Some(1));
     }
 
     #[test]

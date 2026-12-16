@@ -1,6 +1,6 @@
 ---
 title: OCR Configuration
-description: Configure OCR in LiteParse — built-in Tesseract, LiteParse's own OCRia-nano-1 models, or bring your own via HTTP servers.
+description: Configure OCR in LiteParse — built-in Tesseract, LiteParse's own OCRia-nano-1.5 models, or bring your own via HTTP servers.
 sidebar:
   order: 6
 ---
@@ -70,19 +70,19 @@ If you don't need OCR (pure native-text PDFs, or you don't care about images), d
 lit parse document.pdf --no-ocr
 ```
 
-## OCRia-nano-1 (LiteParse's own models)
+## OCRia-nano-1.5 (LiteParse's own models)
 
-[OCRia-nano-1](/liteparse/guides/ocria-nano/) is LiteParse's own OCR, table and layout model package (8.1M parameters,
-CPU only). On ParseBench-2 it raises LiteParse from 48.7 (Tesseract) to 59.2, while parsing over twice as many pages
-per second. The weights are opt-in and come under their own modified OpenRAIL license.
+[OCRia-nano-1.5](/liteparse/guides/ocria-nano/) is LiteParse's own OCR, table and layout model package (32M parameters,
+CPU only). On ParseBench-2 it scores 63.1 and on OmniParseBench 78.3, and it parses over 26 pages per second on a
+16-vCPU machine. The weights are opt-in and come under their own modified OpenRAIL license.
 
 ```bash
-lit models pull ocria-nano                  # once: models + ONNX Runtime (60-75 MB), sha256-checked
-lit parse scan.pdf                          # OCRia-nano-1 is now the OCR backend
+lit models pull ocria-nano                  # once: models + ONNX Runtime (about 60 MB of models, plus ONNX Runtime), sha256-checked
+lit parse scan.pdf                          # OCRia-nano-1.5 is now the OCR backend
 lit parse scan.pdf --ocr-backend tesseract  # Tesseract for one run
 ```
 
-See the [OCRia-nano-1 guide](/liteparse/guides/ocria-nano/) for Python, Node.js and browser usage, offline installs and
+See the [OCRia-nano-1.5 guide](/liteparse/guides/ocria-nano/) for Python, Node.js and browser usage, offline installs and
 benchmarks.
 
 ## HTTP OCR servers

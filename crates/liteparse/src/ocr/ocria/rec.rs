@@ -51,14 +51,8 @@ pub struct Recognizer {
 }
 
 impl Recognizer {
-    pub fn new(
-        pool: SessionPool,
-        chars: Vec<String>,
-        visual_rtl: bool,
-    ) -> Result<Self, OcriaError> {
-        Self::with_config(pool, chars, visual_rtl, H, 1.0)
-    }
-
+    /// `input_h` and `xscale` come from the model's `rec_<group>.meta.json` (`rec_meta`): a
+    /// recognizer run at a height it was not exported for fails in tract's shape solver.
     pub fn with_config(
         pool: SessionPool,
         chars: Vec<String>,
@@ -98,7 +92,10 @@ impl Recognizer {
         for batch in order.chunks(BATCH) {
             let maxw = batch.iter().map(|&i| lines[i].w).max().unwrap_or(1);
             let w = maxw.div_ceil(BUCKET_W) * BUCKET_W;
-            for idx in batch.chunks((RUN_PIXELS / (self.input_h * w)).max(1)) {
+            // a power of two: on tract a run is padded to one, so it stays within RUN_PIXELS
+            let lines_per_run = (RUN_PIXELS / (self.input_h * w)).max(1);
+            let lines_per_run = 1 << lines_per_run.ilog2();
+            for idx in batch.chunks(lines_per_run) {
                 self.read_run(&lines, idx, w, &mut out)?;
             }
         }

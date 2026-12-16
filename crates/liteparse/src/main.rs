@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use liteparse::batch_output::batch_output_paths;
 use liteparse::config::{LiteParseConfig, OcrBackend, OutputFormat};
 use liteparse::conversion;
 use liteparse::extract;
@@ -650,9 +651,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 OutputFormat::Text => "txt",
             };
 
-            std::fs::create_dir_all(&cmd.output_dir)?;
-
             let files = collect_files(&cmd.input_dir, cmd.recursive, ext_filter.as_deref())?;
+            let output_paths =
+                batch_output_paths(&files, &cmd.input_dir, &cmd.output_dir, out_ext)?;
+            std::fs::create_dir_all(&cmd.output_dir)?;
 
             if files.is_empty() {
                 eprintln!("[liteparse] no matching files found in {}", cmd.input_dir);
@@ -666,11 +668,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut success = 0usize;
             let mut errors = 0usize;
 
-            for file_path in &files {
+            for (file_path, out_path) in files.iter().zip(output_paths) {
                 let t0 = web_time::Instant::now();
-
-                let out_path =
-                    batch_output_path(file_path, &cmd.input_dir, &cmd.output_dir, out_ext);
 
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -836,22 +835,6 @@ fn collect_files(
     Ok(files)
 }
 
-fn batch_output_path(
-    file_path: &str,
-    input_dir: &str,
-    output_dir: &str,
-    out_ext: &str,
-) -> std::path::PathBuf {
-    let file_path = std::path::Path::new(file_path);
-    let rel = file_path
-        .strip_prefix(std::path::Path::new(input_dir))
-        .unwrap_or(file_path);
-
-    std::path::Path::new(output_dir)
-        .join(rel)
-        .with_extension(out_ext)
-}
-
 fn collect_files_inner(
     dir: &std::path::Path,
     recursive: bool,
@@ -887,21 +870,6 @@ fn collect_files_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn batch_output_path_preserves_output_dir_without_trailing_slash() {
-        let out_path = batch_output_path("docs/report.pdf", "docs", "out", "txt");
-
-        assert_eq!(out_path, Path::new("out/report.txt"));
-    }
-
-    #[test]
-    fn batch_output_path_mirrors_nested_files_without_trailing_slash() {
-        let out_path = batch_output_path("docs/nested/report.pdf", "docs", "out", "md");
-
-        assert_eq!(out_path, Path::new("out/nested/report.md"));
-    }
 
     #[test]
     fn extract_text_metadata_flag_is_available_for_parse_and_batch() {

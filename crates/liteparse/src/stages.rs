@@ -24,7 +24,7 @@
 //! | OCR | [`render_for_ocr`] → [`recognize`] → [`merge_ocr`] | pdfium / any / pure |
 //! | content filters | [`apply_content_filters`] | pure |
 //! | projection | [`project`], [`project_with_signals`] | pure |
-//! | layout model | [`layout_inputs`] → [`mark_ocr_layout_inputs`] → [`run_layout_model`] | pdfium / pure / pure |
+//! | layout model | [`layout_inputs`] (+ [`attach_layout_renders`] or [`attach_layout_image`]) → [`mark_ocr_layout_inputs`] → [`run_layout_model`] | pdfium / pure / pure |
 //! | markdown | [`document_signals`] → [`extract_blocks`] → [`render_page_markdown`] | pure |
 //! | deskew rotate-back | [`rotate_back_ocr_deskew`] | pure |
 //! | screenshots | [`screenshots`] | pdfium |
@@ -201,6 +201,24 @@ pub fn extract(
         request.extract_links,
         request.glyph_resolver,
         request.output,
+    )
+}
+
+/// [`extract`] with an image cache shared across calls, for a parse that
+/// extracts its pages over several opened documents.
+pub(crate) fn extract_with_cache(
+    document: &Document,
+    request: &ExtractRequest<'_>,
+    image_cache: &mut extract::ImageCache,
+) -> Result<ExtractedPages, LiteParseError> {
+    extract::extract_pages_and_images_with_cache(
+        document,
+        request.target_pages,
+        request.max_pages,
+        request.extract_links,
+        request.glyph_resolver,
+        request.output,
+        image_cache,
     )
 }
 
@@ -417,10 +435,10 @@ pub use crate::table_model::PageInput as LayoutInput;
 /// text units, so it runs with any OCR engine, or none.
 pub use crate::table_model::net::TableNet as LayoutModel;
 
-/// Load LayoutNet weights, once per process (later calls return the first
-/// model whatever their path). A `.bin` runs on the built-in Rust kernels; a
-/// `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and otherwise falls
-/// back to the `.bin` beside it. `None` when neither loads.
+/// Load LayoutNet weights, cached per path. A `.bin` runs on the built-in Rust
+/// kernels; a `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and
+/// otherwise falls back to the `.bin` beside it. `None` when neither loads
+/// (without poisoning later calls with a valid path).
 pub fn load_layout_model(path: &std::path::Path) -> Option<&'static LayoutModel> {
     crate::table_model::load(path)
 }
@@ -460,6 +478,44 @@ pub fn attach_layout_renders(
         if let Ok(page) = document.page(*page_number as i32 - 1) {
             input.attach_render(&page, true, model.has_img());
         }
+    }
+}
+
+/// A page image the caller already rendered (a page screenshot), for
+/// [`attach_layout_image`]: `rgb` is row-major, 3 bytes per pixel, `width` x
+/// `height`, at `dpi` pixels per inch (72 points).
+#[derive(Clone, Debug)]
+pub struct LayoutImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub dpi: f32,
+}
+
+/// Give an input [`layout_inputs`] built with `render: false` its ruling lines
+/// and image branch from `image` instead of a PDFium render, so a caller that
+/// already rendered the page does not render it twice. The image must show the
+/// whole page in the frame the document was opened in (after `/Rotate` and
+/// orientation corrections). The model was trained on renders at 150 dpi, so
+/// an image near that resolution reads closest. `false` when `image`'s pixel
+/// buffer does not match its size.
+pub fn attach_layout_image(
+    input: &mut LayoutInput,
+    image: &LayoutImage,
+    model: &LayoutModel,
+) -> bool {
+    let raw = crate::table_model::features::RawRaster::from_rgb(
+        image.width as usize,
+        image.height as usize,
+        &image.rgb,
+        image.dpi,
+    );
+    match raw {
+        Some(raw) => {
+            input.attach_image(raw, true, model.has_img());
+            true
+        }
+        None => false,
     }
 }
 
@@ -674,6 +730,7 @@ pub fn extract_blocks(
     }
     dedupe_rules(&mut blocks);
     let blocks = markdown_layout::split_repeated_header_tables(blocks);
+    let blocks = markdown_layout::merge_spanned_tables(blocks, &page.text_items);
     let blocks = markdown_layout::rejoin_paragraphs_around_figures(blocks);
     Some(markdown_layout::splice_soft_hyphens(blocks))
 }
@@ -1299,6 +1356,22 @@ mod tests {
                 text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
                 prec: Vec::new(),
             }],
+            // the block's text is its items' (#787), a soft hyphen ending each wrapped line
+            text_items: [
+                ("Most meth\u{AD}", 102.0),
+                ("ods obtain bound\u{AD}", 114.0),
+                ("ing boxes", 126.0),
+            ]
+            .iter()
+            .map(|(t, y)| TextItem {
+                text: t.to_string(),
+                x: 55.0,
+                y: *y,
+                width: 150.0,
+                height: 10.0,
+                ..TextItem::default()
+            })
+            .collect(),
             ..page_with(1, vec![])
         };
         let out = layout_blocks(&page, &[]);
