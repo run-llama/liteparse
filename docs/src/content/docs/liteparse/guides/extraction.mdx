@@ -313,7 +313,7 @@ Table cells are objects, not bare strings: each carries its own `bbox` and `text
 }
 ```
 
-A table with cells that span columns or rows has the kind `merged_table`. Its `rows` start with the `header_rows` header rows, and it has no `header` field. A cell that spans has `colspan` or `rowspan`. A cell that a span covers is not in its row, so the rows can have different lengths. This is the same model as an HTML table. The CLI JSON output and the Rust API give these fields. The Node.js, Python and WASM packages do not give `colspan`, `rowspan` and `header_rows` yet. The dataframe example below reads only `table` blocks.
+A table with cells that span columns or rows has the kind `merged_table`. Its `rows` start with the `header_rows` header rows, and it has no `header` field. A cell that spans has `colspan` or `rowspan`. A cell that a span covers is not in its row, so the rows can have different lengths. This is the same model as an HTML table. In LiteParse 2.25.0 and later, Node.js and WASM expose the header count as `headerRows` and Python as `header_rows`. The dataframe example below reads only `table` blocks.
 
 For a ruled table, a cell's box is the drawn grid cell. For a borderless one, it is the extent of the spans the cell was built from. Cells that exist only to square off a ragged grid have no `bbox` — there is no ink behind them. A text item that straddles a column boundary is split across cells, so its index appears in each of them.
 
