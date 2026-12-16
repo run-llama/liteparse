@@ -210,6 +210,20 @@ fn read_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32, u8)> {
     None
 }
 
+/// The system fonts, scanned once per process: the scan reads every installed
+/// font file's tables (~15 ms on a stock macOS), too much to repeat per SVG.
+#[cfg(not(target_arch = "wasm32"))]
+fn system_fontdb() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    static DB: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    })
+    .clone()
+}
+
 /// Rasterizes an SVG file to RGBA8 bytes + dimensions using resvg.
 fn rasterize_svg(data: &[u8]) -> Result<(Vec<u8>, u32, u32), LiteParseError> {
     #[allow(unused_mut)]
@@ -217,7 +231,9 @@ fn rasterize_svg(data: &[u8]) -> Result<(Vec<u8>, u32, u32), LiteParseError> {
     // `Options::default()` has an empty font database, so `<text>` would be
     // silently dropped. wasm32 has no filesystem to scan.
     #[cfg(not(target_arch = "wasm32"))]
-    opt.fontdb_mut().load_system_fonts();
+    {
+        opt.fontdb = system_fontdb();
+    }
     let tree =
         Tree::from_data(data, &opt).map_err(|e| LiteParseError::Conversion(e.to_string()))?;
 
