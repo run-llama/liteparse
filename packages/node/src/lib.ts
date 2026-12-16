@@ -332,9 +332,11 @@ export interface ParsedPage {
   /** Present only when `extractStructureTree` is enabled. */
   structureTree?: StructureTree;
   /**
-   * Classified layout blocks in reading order — the same blocks, in the same
-   * order, the page's Markdown is built from. Present only when
-   * `extractBlocks` is enabled.
+   * Classified layout blocks in reading order — the blocks the page's
+   * Markdown is built from. With OCRia-nano-1.5's LayoutNet, text blocks
+   * follow the model's layout instead (tables and figures still match the
+   * Markdown); every text item the Markdown renders belongs to a block.
+   * Present only when `extractBlocks` is enabled.
    */
   blocks?: LayoutBlock[];
 }

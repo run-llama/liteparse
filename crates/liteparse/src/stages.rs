@@ -1338,6 +1338,22 @@ mod tests {
                 text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
                 prec: Vec::new(),
             }],
+            // the block's text is its items' (#787), a soft hyphen ending each wrapped line
+            text_items: [
+                ("Most meth\u{AD}", 102.0),
+                ("ods obtain bound\u{AD}", 114.0),
+                ("ing boxes", 126.0),
+            ]
+            .iter()
+            .map(|(t, y)| TextItem {
+                text: t.to_string(),
+                x: 55.0,
+                y: *y,
+                width: 150.0,
+                height: 10.0,
+                ..TextItem::default()
+            })
+            .collect(),
             ..page_with(1, vec![])
         };
         let out = layout_blocks(&page, &[]);

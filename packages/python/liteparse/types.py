@@ -210,9 +210,11 @@ class ParsedPage:
     form_fields: Optional[List[FormField]] = None
     #: Present only when parsing with ``extract_structure_tree=True``.
     structure_tree: Optional[StructureTree] = None
-    #: Classified layout blocks in reading order -- the same blocks, in the
-    #: same order, the page's Markdown is built from. Present only when
-    #: parsing with ``extract_blocks=True``.
+    #: Classified layout blocks in reading order -- the blocks the page's
+    #: Markdown is built from. With OCRia-nano-1.5's LayoutNet, text blocks
+    #: follow the model's layout instead (tables and figures still match the
+    #: Markdown); every text item the Markdown renders belongs to a block.
+    #: Present only when parsing with ``extract_blocks=True``.
     blocks: Optional[List[LayoutBlock]] = None
     #: Union bbox ``(x, y, width, height)`` of the page's top-level content
     #: objects in viewport coords (visible content extent). Present only when

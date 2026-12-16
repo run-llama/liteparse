@@ -138,8 +138,10 @@ pub struct LayoutBlock {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbox: Option<Rect>,
     /// Indices into the page's `text_items` of every item the block was read
-    /// from, sorted. For tables, the union of the cells'. Empty for `figure`
-    /// and for a `rule` drawn as a stroke.
+    /// from, sorted. For tables, the union of the cells' (plus text read inside
+    /// the table that no cell holds). For `figure`, the text read inside it
+    /// (chart labels), when the layout model is on; else empty, as for a `rule`
+    /// drawn as a stroke.
     #[serde(default)]
     pub text_item_indices: Vec<usize>,
 }
@@ -269,21 +271,20 @@ impl From<&PositionedBlock> for LayoutBlock {
 /// The page's layout blocks with a joint model's blocks in place of the
 /// heuristic text blocks: heuristic figures and tables stay (their rows / ids come from those
 /// paths), every model block whose centre falls in a kept table is dropped, and the rest are
-/// emitted by class (heading / title, page header / footer, list item, code, else paragraph;
-/// table and figure-text classes are left to the heuristic blocks).
+/// emitted by class (heading / title, page header / footer, list item, code, else paragraph,
+/// which also takes a table block no kept table covers; figure text is left to the figures).
+/// Text the model blocks leave unclaimed links to the kept table or figure holding it, else
+/// keeps its heuristic block, so every item the Markdown renders is in some block.
 pub(crate) fn with_model_blocks(
     page: &ParsedPage,
     heuristic: Vec<LayoutBlock>,
 ) -> Vec<LayoutBlock> {
-    let kept: Vec<LayoutBlock> = heuristic
-        .into_iter()
-        .filter(|b| {
-            matches!(
-                b.kind.as_str(),
-                "table" | "merged_table" | "grid_fallback" | "figure"
-            )
-        })
-        .collect();
+    let (kept, rest): (Vec<LayoutBlock>, Vec<LayoutBlock>) = heuristic.into_iter().partition(|b| {
+        matches!(
+            b.kind.as_str(),
+            "table" | "merged_table" | "grid_fallback" | "figure"
+        )
+    });
     let inside = |r: &Rect| {
         let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
         kept.iter().any(|t| {
@@ -312,7 +313,12 @@ pub(crate) fn with_model_blocks(
                 "PageFooter" => ("page_footer", None),
                 "List" => ("list_item", None),
                 "Code" => ("code", None),
-                "Table" | "FigureText" => continue,
+                // figure text (chart labels, a diagram's words) is the figure's: it links to the
+                // figure holding it below, rather than becoming a block over the picture
+                "FigureText" => continue,
+                // a Table block no kept table covers (those were dropped above) is most often a
+                // misread (an address, key/value lines, a numbered list): its text keeps the
+                // model's grouping and box, as a paragraph (#787)
                 _ => ("paragraph", None),
             };
         let mut b = LayoutBlock::of(kind, Some(m.bbox.clone()));
@@ -333,11 +339,95 @@ pub(crate) fn with_model_blocks(
             })
             .map(|(i, _)| i)
             .collect();
+        // the text is the claimed items', as the Markdown renders them: the model's own unit text
+        // is raw PDFium characters (no ligature or glyph-name recovery, its own word spacing,
+        // `minor` runs left out), and a block with no items behind it has no text on the page
+        if b.text_item_indices.is_empty() {
+            continue;
+        }
         claimed.extend(b.text_item_indices.iter().copied());
+        // the box covers the text it now carries: an item can reach past the model block that
+        // holds its centre (one item split over several model blocks, the rest dropped)
+        if let Some(r) = items_bbox(&page.text_items, &b.text_item_indices) {
+            Rect::extend(&mut b.bbox, &r);
+        }
+        let lines = item_lines(&page.text_items, &b.text_item_indices);
         if kind == "code" {
-            b.lines = Some(vec![m.text.clone()]);
+            b.lines = Some(lines);
         } else {
-            b.text = Some(m.text.clone());
+            b.text = Some(lines.join(" "));
+        }
+        out.push(b);
+    }
+    // Text no model block claimed: a Table / FigureText region with no kept table over it (often
+    // a misread: an address or key/value lines), part of a block dropped for centring in a table,
+    // or items outside every model block. Each such item keeps the heuristic block it is in, as
+    // the Markdown renders it: the whole block when none of its text was claimed, else the
+    // unclaimed part (#787).
+    let has_text = |i: &usize| {
+        page.text_items
+            .get(*i)
+            .is_some_and(|it| !it.text.trim().is_empty())
+    };
+    for h in &rest {
+        let own: Vec<usize> = h
+            .text_item_indices
+            .iter()
+            .copied()
+            .filter(has_text)
+            .collect();
+        let orphans: Vec<usize> = own
+            .iter()
+            .copied()
+            .filter(|i| !claimed.contains(i))
+            .collect();
+        if orphans.is_empty() {
+            continue;
+        }
+        claimed.extend(orphans.iter().copied());
+        // text read inside a kept table (a line the table's cells didn't match, emitted beside it
+        // in the Markdown) or figure (chart labels) links to the block holding it rather than
+        // becoming a block over it; item by item, as one such line can cross two tables
+        let table_at = |i: usize| {
+            let it = &page.text_items[i];
+            let (cx, cy) = (it.x + it.width / 2.0, it.y + it.height / 2.0);
+            kept.iter().position(|t| {
+                t.bbox.as_ref().is_some_and(|b| {
+                    b.x <= cx && cx <= b.x + b.width && b.y <= cy && cy <= b.y + b.height
+                })
+            })
+        };
+        let mut outside: Vec<usize> = Vec::new();
+        for i in orphans {
+            match table_at(i) {
+                // `out` starts with the kept blocks, in order
+                Some(k) => {
+                    let t = &mut out[k].text_item_indices;
+                    if let Err(at) = t.binary_search(&i) {
+                        t.insert(at, i);
+                    }
+                }
+                None => outside.push(i),
+            }
+        }
+        let orphans = outside;
+        if orphans.is_empty() {
+            continue;
+        }
+        if orphans.len() == own.len() {
+            out.push(h.clone());
+            continue;
+        }
+        let lines = item_lines(&page.text_items, &orphans);
+        let mut b = LayoutBlock {
+            bbox: items_bbox(&page.text_items, &orphans),
+            text_item_indices: orphans,
+            ..h.clone()
+        };
+        if b.lines.is_some() {
+            b.lines = Some(lines);
+        } else {
+            b.text = Some(lines.join(" "));
         }
         out.push(b);
     }
@@ -345,6 +435,76 @@ pub(crate) fn with_model_blocks(
     let order = xy_cut_order(&out, page.page_width * page.page_height);
     let mut slots: Vec<Option<LayoutBlock>> = out.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// The text of `items[idxs]` as lines, top to bottom, each line's items in reading order (left
+/// to right, or right to left on a right-to-left line). Items that touch join without a space,
+/// so a word split across items (a style change mid-word) stays whole.
+fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
+    let mut sorted: Vec<&TextItem> = idxs.iter().filter_map(|&i| items.get(i)).collect();
+    sorted.sort_by(|a, b| (a.y + a.height / 2.0).total_cmp(&(b.y + b.height / 2.0)));
+    let mut lines: Vec<Vec<&TextItem>> = Vec::new();
+    for it in sorted {
+        let cy = it.y + it.height / 2.0;
+        match lines.last_mut() {
+            Some(l)
+                if (cy - (l[0].y + l[0].height / 2.0)).abs() < 0.5 * l[0].height.max(it.height) =>
+            {
+                l.push(it)
+            }
+            _ => lines.push(vec![it]),
+        }
+    }
+    lines
+        .into_iter()
+        .map(|mut l| {
+            l.sort_by(|a, b| a.x.total_cmp(&b.x));
+            let rtl = crate::bidi::is_rtl_pieces(l.iter().map(|it| it.text.as_str()));
+            if rtl {
+                l.reverse();
+            }
+            let mut out = String::new();
+            let mut prev: Option<&TextItem> = None;
+            for it in l {
+                let t = it.text.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(p) = prev {
+                    let gap = if rtl {
+                        p.x - (it.x + it.width)
+                    } else {
+                        it.x - (p.x + p.width)
+                    };
+                    let spaced = p.text.ends_with(char::is_whitespace)
+                        || it.text.starts_with(char::is_whitespace);
+                    if spaced || gap > 0.1 * p.height.max(it.height) {
+                        out.push(' ');
+                    }
+                }
+                out.push_str(t);
+                prev = Some(it);
+            }
+            out
+        })
+        .collect()
+}
+
+/// The union of the boxes of `items[idxs]`.
+fn items_bbox(items: &[TextItem], idxs: &[usize]) -> Option<Rect> {
+    let mut r: Option<Rect> = None;
+    for it in idxs.iter().filter_map(|&i| items.get(i)) {
+        Rect::extend(
+            &mut r,
+            &Rect {
+                x: it.x,
+                y: it.y,
+                width: it.width,
+                height: it.height,
+            },
+        );
+    }
+    r
 }
 
 /// Block indices in reading order by recursive XY-cut over the block boxes: a region splits at a
@@ -451,7 +611,41 @@ pub(crate) fn blocks_for_page(page: &ParsedPage, blocks: &[PositionedBlock]) -> 
         }
     }
     if !page.projected_item_frames.is_empty() {
+        // A table's boxes go through the quarter turn, which carries its empty cells and the
+        // grid's borders (see `remap_to_page_frame`); its cells' item links (#787) must not turn
+        // them into the union of the items read, which drops both. It is remapped without its
+        // links, then gets them back.
+        let is_table = |b: &LayoutBlock| matches!(b.kind.as_str(), "table" | "merged_table");
+        let mut links: Vec<(usize, Vec<Vec<usize>>)> = Vec::new();
+        for (k, block) in out.iter_mut().enumerate() {
+            if !is_table(block) {
+                continue;
+            }
+            let mut saved = vec![std::mem::take(&mut block.text_item_indices)];
+            for cell in block
+                .header
+                .iter_mut()
+                .flatten()
+                .chain(block.rows.iter_mut().flatten().flatten())
+            {
+                saved.push(std::mem::take(&mut cell.text_item_indices));
+            }
+            links.push((k, saved));
+        }
         remap_to_page_frame(&mut out, &page.text_items, &page.projected_item_frames);
+        for (k, saved) in links {
+            let block = &mut out[k];
+            let mut saved = saved.into_iter();
+            block.text_item_indices = saved.next().unwrap_or_default();
+            for cell in block
+                .header
+                .iter_mut()
+                .flatten()
+                .chain(block.rows.iter_mut().flatten().flatten())
+            {
+                cell.text_item_indices = saved.next().unwrap_or_default();
+            }
+        }
     }
     clip_to_page(&mut out, page.page_width, page.page_height);
     out
@@ -940,5 +1134,161 @@ mod tests {
             out[1].rows.as_ref().unwrap()[0][0].text_item_indices,
             vec![1]
         );
+    }
+
+    /// A page with `items` (text, box) and the layout model's `blocks` (class, box, text).
+    fn model_page(items: &[(&str, Rect)], blocks: &[(&str, Rect, &str)]) -> ParsedPage {
+        let class = |name: &str| {
+            crate::table_model::BLOCK_CLASSES
+                .iter()
+                .position(|c| *c == name)
+                .unwrap()
+        };
+        ParsedPage {
+            page_number: 1,
+            page_label: None,
+            page_width: 612.0,
+            page_height: 792.0,
+            content_bounds: None,
+            text: String::new(),
+            markdown: String::new(),
+            text_items: items
+                .iter()
+                .map(|(t, r)| TextItem {
+                    text: t.to_string(),
+                    ..item(r.clone())
+                })
+                .collect(),
+            projected_lines: vec![],
+            regions: crate::types::Region::default(),
+            graphics: vec![],
+            vector_graphics: None,
+            figures: vec![],
+            projected_item_frames: vec![],
+            struct_nodes: vec![],
+            image_refs: vec![],
+            complexity: None,
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            blocks: None,
+            ocr_deskew: None,
+            auto_upright_turns: 0,
+            model_tables: Vec::new(),
+            model_classes: Vec::new(),
+            model_blocks: blocks
+                .iter()
+                .map(|(c, r, t)| crate::table_model::ModelBlock {
+                    bbox: r.clone(),
+                    class: class(c),
+                    text: t.to_string(),
+                    prec: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn item_lines_join_touching_items_and_read_rtl_lines_right_to_left() {
+        let it = |t: &str, x: f32, w: f32| TextItem {
+            text: t.to_string(),
+            ..item(rect(x, 100.0, w, 10.0))
+        };
+        // a word split across two items (a style change mid-word), then a spaced word
+        let items = vec![
+            it("Impor", 50.0, 30.0),
+            it("tant", 80.0, 22.0),
+            it("note", 110.0, 24.0),
+        ];
+        assert_eq!(item_lines(&items, &[2, 0, 1]), vec!["Important note"]);
+        // a space PDFium kept at the end of an item is a word break even with no gap
+        let items = vec![it("big ", 50.0, 24.0), it("cat", 74.0, 20.0)];
+        assert_eq!(item_lines(&items, &[0, 1]), vec!["big cat"]);
+        // right to left: the rightmost item reads first
+        let items = vec![it("עולם", 50.0, 30.0), it("שלום", 90.0, 30.0)];
+        assert_eq!(item_lines(&items, &[0, 1]), vec!["שלום עולם"]);
+    }
+
+    #[test]
+    fn model_blocks_keep_text_the_model_leaves_unclaimed() {
+        // An address the model calls a Table (no table on the page), a heading it reads as Text,
+        // and a two-line paragraph whose second line lies outside every model block (#787).
+        let page = model_page(
+            &[
+                ("Jane Doe", rect(50.0, 100.0, 60.0, 10.0)),
+                ("34 Placeholder Street", rect(50.0, 112.0, 120.0, 10.0)),
+                ("INVOICE No. 2024-0815", rect(50.0, 200.0, 150.0, 14.0)),
+                ("We thank you for", rect(50.0, 300.0, 100.0, 10.0)),
+                ("your order.", rect(50.0, 312.0, 60.0, 10.0)),
+            ],
+            &[
+                (
+                    "Table",
+                    rect(48.0, 98.0, 125.0, 26.0),
+                    "Jane Doe 34 Placeholder Street",
+                ),
+                (
+                    "Heading",
+                    rect(48.0, 198.0, 155.0, 18.0),
+                    "INVOICE No. 2024-0815",
+                ),
+                // the unit text has a raw ligature code where the item has "fl"
+                (
+                    "Text",
+                    rect(48.0, 298.0, 105.0, 12.0),
+                    "We thank you \u{1f}or",
+                ),
+                // a stray block with no item behind it
+                ("Title", rect(300.0, 50.0, 9.0, 12.0), "L"),
+            ],
+        );
+        let heuristic = vec![
+            LayoutBlock {
+                text: Some("Jane Doe 34 Placeholder Street".into()),
+                text_item_indices: vec![0, 1],
+                ..LayoutBlock::of("paragraph", Some(rect(50.0, 100.0, 120.0, 22.0)))
+            },
+            LayoutBlock {
+                text: Some("INVOICE No. 2024-0815".into()),
+                level: Some(1),
+                text_item_indices: vec![2],
+                ..LayoutBlock::of("heading", Some(rect(50.0, 200.0, 150.0, 14.0)))
+            },
+            LayoutBlock {
+                text: Some("We thank you for your order.".into()),
+                text_item_indices: vec![3, 4],
+                ..LayoutBlock::of("paragraph", Some(rect(50.0, 300.0, 100.0, 22.0)))
+            },
+        ];
+        let out = with_model_blocks(&page, heuristic);
+        let mut linked: Vec<usize> = out
+            .iter()
+            .flat_map(|b| b.text_item_indices.iter().copied())
+            .collect();
+        linked.sort_unstable();
+        assert_eq!(linked, vec![0, 1, 2, 3, 4], "every item is in one block");
+
+        let texts: Vec<(&str, &str)> = out
+            .iter()
+            .map(|b| (b.kind.as_str(), b.text.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                // the Table-labelled address keeps its heuristic block, whole
+                ("paragraph", "Jane Doe 34 Placeholder Street"),
+                ("heading", "INVOICE No. 2024-0815"),
+                // its text is the item's, not the model's unit text
+                ("paragraph", "We thank you for"),
+                // the line the model block missed: its part of the heuristic paragraph
+                ("paragraph", "your order."),
+            ]
+        );
+        assert_eq!(out[3].text_item_indices, vec![4]);
+        // a model block's box grows to cover the items it reads (the heading item is wider)
+        let h = out[1].bbox.as_ref().unwrap();
+        assert!(h.x <= 48.0 && h.x + h.width >= 203.0);
+        let b = out[3].bbox.as_ref().unwrap();
+        assert_eq!((b.y, b.height), (312.0, 10.0));
     }
 }
