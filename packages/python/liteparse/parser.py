@@ -61,6 +61,8 @@ def _convert_cell(cell: Any) -> LayoutCell:
     return LayoutCell(
         text=cell.text,
         bbox=_convert_rect(cell.bbox),
+        colspan=cell.colspan,
+        rowspan=cell.rowspan,
         text_item_indices=list(cell.text_item_indices),
     )
 
@@ -86,6 +88,7 @@ def _convert_block(block: Any) -> LayoutBlock:
             if block.rows is not None
             else None
         ),
+        header_rows=block.header_rows,
         id=block.id,
         format=block.format,
         bbox=_convert_rect(block.bbox),
@@ -206,6 +209,7 @@ def _convert_native_result(native_result: Any) -> ParseResult:
                         y=w.y,
                         width=w.width,
                         height=w.height,
+                        confidence=w.confidence,
                     )
                     for w in getattr(item, "words", [])
                 ],
@@ -505,6 +509,7 @@ class LiteParse:
         keep_headers_footers: Optional[bool] = None,
         table_model: Optional[Union[str, Path]] = None,
         keep_clipped_text: Optional[bool] = None,
+        normalize_punctuation: Optional[bool] = None,
         extract_annotations: Optional[bool] = None,
         extract_form_fields: Optional[bool] = None,
         extract_structure_tree: Optional[bool] = None,
@@ -575,6 +580,8 @@ class LiteParse:
             image_output_dir: Directory where extracted embedded images are
                 written. Requires ``extract_images=True`` and returns file
                 names/paths in each ``ExtractedImage``.
+            normalize_punctuation: Fold native PDF typographic quotes and dashes
+                to ASCII (default: True). Set False to keep the source characters.
             extract_images: Extract embedded image bytes and metadata. Defaults
                 to False. This is the only option that enables extraction;
                 ``image_mode`` controls Markdown presentation independently.
@@ -692,6 +699,8 @@ class LiteParse:
             kwargs["table_model"] = str(table_model)
         if keep_clipped_text is not None:
             kwargs["keep_clipped_text"] = keep_clipped_text
+        if normalize_punctuation is not None:
+            kwargs["normalize_punctuation"] = normalize_punctuation
         if extract_annotations is not None:
             kwargs["extract_annotations"] = extract_annotations
         if extract_form_fields is not None:
@@ -1038,6 +1047,7 @@ class LiteParse:
             keep_headers_footers=cfg.keep_headers_footers,
             table_model=cfg.table_model,
             keep_clipped_text=cfg.keep_clipped_text,
+            normalize_punctuation=cfg.normalize_punctuation,
             extract_annotations=cfg.extract_annotations,
             extract_form_fields=cfg.extract_form_fields,
             extract_structure_tree=cfg.extract_structure_tree,

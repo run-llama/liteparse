@@ -15,6 +15,7 @@ class WordBox:
     y: float
     width: float
     height: float
+    confidence: Optional[float] = None
 
 
 @dataclass
@@ -69,6 +70,12 @@ class LayoutCell:
     """
     text: str
     bbox: Optional[AnnotationRect] = None
+    #: Merge spans, present only when > 1. In a ``merged_table``, a cell that
+    #: a neighbour's span covers is absent from its row (the HTML model). In a
+    #: ``table``, the covered cell stays in its row as an empty cell without a
+    #: box, so each row keeps one cell per column.
+    colspan: Optional[int] = None
+    rowspan: Optional[int] = None
     #: Indices into the page's ``text_items`` of the items the cell was read
     #: from, in reading order. Empty for padding cells.
     text_item_indices: List[int] = field(default_factory=list)
@@ -79,7 +86,7 @@ class LayoutBlock:
     """A classified block of page content, discriminated by ``kind``.
 
     ``kind`` is one of ``heading``, ``paragraph``, ``list_item``, ``code``,
-    ``table``, ``grid_fallback``, ``rule``, ``figure``. Fields that do not
+    ``table``, ``merged_table``, ``grid_fallback``, ``rule``, ``figure``. Fields that do not
     apply to a block's kind are ``None``.
     """
     kind: str
@@ -96,9 +103,14 @@ class LayoutBlock:
     lines: Optional[List[str]] = None
     #: Best-effort language hint for ``code``.
     lang: Optional[str] = None
-    #: ``table`` only.
+    #: ``table``: the header row, when one was detected.
     header: Optional[List[LayoutCell]] = None
+    #: ``table``: the body rows. ``merged_table``: all rows (header rows lead,
+    #: counted by ``header_rows``); rows are ragged -- cells covered by a
+    #: neighbour's span are absent.
     rows: Optional[List[List[LayoutCell]]] = None
+    #: ``merged_table``: how many leading rows of ``rows`` are header rows.
+    header_rows: Optional[int] = None
     #: ``figure`` only, matching the ``img_{id}.{format}`` Markdown target.
     id: Optional[str] = None
     format: Optional[str] = None
@@ -199,9 +211,11 @@ class ParsedPage:
     form_fields: Optional[List[FormField]] = None
     #: Present only when parsing with ``extract_structure_tree=True``.
     structure_tree: Optional[StructureTree] = None
-    #: Classified layout blocks in reading order -- the same blocks, in the
-    #: same order, the page's Markdown is built from. Present only when
-    #: parsing with ``extract_blocks=True``.
+    #: Classified layout blocks in reading order -- the blocks the page's
+    #: Markdown is built from. With OCRia-nano-1.5's LayoutNet, text blocks
+    #: follow the model's layout instead (tables and figures still match the
+    #: Markdown); every text item the Markdown renders belongs to a block.
+    #: Present only when parsing with ``extract_blocks=True``.
     blocks: Optional[List[LayoutBlock]] = None
     #: Union bbox ``(x, y, width, height)`` of the page's top-level content
     #: objects in viewport coords (visible content extent). Present only when
@@ -523,6 +537,8 @@ class LiteParseConfig:
     #: Keep text hidden by rectangular clips (e.g. overflow from a
     #: fixed-height table cell) instead of dropping it.
     keep_clipped_text: bool = False
+    #: Fold native typographic quotes and dashes to ASCII.
+    normalize_punctuation: bool = True
     extract_images: bool = False
     extract_vector_graphics: bool = False
     extract_xfa_packets: bool = False
