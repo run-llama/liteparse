@@ -4,7 +4,7 @@
 //! Also #486: one glyph with huge font metrics must not stretch its line over
 //! the next and get it deduped away.
 use liteparse::types::PdfInput;
-use liteparse::{LiteParse, LiteParseConfig};
+use liteparse::{LiteParse, LiteParseConfig, OutputFormat};
 
 /// One row of 10pt Helvetica at y=600, `QUEBECROME` and `KIT`, then `LIMA NO.
 /// MIKE` `up` points above the row and `OSCAR PAPA:` `down` points below it.
@@ -111,6 +111,40 @@ async fn stacked_lines_lower_first_lose_no_text() {
     }
 }
 
+/// Keep each bold run-in term and its wrapped definition in its own paragraph (#594).
+#[tokio::test]
+async fn bold_run_in_keeps_its_style_and_wrapped_paragraph() {
+    let content = concat!(
+        "BT /F2 10 Tf 50 760 Td (Department.) Tj ET\n",
+        "BT /F1 10 Tf 108.34 760 Td ( An office groups staff and assigns project work according to the annual) Tj ET\n",
+        "BT /F1 10 Tf 50 747 Td (schedule agreed with the finance team.) Tj ET\n",
+        "BT /F2 10 Tf 50 723 Td (Cost center.) Tj ET\n",
+        "BT /F1 10 Tf 107.79 723 Td ( The accounting unit holds payroll costs and identifies the projects each team is) Tj ET\n",
+        "BT /F1 10 Tf 50 710 Td (allowed to charge.) Tj ET",
+    );
+    let bold_font =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>";
+    let parser = LiteParse::new(LiteParseConfig {
+        output_format: OutputFormat::Markdown,
+        ocr_enabled: false,
+        quiet: true,
+        ..LiteParseConfig::default()
+    });
+    let result = parser
+        .parse_input(PdfInput::Bytes(pdf(content, &[bold_font])))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.pages[0].markdown.trim(),
+        concat!(
+            "**Department.** An office groups staff and assigns project work according to the annual ",
+            "schedule agreed with the finance team.\n\n",
+            "**Cost center.** The accounting unit holds payroll costs and identifies the projects ",
+            "each team is allowed to charge."
+        )
+    );
+}
+
 /// #486: a hyphen in a font with Cambria Math's `/Ascent 3116 /Descent -2463`
 /// ends the middle of three 9pt lines; the line above must survive.
 #[tokio::test]
@@ -141,5 +175,63 @@ async fn tall_glyph_does_not_drop_adjacent_line() {
         "evaluated at each renewal.",
     ] {
         assert!(got.contains(want), "missing {want:?} in {got:?}");
+    }
+}
+
+/// Text items with their heights.
+async fn items_with_height(bytes: Vec<u8>) -> Vec<(String, f32)> {
+    let parser = LiteParse::new(LiteParseConfig {
+        ocr_enabled: false,
+        quiet: true,
+        ..LiteParseConfig::default()
+    });
+    let result = parser.parse_input(PdfInput::Bytes(bytes)).await.unwrap();
+    result.pages[0]
+        .text_items
+        .iter()
+        .map(|item| (item.text.clone(), item.height))
+        .collect()
+}
+
+/// #529: WPS Office sets digits and leader dots in a Cambria subset carrying Cambria Math's
+/// `/Ascent 3116 /Descent -2463`, with a large raw `Tf` scaled down by `Tm`. Every short run
+/// that starts with one of those glyphs used to come out ~5.6x as tall as its 11pt text,
+/// reach over the table-of-contents lines around it and get them deduped away.
+#[tokio::test]
+async fn tall_font_metrics_keep_toc_lines_and_heights() {
+    let entries = ["Overview", "Division of tasks", "Requirements"];
+    let mut content = Vec::new();
+    for (k, title) in entries.iter().enumerate() {
+        let y = 600.0 - 26.4 * k as f32;
+        content.push(format!("BT /F1 11 Tf 90 {y:.1} Td ({title}) Tj ET"));
+        content.push(format!(
+            "BT /F2 221 Tf 0.05 0 0 0.05 200 {y:.1} Tm (......) Tj ET"
+        ));
+        content.push(format!(
+            "BT /F2 221 Tf 0.05 0 0 0.05 240 {y:.1} Tm ({}) Tj ET",
+            k + 1
+        ));
+    }
+    content.push("BT /F2 221 Tf 0.05 0 0 0.05 90 480 Tm (3.) Tj ET".to_string());
+    content.push("BT /F1 11 Tf 102 480 Td (Set deadlines for every task.) Tj ET".to_string());
+    let tall = [
+        "<< /Type /Font /Subtype /TrueType /BaseFont /TallCambria /Encoding /WinAnsiEncoding /FirstChar 46 /LastChar 57 /Widths [250 278 500 500 500 500 500 500 500 500 500 500] /FontDescriptor 7 0 R >>",
+        "<< /Type /FontDescriptor /FontName /TallCambria /Flags 32 /FontBBox [-1474 -2463 2867 3116] /ItalicAngle 0 /Ascent 3116 /Descent -2463 /CapHeight 667 /StemV 88 >>",
+    ];
+    let got = items_with_height(pdf(&content.join("\n"), &tall)).await;
+    let text = got
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for want in entries
+        .iter()
+        .copied()
+        .chain(["1", "2", "3", "Set deadlines"])
+    {
+        assert!(text.contains(want), "missing {want:?} in {text:?}");
+    }
+    for (t, h) in &got {
+        assert!(*h < 16.0, "{t:?} is {h}pt tall for 11pt text: {got:?}");
     }
 }

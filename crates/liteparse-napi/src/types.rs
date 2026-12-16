@@ -86,6 +86,8 @@ pub struct JsLiteParseConfig {
     /// Keep text hidden by rectangular clips (e.g. overflow from a
     /// fixed-height table cell) instead of dropping it. Default false.
     pub keep_clipped_text: Option<bool>,
+    /// Fold native typographic quotes and dashes to ASCII. Default true.
+    pub normalize_punctuation: Option<bool>,
     /// Extract all PDF annotations as page-scoped structured data.
     pub extract_annotations: Option<bool>,
     /// Emit each page's classified layout blocks (headings, paragraphs, list
@@ -260,6 +262,9 @@ impl JsLiteParseConfig {
         if let Some(v) = self.keep_clipped_text {
             cfg.keep_clipped_text = v;
         }
+        if let Some(v) = self.normalize_punctuation {
+            cfg.normalize_punctuation = v;
+        }
         if let Some(v) = self.extract_annotations {
             cfg.extract_annotations = v;
         }
@@ -381,6 +386,7 @@ impl JsLiteParseConfig {
             keep_headers_footers: Some(cfg.keep_headers_footers),
             table_model: cfg.table_model.clone(),
             keep_clipped_text: Some(cfg.keep_clipped_text),
+            normalize_punctuation: Some(cfg.normalize_punctuation),
             extract_annotations: Some(cfg.extract_annotations),
             extract_blocks: Some(cfg.extract_blocks),
             extract_form_fields: Some(cfg.extract_form_fields),
@@ -446,6 +452,7 @@ pub struct JsWordBox {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub confidence: Option<f64>,
 }
 
 impl JsWordBox {
@@ -456,6 +463,7 @@ impl JsWordBox {
             y: word.y as f64,
             width: word.width as f64,
             height: word.height as f64,
+            confidence: word.confidence.map(|v| v as f64),
         }
     }
 }
@@ -675,6 +683,7 @@ impl JsPageInput {
     pub fn to_rust(&self) -> Page {
         Page {
             ocr_deskew: None,
+            auto_upright_turns: 0,
             page_number: self.page_number as usize,
             // Externally supplied pages carry no source PDF, so there is no
             // /PageLabels tree to read a label from.
@@ -993,6 +1002,12 @@ impl JsDocumentAnnotation {
 pub struct JsLayoutCell {
     pub text: String,
     pub bbox: Option<JsAnnotationRect>,
+    /// Merge spans, present only when > 1. In a `merged_table`, a cell that a
+    /// neighbour's span covers is absent from its row (the HTML model). In a
+    /// `table`, the covered cell stays in its row as an empty cell without a
+    /// box, so each row keeps one cell per column.
+    pub colspan: Option<u32>,
+    pub rowspan: Option<u32>,
     /// Indices into the page's `textItems` of the items the cell was read
     /// from, in reading order. Empty for padding cells.
     pub text_item_indices: Vec<u32>,
@@ -1005,7 +1020,7 @@ pub struct JsLayoutCell {
 #[derive(Clone)]
 pub struct JsLayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
     pub kind: String,
     /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text in
@@ -1027,8 +1042,12 @@ pub struct JsLayoutBlock {
     pub lang: Option<String>,
     /// `table`: the header row, when one was detected.
     pub header: Option<Vec<JsLayoutCell>>,
-    /// `table`: the body rows.
+    /// `table`: the body rows. `merged_table`: all rows (header rows lead,
+    /// counted by `headerRows`); rows are ragged — cells covered by a
+    /// neighbour's span are absent.
     pub rows: Option<Vec<Vec<JsLayoutCell>>>,
+    /// `merged_table`: how many leading rows of `rows` are header rows.
+    pub header_rows: Option<u32>,
     /// `figure`: the image's page-scoped id and encoded format, matching the
     /// `img_{id}.{format}` target the markdown renderer emits.
     pub id: Option<String>,
@@ -1051,6 +1070,8 @@ impl JsLayoutCell {
         Self {
             text: cell.text.clone(),
             bbox: cell.bbox.as_ref().map(JsAnnotationRect::from_rust),
+            colspan: cell.colspan.map(u32::from),
+            rowspan: cell.rowspan.map(u32::from),
             text_item_indices: item_indices(&cell.text_item_indices),
         }
     }
@@ -1074,6 +1095,7 @@ impl JsLayoutBlock {
                 .rows
                 .as_ref()
                 .map(|rows| rows.iter().map(&cells).collect()),
+            header_rows: block.header_rows.map(|n| n as u32),
             id: block.id.clone(),
             format: block.format.clone(),
             bbox: block.bbox.as_ref().map(JsAnnotationRect::from_rust),
@@ -1536,6 +1558,28 @@ mod tests {
     }
 
     #[test]
+    fn word_confidence_reaches_napi_type() {
+        let item = TextItem {
+            text: "a b".into(),
+            words: vec![
+                WordBox {
+                    text: "a".into(),
+                    confidence: Some(0.5),
+                    ..Default::default()
+                },
+                WordBox {
+                    text: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let words = JsTextItem::from_rust_for_output(&item, false, true).words;
+        assert_eq!(words[0].confidence, Some(0.5));
+        assert_eq!(words[1].confidence, None);
+    }
+
+    #[test]
     fn text_metadata_round_trips_through_napi_type() {
         let item = TextItem {
             text: "A".into(),
@@ -1633,5 +1677,84 @@ mod tests {
         assert_eq!(js.shapes[0].bbox.width, 3.0);
         assert!(js.shapes[0].has_curve);
         assert_eq!(js.lines[0].stroke_width, Some(0.5));
+    }
+
+    #[test]
+    fn converts_merged_table_layout_block_and_cell_spans_to_js_shape() {
+        let block = LayoutBlock {
+            kind: "merged_table".to_string(),
+            text: None,
+            level: None,
+            bold: false,
+            italic: false,
+            ordered: None,
+            marker: None,
+            lines: None,
+            lang: None,
+            header: None,
+            rows: Some(vec![
+                vec![
+                    LayoutCell {
+                        text: "Quarter".to_string(),
+                        bbox: Some(Rect {
+                            x: 10.0,
+                            y: 20.0,
+                            width: 100.0,
+                            height: 15.0,
+                        }),
+                        colspan: Some(2),
+                        rowspan: None,
+                        text_item_indices: vec![0, 1],
+                    },
+                    LayoutCell {
+                        text: "Total".to_string(),
+                        bbox: None,
+                        colspan: None,
+                        rowspan: Some(2),
+                        text_item_indices: vec![2],
+                    },
+                ],
+                vec![
+                    LayoutCell {
+                        text: "Q1".to_string(),
+                        bbox: None,
+                        colspan: None,
+                        rowspan: None,
+                        text_item_indices: vec![3],
+                    },
+                    LayoutCell {
+                        text: "Q2".to_string(),
+                        bbox: None,
+                        colspan: None,
+                        rowspan: None,
+                        text_item_indices: vec![4],
+                    },
+                ],
+            ]),
+            header_rows: Some(2),
+            id: None,
+            format: None,
+            bbox: Some(Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 200.0,
+                height: 40.0,
+            }),
+            text_item_indices: vec![0, 1, 2, 3, 4],
+        };
+
+        let js = JsLayoutBlock::from_rust(&block);
+        assert_eq!(js.kind, "merged_table");
+        assert_eq!(js.header_rows, Some(2));
+        let rows = js.rows.as_ref().expect("merged_table should have rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0].text, "Quarter");
+        assert_eq!(rows[0][0].colspan, Some(2));
+        assert_eq!(rows[0][0].rowspan, None);
+        assert_eq!(rows[0][1].text, "Total");
+        assert_eq!(rows[0][1].colspan, None);
+        assert_eq!(rows[0][1].rowspan, Some(2));
+        assert_eq!(rows[1][0].colspan, None);
+        assert_eq!(rows[1][0].rowspan, None);
     }
 }
