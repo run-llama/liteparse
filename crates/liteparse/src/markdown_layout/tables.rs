@@ -1696,10 +1696,19 @@ fn try_detect_table(lines: &[ProjectedLine], start_idx: usize, floor: usize) -> 
                 .filter_map(|c| match_track_idx(c, &track_ranges))
                 .collect();
             let all_align_track = mapping.len() == cells.len();
-            // A row label is never repeated on a wrapped continuation line. When both
-            // lines start with a populated first column, this is a fresh row even if
-            // the baselines are tightly stacked.
+            // A tightly stacked line with a populated label is a fresh row, not a
+            // wrap, when it carries a value or fills every track but one (#718).
+            // A continuation line carries only the columns that wrapped, which are
+            // prose: values and short marks ("X", "1.5%") don't wrap
+            // ("Total operating | 2,345 | Includes" over "expenses | | restructuring").
+            let carries_value = cells[1..].iter().any(|c| {
+                let t = c.text.trim();
+                is_value_like(t)
+                    || (!t.is_empty() && !t.contains(char::is_whitespace) && t.chars().count() <= 3)
+            });
+            let fills_all_but_one = cells.len() >= 3 && cells.len() + 1 >= column_count;
             let repeats_row_label = all_align_track
+                && (carries_value || fills_all_but_one)
                 && mapping.first() == Some(&0)
                 && !cells[0].text.trim().is_empty()
                 && !rows.last().unwrap().2[0].text.trim().is_empty();
