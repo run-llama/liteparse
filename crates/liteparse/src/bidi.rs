@@ -21,7 +21,7 @@ pub(crate) fn is_rtl_char(c: char) -> bool {
     matches!(c as u32,
         0x0590..=0x05FF   // Hebrew
         | 0x0600..=0x07BF // Arabic, Syriac, Thaana, N'Ko
-        | 0x0800..=0x085F // Samaritan, Mandaic
+        | 0x0800..=0x089F // Samaritan, Mandaic, Syriac Supplement, Arabic Extended-B
         | 0x08A0..=0x08FF // Arabic Extended-A
         | 0xFB1D..=0xFDFF // Hebrew/Arabic presentation forms A
         | 0xFE70..=0xFEFF // Arabic presentation forms B

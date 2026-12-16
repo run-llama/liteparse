@@ -2806,9 +2806,15 @@ fn extract_page_text_items_pass(
                     (Some(b), Some(last)) => (b - last).abs() > 0.4 * cur_h.min(last_h),
                     _ => false,
                 };
+            // The chars PDFium splits one glyph into share its box exactly; in a right-to-left
+            // run the second one reads as a jump back by the glyph's width. They stay together.
+            let same_glyph =
+                vp_strict.left == seg.last_char_left && vp_strict.right == seg.last_char_right;
             // A mark sits above or below its base by design (Thai sara u, Arabic kasra under
             // the line): only a far jump moves it to another line.
-            let line_changed = if is_combining_mark(c) {
+            let line_changed = if same_glyph {
+                false
+            } else if is_combining_mark(c) {
                 very_large_backward_jump
             } else {
                 vp_strict.top > seg.last_char_bottom + y_tolerance
@@ -4217,12 +4223,58 @@ fn lam_alef_order(text_page: &TextPage, i: i32, char_count: i32, unicode: u32, c
     unicode
 }
 
-/// A letter of bidi class R or AL in the Hebrew and Arabic blocks. When PDFium puts a line into
-/// reading order it reverses runs of these one char at a time.
-fn is_strong_rtl_letter(u: u32) -> bool {
-    matches!(u, 0x05D0..=0x05EA | 0x05EF..=0x05F2 | 0x0620..=0x064A | 0x066E..=0x066F
-        | 0x0671..=0x06D3 | 0x06D5 | 0x06EE..=0x06EF | 0x06FA..=0x06FC | 0x06FF
-        | 0x0750..=0x077F | 0x08A0..=0x08C9)
+/// How PDFium's bidi pass (`CFX_BidiChar::AppendChar`) classes a char when it puts a line into
+/// reading order. Runs of `Right` chars, and of `Neutral` chars between them, are reversed one
+/// char at a time; `LeftWeak` runs (marks, digits, number separators) and `Left` runs keep
+/// their order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfiumBidi {
+    Left,
+    LeftWeak,
+    Right,
+    Neutral,
+}
+
+fn pdfium_bidi(u: u32) -> PdfiumBidi {
+    let Some(c) = char::from_u32(u) else {
+        return PdfiumBidi::Neutral;
+    };
+    let weak = unicode_normalization::char::is_combining_mark(c)
+        // EN / AN digits and number signs
+        || c.is_ascii_digit()
+        || matches!(u, 0x0600..=0x0605 | 0x0660..=0x066C | 0x06DD | 0x06F0..=0x06F9 | 0x08E2)
+        // ET, CS, ES
+        || matches!(c, '#' | '$' | '%' | '+' | '-' | ',' | '.' | '/' | ':' | '\u{00A0}'
+            | '\u{00B0}' | '\u{2030}' | '\u{2212}' | '\u{060C}')
+        // BN: zero-width and format controls (ZWNJ / ZWJ inside Arabic ligatures)
+        || matches!(u, 0x00AD | 0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF);
+    if weak {
+        PdfiumBidi::LeftWeak
+    } else if crate::bidi::is_rtl_char(c) && !matches!(u, 0xFD3E | 0xFD3F) {
+        PdfiumBidi::Right
+    } else if c.is_alphabetic() {
+        PdfiumBidi::Left
+    } else {
+        PdfiumBidi::Neutral
+    }
+}
+
+/// The bracket PDFium swaps a char for when it adds it to a right-to-left run (its mirror
+/// table is an involution on these, so the same swap undoes it).
+fn bidi_mirror(u: u32) -> u32 {
+    let pair = |a: char, b: char| [(u32::from(a), u32::from(b)), (u32::from(b), u32::from(a))];
+    [
+        pair('(', ')'),
+        pair('[', ']'),
+        pair('{', '}'),
+        pair('<', '>'),
+        pair('«', '»'),
+        pair('‹', '›'),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|(from, to)| (from == u).then_some(to))
+    .unwrap_or(u)
 }
 
 /// Letter sequences PDFium writes for one presentation-form ligature char (U+FEFB lam-alef,
@@ -4248,31 +4300,51 @@ fn is_presentation_ligature(units: &[u32]) -> bool {
 
 /// Reading order of the code points of one glyph, given in the order PDFium reports them, or
 /// None when that order is already right. PDFium splits a glyph whose /ToUnicode entry has
-/// several code points into one char per code point, in /ToUnicode (reading) order, then
-/// reverses each right-to-left run one char at a time, which flips the letters inside the glyph:
-/// "يف" for "في", "هللا" for "الله", alef before lam in a lam-alef (crbug.com/575985355).
-/// Flipping each run of RTL letters again restores the /ToUnicode order of the letters. Marks
-/// inside the glyph are not reordered here yet, and "fi" / "ffi" ligatures are left alone.
+/// several code points into one char per code point, in /ToUnicode (reading) order, then puts
+/// the right-to-left line into reading order without regard to glyphs: within the glyph, its
+/// bidi runs ([`PdfiumBidi`]) come back in reverse order, right-to-left and neutral runs
+/// reversed char by char (brackets mirrored), marks and digits in their own order. So "في"
+/// comes back "يف", "اللّه" "هّللا", "لاً" "ًال" and "ب١٢" "١٢ب" (crbug.com/575985355). This
+/// undoes that. Glyphs with no right-to-left letter ("fi", "ffi", digits, a lone mark) are left
+/// alone.
 fn glyph_logical_order(units: &[u32]) -> Option<Vec<u32>> {
     if units.len() < 2 || is_presentation_ligature(units) {
         return None;
     }
-    let mut order = units.to_vec();
-    let mut flipped = false;
-    for run in order.split_mut(|&u| !is_strong_rtl_letter(u)) {
-        if run.len() > 1 && !is_presentation_ligature(run) {
-            run.reverse();
-            flipped = true;
+    let classes: Vec<PdfiumBidi> = units.iter().map(|&u| pdfium_bidi(u)).collect();
+    if !classes.contains(&PdfiumBidi::Right) {
+        return None;
+    }
+    let mut runs: Vec<(PdfiumBidi, &[u32])> = Vec::new();
+    let mut start = 0;
+    for k in 1..=units.len() {
+        if k == units.len() || classes[k] != classes[start] {
+            runs.push((classes[start], &units[start..k]));
+            start = k;
         }
     }
-    flipped.then_some(order)
+    let mut order = Vec::with_capacity(units.len());
+    for &(class, run) in runs.iter().rev() {
+        match class {
+            PdfiumBidi::Right | PdfiumBidi::Neutral => {
+                order.extend(run.iter().rev().map(|&u| bidi_mirror(u)))
+            }
+            PdfiumBidi::Left | PdfiumBidi::LeftWeak => order.extend_from_slice(run),
+        }
+    }
+    (order != units).then_some(order)
 }
+
+/// Longest glyph whose chars [`glyph_logical_unicode`] reorders. Real ligatures ("صلى الله عليه
+/// وسلم" as one glyph) stay well under it; a degenerate font repeating one code and box for a
+/// whole line is left as PDFium reports it.
+const MAX_GLYPH_CHARS: i32 = 32;
 
 /// Unicode of char `i` in reading order: see [`glyph_logical_order`]. The chars of one glyph are
 /// the consecutive chars with its char code and its exact box; two copies of the same glyph
 /// side by side share a code but not a box. Chars that share a code but not a box still go
 /// through [`lam_alef_order`].
-fn glyph_logical_unicode(
+pub(crate) fn glyph_logical_unicode(
     text_page: &TextPage,
     i: i32,
     char_count: i32,
@@ -4281,7 +4353,7 @@ fn glyph_logical_unicode(
 ) -> u32 {
     let shares_code =
         |j: i32| (0..char_count).contains(&j) && text_page.char_at_unchecked(j).char_code() == code;
-    if !is_strong_rtl_letter(unicode) || !(shares_code(i - 1) || shares_code(i + 1)) {
+    if !(shares_code(i - 1) || shares_code(i + 1)) {
         return unicode;
     }
     let box_key = |b: pdfium::CharBox| (b.left, b.right, b.bottom, b.top);
@@ -4295,13 +4367,13 @@ fn glyph_logical_unicode(
         }
     };
     let (mut start, mut end) = (i, i + 1);
-    while in_glyph(start - 1) {
+    while end - start <= MAX_GLYPH_CHARS && in_glyph(start - 1) {
         start -= 1;
     }
-    while in_glyph(end) {
+    while end - start <= MAX_GLYPH_CHARS && in_glyph(end) {
         end += 1;
     }
-    if end - start < 2 {
+    if end - start < 2 || end - start > MAX_GLYPH_CHARS {
         return lam_alef_order(text_page, i, char_count, unicode, code);
     }
     let units: Vec<u32> = (start..end)
@@ -5611,6 +5683,15 @@ impl SegmentBuilder {
         if self.dir_rtl != Some(true) || !is_rtl_combining_mark(c) || self.rtl_spans.len() < 2 {
             return false;
         }
+        // a mark from the same glyph as the letter before it ("لاً" drawn as one glyph) shares
+        // that letter's box and is already in place (see `glyph_logical_unicode`)
+        if self
+            .rtl_spans
+            .last()
+            .is_some_and(|&(_, l, r)| l == vp_loose.left && r == vp_loose.right)
+        {
+            return false;
+        }
         let word_start = self.text.rfind(char::is_whitespace).map_or(0, |i| i + 1);
         let cx = (vp_loose.left + vp_loose.right) / 2.0;
         let Some(k) = self
@@ -5880,12 +5961,33 @@ mod tests {
         // a presentation-form ligature (U+FEFB, U+FDF2) is split in reading order already
         assert_eq!(order("لا"), None);
         assert_eq!(order("الله"), None);
-        // Latin ligatures, single glyphs, marks and digits keep their order
+        // marks and spaces inside the glyph: its runs come back in reverse order, letters
+        // reversed, a run of marks or digits in its own order (PDFium output -> /ToUnicode)
+        let cases = [
+            ("\u{0627}\u{064E}\u{0644}", "\u{0644}\u{064E}\u{0627}"), // لَا
+            ("\u{064B}\u{0627}\u{0644}", "\u{0644}\u{0627}\u{064B}"), // لاً (stc)
+            ("\u{0627}\u{0644}\u{064B}", "\u{064B}\u{0644}\u{0627}"),
+            ("\u{0651}\u{0644}", "\u{0644}\u{0651}"), // لّ
+            ("هّللا", "اللّه"),
+            ("هللا ىلص", "صلى الله"),
+            // shadda + fatha form one weak run and keep their order
+            (
+                "\u{0627}\u{0651}\u{064E}\u{0644}",
+                "\u{0644}\u{0651}\u{064E}\u{0627}",
+            ),
+            ("١٢ب", "ب١٢"),
+        ];
+        for (pdfium, tounicode) in cases {
+            assert_eq!(order(pdfium).as_deref(), Some(tounicode), "{pdfium}");
+        }
+        // PDFium mirrors a bracket in an RTL run, which puts "(ب)" back as it was
+        assert_eq!(order("(ب)"), None);
+        // Latin ligatures, single glyphs, and glyphs with no RTL letter keep their order
         assert_eq!(order("fi"), None);
         assert_eq!(order("ffi"), None);
         assert_eq!(order("ف"), None);
-        assert_eq!(order("\u{0644}\u{0651}"), None);
         assert_eq!(order("١٢"), None);
+        assert_eq!(order("\u{0651}\u{064E}"), None);
     }
 
     #[test]
