@@ -60,6 +60,7 @@ tesseract-rs = { version = "0.5.1", features = ["build-tesseract"], optional = t
 tokio = { version = "1.52.3", features = ["rt", "macros", "sync", "time", "io-util"] }
 url = "2"
 unicode-bidi = { version = "0.3.18", optional = true }
+unicode-normalization = "0.1.25"
 sha2 = { version = "0.10.9", optional = true }
 tract-onnx = { version = "0.23", optional = true }
 web-time = "1.1.0"
