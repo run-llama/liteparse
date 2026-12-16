@@ -2446,6 +2446,7 @@ fn extract_page_text_items_pass(
         ..
     } = *output_options;
     let char_count = text_page.char_count();
+    let mut glyph_order = GlyphOrder::default();
     if char_count <= 0 {
         return Ok((Vec::new(), SpaceCal::new(), false));
     }
@@ -2511,7 +2512,7 @@ fn extract_page_text_items_pass(
             seg.flush(&mut items);
             continue;
         }
-        let unicode = glyph_logical_unicode(text_page, i, char_count, cv.unicode(), cv.char_code());
+        let unicode = glyph_order.unicode(text_page, i, char_count, cv.unicode(), cv.char_code());
         let is_generated = cv.is_generated();
 
         // Skip invisible text (render mode 3) only when the page also has visible text.
@@ -4335,57 +4336,89 @@ fn glyph_logical_order(units: &[u32]) -> Option<Vec<u32>> {
     (order != units).then_some(order)
 }
 
-/// Longest glyph whose chars [`glyph_logical_unicode`] reorders. Real ligatures ("صلى الله عليه
-/// وسلم" as one glyph) stay well under it; a degenerate font repeating one code and box for a
-/// whole line is left as PDFium reports it.
+/// Longest glyph whose chars [`GlyphOrder`] reorders. Real ligatures ("صلى الله عليه وسلم" as
+/// one glyph) stay well under it; a degenerate font repeating one code and box for a whole line
+/// is left as PDFium reports it.
 const MAX_GLYPH_CHARS: i32 = 32;
 
-/// Unicode of char `i` in reading order: see [`glyph_logical_order`]. The chars of one glyph are
-/// the consecutive chars with its char code and its exact box; two copies of the same glyph
-/// side by side share a code but not a box. Chars that share a code but not a box still go
-/// through [`lam_alef_order`].
-pub(crate) fn glyph_logical_unicode(
-    text_page: &TextPage,
-    i: i32,
-    char_count: i32,
-    unicode: u32,
-    code: u32,
-) -> u32 {
-    let shares_code =
-        |j: i32| (0..char_count).contains(&j) && text_page.char_at_unchecked(j).char_code() == code;
-    if !(shares_code(i - 1) || shares_code(i + 1)) {
-        return unicode;
-    }
-    let box_key = |b: pdfium::CharBox| (b.left, b.right, b.bottom, b.top);
-    let Some(glyph_box) = text_page.char_at_unchecked(i).char_box().map(box_key) else {
-        return lam_alef_order(text_page, i, char_count, unicode, code);
-    };
-    let in_glyph = |j: i32| {
-        shares_code(j) && {
-            let c = text_page.char_at_unchecked(j);
-            !c.is_generated() && c.char_box().map(box_key) == Some(glyph_box)
+/// Reads a page's chars with the code points of each right-to-left ligature glyph in reading
+/// order ([`glyph_logical_order`]), as the chars are visited first to last. The chars of one
+/// glyph are the consecutive chars with its char code and its exact box; two copies of the same
+/// glyph side by side share a code but not a box. A glyph is worked out once, at its first
+/// right-to-left char, and its other chars read from that. Chars that share a code but not a
+/// box still go through [`lam_alef_order`].
+#[derive(Default)]
+pub(crate) struct GlyphOrder {
+    /// the glyph last worked out: its first char's index and its code points in reading order
+    glyph: Option<(i32, Vec<u32>)>,
+}
+
+impl GlyphOrder {
+    /// Unicode of char `i` in reading order; `unicode` and `code` are the char's own.
+    pub(crate) fn unicode(
+        &mut self,
+        text_page: &TextPage,
+        i: i32,
+        char_count: i32,
+        unicode: u32,
+        code: u32,
+    ) -> u32 {
+        if let Some((start, order)) = &self.glyph
+            && (*start..*start + order.len() as i32).contains(&i)
+        {
+            return order[(i - start) as usize];
         }
-    };
-    let (mut start, mut end) = (i, i + 1);
-    while end - start <= MAX_GLYPH_CHARS && in_glyph(start - 1) {
-        start -= 1;
-    }
-    while end - start <= MAX_GLYPH_CHARS && in_glyph(end) {
-        end += 1;
-    }
-    if end - start < 2 || end - start > MAX_GLYPH_CHARS {
-        return lam_alef_order(text_page, i, char_count, unicode, code);
-    }
-    let units: Vec<u32> = (start..end)
-        .map(|j| {
-            if j == i {
-                unicode
-            } else {
-                text_page.char_at_unchecked(j).unicode()
+        // Only right-to-left text has glyphs to reorder: Latin, digits and ASCII punctuation
+        // return here without a call into PDFium.
+        if unicode < 0x0590 {
+            return unicode;
+        }
+        let shares_code = |j: i32| {
+            (0..char_count).contains(&j) && text_page.char_at_unchecked(j).char_code() == code
+        };
+        if !(shares_code(i - 1) || shares_code(i + 1)) {
+            return unicode;
+        }
+        let box_key = |b: pdfium::CharBox| (b.left, b.right, b.bottom, b.top);
+        let Some(glyph_box) = text_page.char_at_unchecked(i).char_box().map(box_key) else {
+            return lam_alef_order(text_page, i, char_count, unicode, code);
+        };
+        let in_glyph = |j: i32| {
+            shares_code(j) && {
+                let c = text_page.char_at_unchecked(j);
+                !c.is_generated() && c.char_box().map(box_key) == Some(glyph_box)
             }
-        })
-        .collect();
-    glyph_logical_order(&units).map_or(unicode, |order| order[(i - start) as usize])
+        };
+        let (mut start, mut end) = (i, i + 1);
+        while end - start <= MAX_GLYPH_CHARS && in_glyph(start - 1) {
+            start -= 1;
+        }
+        while end - start <= MAX_GLYPH_CHARS && in_glyph(end) {
+            end += 1;
+        }
+        if end - start < 2 || end - start > MAX_GLYPH_CHARS {
+            return lam_alef_order(text_page, i, char_count, unicode, code);
+        }
+        let units: Vec<u32> = (start..end)
+            .map(|j| {
+                if j == i {
+                    unicode
+                } else {
+                    text_page.char_at_unchecked(j).unicode()
+                }
+            })
+            .collect();
+        let at = (i - start) as usize;
+        match glyph_logical_order(&units) {
+            // the glyph's chars before this one have already been read as they are
+            Some(order) if order[..at] == units[..at] => {
+                let u = order[at];
+                self.glyph = Some((start, order));
+                u
+            }
+            _ => unicode,
+        }
+    }
 }
 
 /// Control/PUA/sentinel codepoints that signal a garbage /ToUnicode mapping.
@@ -5684,7 +5717,7 @@ impl SegmentBuilder {
             return false;
         }
         // a mark from the same glyph as the letter before it ("لاً" drawn as one glyph) shares
-        // that letter's box and is already in place (see `glyph_logical_unicode`)
+        // that letter's box and is already in place (see `GlyphOrder`)
         if self
             .rtl_spans
             .last()
