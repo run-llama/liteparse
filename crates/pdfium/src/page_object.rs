@@ -297,6 +297,26 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
     /// itself rather than the text page, which leaves some objects out. `None` for other
     /// objects, on error, or when the PDFium build lacks the calls.
     pub fn glyph_codes(&self) -> Option<Vec<u32>> {
+        Some(
+            self.glyphs()?
+                .into_iter()
+                .map(|(code, _, _)| code)
+                .collect(),
+        )
+    }
+
+    /// The font of a text object; `None` for other objects.
+    pub fn font(&self) -> Option<crate::Font> {
+        if self.kind() != PageObjectKind::Text {
+            return None;
+        }
+        // SAFETY: `handle` is a live text object.
+        unsafe { crate::Font::from_text_object(self.handle) }
+    }
+
+    /// The glyphs a text object draws, as (char code, x, y) in the order the object draws
+    /// them (`FPDFTextObj_GetGlyphs`). `None` as for [`glyph_codes`](Self::glyph_codes).
+    pub fn glyphs(&self) -> Option<Vec<(u32, f32, f32)>> {
         if self.kind() != PageObjectKind::Text {
             return None;
         }
@@ -309,7 +329,7 @@ impl<'page, 'lib> PageObject<'page, 'lib> {
         if len > 0 && unsafe { get_glyphs(self.handle, 0, n, glyphs.as_mut_ptr()) } != n {
             return None;
         }
-        Some(glyphs.iter().map(|g| g.char_code).collect())
+        Some(glyphs.iter().map(|g| (g.char_code, g.x, g.y)).collect())
     }
 
     /// The object's bounding box (`FPDFPageObj_GetBounds`) in the space pdfium
