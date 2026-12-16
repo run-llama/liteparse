@@ -3146,9 +3146,12 @@ fn page_math_spans(
     let (_, page_h) = page.viewport_size(view_box);
     let mut char_chunks = CharInfoChunks::new(text_page);
     // The same glyph-name recovery as the text pass: a Symbol font with no
-    // ToUnicode otherwise reads as Latin ("t" for tau).
+    // ToUnicode otherwise reads as Latin ("t" for tau). TeX math fonts decode
+    // without the glyph resolver: its outline matches turn the codes the math
+    // reader composes (a negated relation, a large operator) into plain text.
     let mut glyph_decoder =
         GlyphDecoder::new(false, std::collections::HashSet::new(), glyph_resolver);
+    let mut tex_glyph_decoder = GlyphDecoder::new(false, std::collections::HashSet::new(), None);
     // Per text object: font name, effective size, descent at that size, and
     // the font when it has no ToUnicode.
     type ObjInfo = (std::rc::Rc<str>, f32, f32, Option<std::rc::Rc<Font>>);
@@ -3208,9 +3211,12 @@ fn page_math_spans(
         let text = if crate::tex_math::always_use_char_code(&font_name) {
             RawText::Code(cv.char_code())
         } else if let Some(c) = named.or_else(|| {
-            glyph_decoder
-                .decode(&cv, unicode)
-                .and_then(|d| d.chars().next())
+            let decoder = if crate::tex_math::is_tex_math_font(&font_name) {
+                &mut tex_glyph_decoder
+            } else {
+                &mut glyph_decoder
+            };
+            decoder.decode(&cv, unicode).and_then(|d| d.chars().next())
         }) {
             RawText::Unicode(c)
         } else if cv.has_unicode_map_error() || unicode < 0x20 {
