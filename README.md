@@ -669,7 +669,7 @@ lit parse document.pdf --tessdata-path /path/to/tessdata
 
 ### Optional: OCRia-nano (LiteParse's own models)
 
-OCRia-nano is LiteParse's own versioned model package (`v1.5.1`): a text-line detector, a script router, four
+OCRia-nano is LiteParse's own versioned model package (`v1.5.2`): a text-line detector, a script router, four
 `h=48` recognizers (Latin/Cyrillic, CJK, right-to-left, and a world-script model covering ~17 more scripts,
 each with dual `int8`/`uint8` weights) and a multimodal LayoutNet (`HGNetV2-b0` + token transformer + axial table
 grid head). Everything runs in-process on CPU through ONNX Runtime, which is downloaded with the models.

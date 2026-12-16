@@ -49,6 +49,7 @@ jobs:
       modes: ${{ steps.plan.outputs.modes }}
       # main's no-OCR results are cached
       base_hit: ${{ steps.base.outputs.cache-hit || 'false' }}
+      models_changed: ${{ steps.plan.outputs.models_changed }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,6 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          models_changed=false
           if [ "$EVENT" = push ]; then
             # main: measure HEAD alone and cache it as the baseline of later PRs
             echo "base_key=$(scripts/bench-ab/key.sh HEAD)" >> "$GITHUB_OUTPUT"
@@ -75,7 +77,11 @@ jobs:
             if [ "$LABEL_OCR" = true ] || grep -qE '^crates/liteparse/src/(ocr/|ocr_merge\.rs|render\.rs|image_pdf\.rs|models\.rs|table_model/)' <<< "$changed"; then
               modes="noocr ocria"
             fi
+            if grep -qE '^crates/liteparse/src/(ocr/ocria/package\.rs|models\.rs)$' <<< "$changed"; then
+              models_changed=true
+            fi
           fi
+          echo "models_changed=$models_changed" >> "$GITHUB_OUTPUT"
           matrix=$(for bench in parsebench opb olmocr; do
             for mode in $modes; do
               scripts/bench-ab/$bench.sh shards $mode | python3 -c '
@@ -270,9 +276,14 @@ jobs:
 
       - name: Pull OCRia-nano-1
         if: matrix.mode == 'ocria'
+        env:
+          MODELS_CHANGED: ${{ needs.plan.outputs.models_changed }}
         run: |
           chmod +x bin/lit-*/lit
           bin/lit-head/lit models pull ocria-nano --quiet
+          if [ "$MODELS_CHANGED" = true ] && [ -x bin/lit-base/lit ]; then
+            LITEPARSE_MODEL_DIR=/home/runner/ab-models/base bin/lit-base/lit models pull ocria-nano --quiet
+          fi
 
       # a lit that can't parse scores every page empty, which the runners count as failures, not errors
       - name: Smoke test lit
@@ -297,7 +308,12 @@ jobs:
           BENCH: ${{ matrix.bench }}
           MODE: ${{ matrix.mode }}
           SHARD: ${{ matrix.shard }}
-        run: scripts/bench-ab/$BENCH.sh run "$PWD/bin/lit-base/lit" "$PWD/ab/base/$BENCH/$MODE/$SHARD" "$MODE" "$SHARD"
+          MODELS_CHANGED: ${{ needs.plan.outputs.models_changed }}
+        run: |
+          if [ "$MODE" = ocria ] && [ "$MODELS_CHANGED" = true ]; then
+            export LITEPARSE_MODEL_DIR=/home/runner/ab-models/base
+          fi
+          scripts/bench-ab/$BENCH.sh run "$PWD/bin/lit-base/lit" "$PWD/ab/base/$BENCH/$MODE/$SHARD" "$MODE" "$SHARD"
 
       # OPB's per-page prediction JSON (~18 MB a side) is for debugging a runner, not for the report
       - name: Trim
@@ -365,19 +381,29 @@ jobs:
 
       - name: Pull OCRia-nano-1
         if: matrix.mode == 'ocria'
+        env:
+          MODELS_CHANGED: ${{ needs.plan.outputs.models_changed }}
         run: |
           chmod +x bin/lit-*/lit
           bin/lit-head/lit models pull ocria-nano --quiet
+          if [ "$MODELS_CHANGED" = true ] && [ -x bin/lit-base/lit ]; then
+            LITEPARSE_MODEL_DIR=/home/runner/ab-models/base bin/lit-base/lit models pull ocria-nano --quiet
+          fi
 
       - name: Time base and head
         env:
           MODE: ${{ matrix.mode }}
+          MODELS_CHANGED: ${{ needs.plan.outputs.models_changed }}
         run: |
           chmod +x bin/lit-*/lit
           for lit in bin/lit-*/lit; do
             "$lit" parse demo/docs/apple-10k-2024.pdf --no-ocr --max-pages 1 -q | grep -q . || { echo "$lit can't parse"; exit 1; }
           done
-          python3 scripts/bench-ab/latency.py "$PWD/bin/lit-base/lit" "$PWD/bin/lit-head/lit" "ab/latency/$MODE" "$MODE"
+          extra=()
+          if [ "$MODE" = ocria ] && [ "$MODELS_CHANGED" = true ]; then
+            extra+=(--base-model-dir /home/runner/ab-models/base)
+          fi
+          python3 scripts/bench-ab/latency.py "$PWD/bin/lit-base/lit" "$PWD/bin/lit-head/lit" "ab/latency/$MODE" "$MODE" "${extra[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

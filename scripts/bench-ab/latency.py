@@ -97,6 +97,8 @@ def main():
     ap.add_argument("mode", choices=["noocr", "ocria"])
     ap.add_argument("--docs", type=int, default=None, help="documents per benchmark")
     ap.add_argument("--reps", type=int, default=None)
+    ap.add_argument("--base-model-dir", default=None, help="LITEPARSE_MODEL_DIR for base (ocria mode)")
+    ap.add_argument("--head-model-dir", default=None, help="LITEPARSE_MODEL_DIR for head (ocria mode)")
     a = ap.parse_args()
     docs_per = a.docs or (100 if a.mode == "noocr" else 40)
     reps = a.reps or (5 if a.mode == "noocr" else 3)
@@ -110,11 +112,17 @@ def main():
     else:
         args = ["--ocr-backend", "ocria-nano", "--num-workers", "1"]
     sides = {"base": a.base, "head": a.head}
+    side_envs = {"base": dict(env), "head": dict(env)}
+    if a.mode == "ocria":
+        if a.base_model_dir:
+            side_envs["base"]["LITEPARSE_MODEL_DIR"] = a.base_model_dir
+        if a.head_model_dir:
+            side_envs["head"]["LITEPARSE_MODEL_DIR"] = a.head_model_dir
 
     # warm the page cache and the binaries
     for _, doc in docs[:: max(1, len(docs) // 6)]:
-        for lit in sides.values():
-            parse(lit, doc, args, env)
+        for s, lit in sides.items():
+            parse(lit, doc, args, side_envs[s])
 
     times = {(i, s): [] for i in range(len(docs)) for s in sides}
     ok = {(i, s): True for i in range(len(docs)) for s in sides}
@@ -127,7 +135,7 @@ def main():
             pair = list(sides)
             rng.shuffle(pair)
             for s in pair:
-                wall, cpu, good = parse(sides[s], docs[i][1], args, env)
+                wall, cpu, good = parse(sides[s], docs[i][1], args, side_envs[s])
                 times[i, s].append((wall, cpu))
                 ok[i, s] &= good
 

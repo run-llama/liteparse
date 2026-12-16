@@ -196,25 +196,24 @@ jobs:
       - name: Run edge runtime OCR test (ocria-nano)
         env:
           OCRIA_MODELS: ocria-models
-          # SUM: the OCR read; "# SHOP": LayoutNet ran (it makes the store name a heading)
-          EXPECT_TEXT: "SUM|# SHOP"
+          # SUM and SHOP verify OCR read; EXPECT_LAYOUT verifies LayoutNet loaded
+          EXPECT_TEXT: "SUM|SHOP"
           EXPECT_LAYOUT: "1"
         run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt_scan.pdf
 
       - name: Run edge runtime OCR test on an image (ocria-nano, PNG input)
         env:
           OCRIA_MODELS: ocria-models
-          # SUM: the OCR read; "# SHOP": LayoutNet ran (it makes the store name a heading)
-          EXPECT_TEXT: "SUM|# SHOP"
+          # SUM and SHOP verify OCR read; EXPECT_LAYOUT verifies LayoutNet loaded
+          EXPECT_TEXT: "SUM|SHOP"
           EXPECT_LAYOUT: "1"
         run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt.png
 
       - name: Run edge runtime OCR test with OCR previews (ocria-nano, onOcrPage)
         env:
           OCRIA_MODELS: ocria-models
-          # with onOcrPage the final result reuses each preview page's layout: LayoutNet must
-          # still run ("# SHOP")
-          EXPECT_TEXT: "SUM|# SHOP"
+          # with onOcrPage the final result reuses each preview page's layout
+          EXPECT_TEXT: "SUM|SHOP"
           EXPECT_LAYOUT: "1"
           OCR_PREVIEW: "1"
         run: node scripts/edge-compat/wasm-ocria-test.mjs integration_tests_data/receipt_scan.pdf

@@ -4,9 +4,9 @@
 
 pub const OCRIA_NANO: &str = "ocria-nano";
 /// The ocria-nano release this build of lit installs.
-pub const OCRIA_NANO_VERSION: &str = "1.5.1";
+pub const OCRIA_NANO_VERSION: &str = "1.5.2";
 /// Where released model files are fetched from (`<base>/<file>`).
-pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.1";
+pub const MODEL_BASE_URL: &str = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.2";
 
 pub struct PinnedFile {
     pub name: &'static str,
@@ -17,8 +17,8 @@ pub struct PinnedFile {
 pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     PinnedFile {
         name: "det.onnx",
-        size: 1841590,
-        sha256: "1b02389ed66947eedf208dbf8547491d8c03a929b4e17b9529a9b601a21f7f83",
+        size: 1841589,
+        sha256: "d25798f552d3a8f593d569ebfe4abc0b51b4f546e77dc310dbe49148b1efc3a0",
     },
     PinnedFile {
         name: "det.meta.json",
@@ -32,13 +32,13 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "rec_latin.onnx",
-        size: 4923509,
-        sha256: "5e97fcd6a2ce80dc0dbf7f5765d1536344dd6f89bb83444861b6d9432940db10",
+        size: 4908333,
+        sha256: "98c4d195af6f9926c96ee0d7c87f5d0dea77f9b868ffb5cba79a616fc5483cc8",
     },
     PinnedFile {
         name: "rec_latin.u8.onnx",
-        size: 4923509,
-        sha256: "30cae919d054ab25a4cd161d268b3c8b54001d5a360fccb5a7c7385be3874508",
+        size: 4908333,
+        sha256: "298378fdc553584de1567118baae62ee8c14bca676890b7ccf25460098bae1c9",
     },
     PinnedFile {
         name: "rec_latin.charset.json",
@@ -52,13 +52,13 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "rec_cjk.onnx",
-        size: 5549085,
-        sha256: "369272ef08815c473f99c54f7835ccb9efe3c30f44ae0ee140cd30cf04bfd266",
+        size: 5533963,
+        sha256: "075fc393410aaa706f1230932e83550c20bcb86ef09f6d37711c705befa0997b",
     },
     PinnedFile {
         name: "rec_cjk.u8.onnx",
-        size: 5549085,
-        sha256: "562afe15244a2ec8d82f09b892d3b876acc332b240893cf2790282a7345eeec8",
+        size: 5533963,
+        sha256: "343cec3f210499869cd7a3648efc9e096b4dc193fc529f2ca5e1b508e7c46882",
     },
     PinnedFile {
         name: "rec_cjk.charset.json",
@@ -72,13 +72,13 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "rec_rtl.onnx",
-        size: 4725018,
-        sha256: "672586fdadcd5666887eafa9b58809644ec2e6d966884b3fcb16f2dfe6ed1637",
+        size: 4709843,
+        sha256: "ea55848a6f1c75c60a5a6cd4501394bc4679ec8b9fb409f0444ea9e5b0e92fee",
     },
     PinnedFile {
         name: "rec_rtl.u8.onnx",
-        size: 4725018,
-        sha256: "4f92a254ee7bdfc51adbcd91daa0b0275cc19fb6cb9014da154d646b182f1629",
+        size: 4709843,
+        sha256: "76aacac59d1d47f671fbd050cf8205ec85960dc3aede5aa663db662a43715895",
     },
     PinnedFile {
         name: "rec_rtl.charset.json",
@@ -92,13 +92,13 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "rec_world.onnx",
-        size: 11045186,
-        sha256: "48ecf28f1643f8a606e9fb15a523ef5480bc69d552a6fff70062262286ad588a",
+        size: 11030166,
+        sha256: "196a9a0da8a6503ce5ba6cab2eea6338c06b90ed1788393463cfbc677a341143",
     },
     PinnedFile {
         name: "rec_world.u8.onnx",
-        size: 11045186,
-        sha256: "c997093d4b5102b11bf0f3974fcff649496c65677436ad1ead321af7c3b82f9e",
+        size: 11030166,
+        sha256: "d0560379fced12ad3ac9a106f7ae8ea5f73367e270112a465a7982c6ec618912",
     },
     PinnedFile {
         name: "rec_world.charset.json",
@@ -112,13 +112,13 @@ pub const OCRIA_NANO_FILES: &[PinnedFile] = &[
     },
     PinnedFile {
         name: "tablenet.onnx",
-        size: 25319221,
-        sha256: "29835cbe0fb30eef1594b255fa474d2bffc261c01439dd6a6c4b8bb38aedfeba",
+        size: 25321249,
+        sha256: "fbf0f88fb977ad42fb9fdcb6610ba3e3fea6f44e0d157faa3c3d6bc46597d1f3",
     },
     PinnedFile {
         name: "tablenet_axial.bin",
-        size: 1731674,
-        sha256: "de72d28d308d8fac68c7d7277312abab36ba35a2c53fd71c79bdf6f149727921",
+        size: 1731713,
+        sha256: "92176b8f924d10f58ff26432d85e756adfb294bd8f073a118a3ed9e198197b7d",
     },
 ];
 
