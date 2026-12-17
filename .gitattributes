@@ -1,3 +1,4 @@
 crates/liteparse/tests/fixtures/description_lists/*.pdf binary
 integration_tests_data/outline.pdf binary
 integration_tests_data/no_outline.pdf binary
+crates/liteparse/tests/fixtures/tex_math_operators.pdf binary

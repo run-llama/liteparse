@@ -16,18 +16,36 @@
 
 /// Strong right-to-left character (Unicode bidi class R or AL). Covers Hebrew,
 /// Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic, Adlam and the Arabic
-/// presentation-form blocks that subset fonts commonly map to.
+/// presentation-form blocks that subset fonts commonly map to, but not
+/// Arabic-Indic and Persian digits ([`is_arabic_digit`]): numbers run left to
+/// right in right-to-left text ("۱۴۰۴/۸/۱۳"), as in any other.
 pub(crate) fn is_rtl_char(c: char) -> bool {
+    !is_arabic_digit(c)
+        && matches!(c as u32,
+            0x0590..=0x05FF   // Hebrew
+            | 0x0600..=0x07BF // Arabic, Syriac, Thaana, N'Ko
+            | 0x0800..=0x089F // Samaritan, Mandaic, Syriac Supplement, Arabic Extended-B
+            | 0x08A0..=0x08FF // Arabic Extended-A
+            | 0xFB1D..=0xFDFF // Hebrew/Arabic presentation forms A
+            | 0xFE70..=0xFEFF // Arabic presentation forms B
+            | 0x10800..=0x10FFF // Cypriot..Old Hungarian etc.
+            | 0x1E800..=0x1EFFF // Mende Kikakui, Adlam, Arabic Math
+        )
+}
+
+/// Arabic-Indic (U+0660..U+0669) and Persian (U+06F0..U+06F9) digits, and the Arabic percent
+/// sign and decimal and thousands separators (U+066A..U+066C).
+pub(crate) fn is_arabic_digit(c: char) -> bool {
+    matches!(c as u32, 0x0660..=0x066C | 0x06F0..=0x06F9)
+}
+
+/// Chars of the Arabic blocks whose bidi class is weak or neutral (AN, EN, ET, CS, ON): the
+/// digits and number signs, the percent and per-mille signs, the Arabic comma, and a few
+/// religious and poetic signs. They are not letters of a word.
+pub(crate) fn is_arabic_weak(c: char) -> bool {
     matches!(c as u32,
-        0x0590..=0x05FF   // Hebrew
-        | 0x0600..=0x07BF // Arabic, Syriac, Thaana, N'Ko
-        | 0x0800..=0x085F // Samaritan, Mandaic
-        | 0x08A0..=0x08FF // Arabic Extended-A
-        | 0xFB1D..=0xFDFF // Hebrew/Arabic presentation forms A
-        | 0xFE70..=0xFEFF // Arabic presentation forms B
-        | 0x10800..=0x10FFF // Cypriot..Old Hungarian etc.
-        | 0x1E800..=0x1EFFF // Mende Kikakui, Adlam, Arabic Math
-    )
+        0x0600..=0x0607 | 0x0609..=0x060A | 0x060C | 0x060E..=0x060F | 0x0660..=0x066C
+        | 0x06DD..=0x06DE | 0x06E9 | 0x06F0..=0x06F9 | 0x0890..=0x0891 | 0x08E2)
 }
 
 /// Strong left-to-right character. Deliberately *not* the complement of
@@ -85,6 +103,12 @@ mod tests {
         assert!(is_rtl_char('\u{0642}')); // Arabic qaf
         assert!(!is_rtl_char('A'));
         assert!(!is_rtl_char('7'));
+        // Arabic-Indic and Persian digits run left to right like any number
+        assert!(!is_rtl_char('\u{0664}'));
+        assert!(!is_rtl_char('\u{06F4}'));
+        assert!(!is_rtl_char('\u{066B}'));
+        // the Arabic comma is a word's neighbour, not one of its letters
+        assert!(is_arabic_weak('\u{060C}') && !is_arabic_weak('\u{0642}'));
         // Digits and punctuation are neutral, not strong LTR.
         assert!(!is_strong_ltr_char('7'));
         assert!(!is_strong_ltr_char('.'));

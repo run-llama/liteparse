@@ -255,6 +255,8 @@ impl OcrTaskPool {
             dpi: raster.dpi,
             request_fields: raster.request_fields.clone(),
             tiling: self.tiling,
+            // masked as `mask_native_text` does (a replaced OCR layer is no text to keep)
+            native_text: raster.has_native_text && !raster.replace_native,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1860,13 +1862,17 @@ fn merge_ocr_outcomes(
                 poly_h.filter(|h| *h > 0.0).map_or(ocr_h, |h| h.min(ocr_h))
             };
 
+            let confidence = Some((r.confidence * 1000.0).round() / 1000.0);
             let words = if emit_word_boxes {
+                // Each word carries its result's confidence: when the projection joins items,
+                // the joined item keeps its first word's, and the words keep their own.
                 let word = |text: &str, (x, y, width, height): (f32, f32, f32, f32)| WordBox {
                     text: text.to_string(),
                     x,
                     y,
                     width,
                     height,
+                    confidence,
                 };
                 // Engine boxes move by their centres so the rotate-back after layout restores
                 // each one. A count mismatch after cleaning keeps the line's own box.
@@ -1892,7 +1898,7 @@ fn merge_ocr_outcomes(
                 rotation,
                 font_name: Some("OCR".to_string()),
                 font_size: Some(font_size_hint),
-                confidence: Some((r.confidence * 1000.0).round() / 1000.0),
+                confidence,
                 words,
                 ocr_faint: r.faint,
                 ..Default::default()
@@ -2472,14 +2478,14 @@ fn is_complex_script(c: char) -> bool {
 /// character wedged between two complex-script characters with no space: where a conjunct
 /// or ligature glyph has no Unicode mapping, PDF text extraction yields a stray `(`, `@`, `/`
 /// or Latin letter inside the word ("आ(का", "ب)مه", "خر/داران"). Correctly encoded text in
-/// these scripts essentially never mixes ASCII into a word.
+/// these scripts essentially never mixes ASCII into a word. Digits are not letters of the word:
+/// a Persian date or decimal ("۱۴۰۴/۸/۱۳", "۰/۸") puts a `/` between two of them.
 fn script_intrusions(text: &str) -> (usize, usize) {
     let cs: Vec<char> = text.chars().collect();
-    let script = cs.iter().filter(|&&c| is_complex_script(c)).count();
+    let letter = |c: char| is_complex_script(c) && !c.is_numeric();
+    let script = cs.iter().filter(|&&c| letter(c)).count();
     let intrusions = (1..cs.len().saturating_sub(1))
-        .filter(|&i| {
-            cs[i].is_ascii_graphic() && is_complex_script(cs[i - 1]) && is_complex_script(cs[i + 1])
-        })
+        .filter(|&i| cs[i].is_ascii_graphic() && letter(cs[i - 1]) && letter(cs[i + 1]))
         .count();
     (script, intrusions)
 }
@@ -3880,6 +3886,26 @@ mod tests {
         assert!(!page_is_garbled(&page));
     }
 
+    /// A Persian customs receipt: dates and decimals put a `/` between two Persian digits
+    /// ("۱۴۰۴/۸/۱۳", "۰/۸"), which is not an unmapped glyph inside a word. Counting them
+    /// replaced the page's clean text layer with OCR.
+    #[test]
+    fn test_garbled_scope_persian_dates_are_clean() {
+        let rows = [
+            "شماره قبض انبار: ۱۲۳۴۵۶",
+            "تاریخ صدور: ۱۴۰۴/۸/۱۳ نام انبار: انبار شماره دو",
+            "طبق قانون شما مهلت دارید تا تاریخ ۱۴۰۴/۱۱/۱۳ نسبت به انتقال کالای خود از انبار اقدام نمائید",
+            "۱ ABC123456-1 ۱۴۰۴/۸/۱۴ ۰/۰",
+            "شناسه کالا ۰۰۰۱۲۳۴۵ قطعات یدکی ماشین آلات ۰/۸ ۰/۰۰۹۳",
+            "مجموع ۰/۸ ۰/۰۰۹۳ تاریخ ورود به مرز ۱۴۰۴/۸/۱۲",
+        ];
+        let items: Vec<(&str, &str)> = rows.iter().map(|t| ("Vazir", *t)).collect();
+        let page = make_font_page(&items);
+        assert!(matches!(garbled_scope(&page), GarbledScope::None));
+        // an unmapped glyph inside a word still counts
+        assert_eq!(script_intrusions("ب)مه خر/داران"), (10, 2));
+    }
+
     #[test]
     fn test_garbled_scope_whole_page() {
         let items: Vec<(&str, &str)> = GARBLED_ROWS.iter().map(|t| ("BadFont", *t)).collect();
@@ -4665,6 +4691,79 @@ mod tests {
             merged(line("| 1 9999999", bordered)),
             vec![("1 9999999".to_string(), 5.0, 10.0, 95.0, 5.0)]
         );
+    }
+
+    /// Measured words of a line-level result take the line's confidence, as
+    /// does the one box a line keeps when its words do not pair.
+    #[test]
+    fn test_measured_ocr_words_take_the_line_confidence() {
+        let line = |words: Vec<OcrWord>| OcrResult {
+            text: "Invoice total".into(),
+            bbox: [10.0, 20.0, 100.0, 30.0],
+            confidence: 0.87654,
+            polygon: None,
+            rotation: None,
+            words,
+            faint: false,
+        };
+        let confidences = |result: OcrResult| {
+            let page = merge_ocr_page(vec![result], 72.0);
+            let item = &page.text_items[0];
+            assert_eq!(item.confidence, Some(0.877));
+            item.words.iter().map(|w| w.confidence).collect::<Vec<_>>()
+        };
+        let measured = vec![
+            ocr_word("Invoice", [11.0, 21.0, 60.0, 29.0]),
+            ocr_word("total", [70.0, 21.0, 99.0, 29.0]),
+        ];
+        assert_eq!(confidences(line(measured)), vec![Some(0.877); 2]);
+        assert_eq!(confidences(line(Vec::new())), vec![Some(0.877)]);
+    }
+
+    /// The projection joins one-word OCR items that touch on a line into one
+    /// item. Each word box keeps the confidence of the result it was read
+    /// from, so a weak reading inside the line stays visible; the item keeps
+    /// the first word's confidence, as before.
+    #[test]
+    fn test_joined_ocr_item_keeps_each_word_confidence() {
+        let word = |text: &str, x1: f32, x2: f32, confidence: f32| OcrResult {
+            text: text.into(),
+            bbox: [x1, 20.0, x2, 30.0],
+            confidence,
+            polygon: None,
+            rotation: None,
+            words: Vec::new(),
+            faint: false,
+        };
+        let page = merge_ocr_page(
+            vec![
+                word("Total", 10.0, 60.0, 0.958),
+                word("243", 64.0, 94.0, 0.412),
+                word("EUR", 98.0, 128.0, 0.871),
+            ],
+            72.0,
+        );
+        let parsed = crate::projection::project_pages_to_grid(vec![page]);
+        let item = parsed[0]
+            .text_items
+            .iter()
+            .find(|item| item.text == "Total 243 EUR")
+            .expect("joined OCR item");
+
+        let words: Vec<(&str, Option<f32>)> = item
+            .words
+            .iter()
+            .map(|w| (w.text.as_str(), w.confidence))
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                ("Total", Some(0.958)),
+                ("243", Some(0.412)),
+                ("EUR", Some(0.871)),
+            ]
+        );
+        assert_eq!(item.confidence, Some(0.958));
     }
 
     /// A scan fed sideways is turned upright as a whole page; each measured
