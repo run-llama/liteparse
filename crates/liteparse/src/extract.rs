@@ -2816,13 +2816,15 @@ fn extract_page_text_items_pass(
             let same_glyph =
                 vp_strict.left == seg.last_char_left && vp_strict.right == seg.last_char_right;
             // A producer that draws right-to-left words left to right hands over each letter
-            // just right of the one before: a step back of one glyph in a right-to-left run,
-            // never a new line. The word is put back in order when the run is flushed.
+            // where the one before ends (within a quarter em: ink boxes of joined letters
+            // overlap or leave a hair between them): a step back of one glyph in a
+            // right-to-left run, never a new line. The word is put back in order when the run is
+            // flushed. Text in reading order steps left, so it never lands here.
             let visual_rtl_step = seg.dir_rtl == Some(true)
                 && is_rtl_char(c)
                 && !is_combining_mark(c)
                 && y_overlap
-                && (vp_strict.left - seg.last_char_right).abs() < 0.5
+                && (vp_strict.left - seg.last_char_right).abs() < (0.25 * em).max(0.5)
                 && vp_strict.right > vp_strict.left;
             // A mark sits above or below its base by design (Thai sara u, Arabic kasra under
             // the line): only a far jump moves it to another line.
@@ -4230,12 +4232,15 @@ fn is_alef(u: u32) -> bool {
 /// "الأثاث", crbug.com/582704055). Split glyphs are handled by [`glyph_logical_order`].
 /// Separate alef and lam glyphs (the article "ال") carry different codes and are left alone.
 fn lam_alef_order(text_page: &TextPage, i: i32, char_count: i32, unicode: u32, code: u32) -> u32 {
+    // A shared code alone does not make one glyph: every /ActualText char has code 0, and
+    // Chrome / Skia give each glyph its own one-char span ("پالود" drawn letter by letter).
+    let object = text_page.char_at_unchecked(i).object_id();
     let shares_glyph = |j: i32| {
         (0..char_count)
             .contains(&j)
             .then(|| {
                 let c = text_page.char_at_unchecked(j);
-                (c.char_code() == code).then(|| c.unicode())
+                (c.char_code() == code && c.object_id() == object).then(|| c.unicode())
             })
             .flatten()
     };
@@ -5746,7 +5751,11 @@ impl SegmentBuilder {
         let mut offset = 0;
         while !rest.is_empty() {
             let word_len = rest
-                .find(|c: char| !(is_rtl_char(c) || is_combining_mark(c)) || c.is_whitespace())
+                .find(|c: char| {
+                    !(is_rtl_char(c) || is_combining_mark(c))
+                        || crate::bidi::is_arabic_weak(c)
+                        || c.is_whitespace()
+                })
                 .unwrap_or(rest.len());
             if word_len == 0 {
                 let c = rest.chars().next().unwrap();
