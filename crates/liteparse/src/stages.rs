@@ -204,6 +204,24 @@ pub fn extract(
     )
 }
 
+/// [`extract`] with an image cache shared across calls, for a parse that
+/// extracts its pages over several opened documents.
+pub(crate) fn extract_with_cache(
+    document: &Document,
+    request: &ExtractRequest<'_>,
+    image_cache: &mut extract::ImageCache,
+) -> Result<ExtractedPages, LiteParseError> {
+    extract::extract_pages_and_images_with_cache(
+        document,
+        request.target_pages,
+        request.max_pages,
+        request.extract_links,
+        request.glyph_resolver,
+        request.output,
+        image_cache,
+    )
+}
+
 // ── Complexity ─────────────────────────────────────────────────────────
 
 /// Score one extracted page: does it need OCR, and why. Reads page objects
@@ -417,10 +435,10 @@ pub use crate::table_model::PageInput as LayoutInput;
 /// text units, so it runs with any OCR engine, or none.
 pub use crate::table_model::net::TableNet as LayoutModel;
 
-/// Load LayoutNet weights, once per process (later calls return the first
-/// model whatever their path). A `.bin` runs on the built-in Rust kernels; a
-/// `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and otherwise falls
-/// back to the `.bin` beside it. `None` when neither loads.
+/// Load LayoutNet weights, cached per path. A `.bin` runs on the built-in Rust
+/// kernels; a `.onnx` needs ONNX Runtime (the `ocria-nano` feature) and
+/// otherwise falls back to the `.bin` beside it. `None` when neither loads
+/// (without poisoning later calls with a valid path).
 pub fn load_layout_model(path: &std::path::Path) -> Option<&'static LayoutModel> {
     crate::table_model::load(path)
 }
@@ -712,6 +730,7 @@ pub fn extract_blocks(
     }
     dedupe_rules(&mut blocks);
     let blocks = markdown_layout::split_repeated_header_tables(blocks);
+    let blocks = markdown_layout::merge_spanned_tables(blocks, &page.text_items);
     let blocks = markdown_layout::rejoin_paragraphs_around_figures(blocks);
     Some(markdown_layout::splice_soft_hyphens(blocks))
 }
@@ -1337,6 +1356,22 @@ mod tests {
                 text: "Most meth\u{AD} ods obtain bound\u{AD} ing boxes".into(),
                 prec: Vec::new(),
             }],
+            // the block's text is its items' (#787), a soft hyphen ending each wrapped line
+            text_items: [
+                ("Most meth\u{AD}", 102.0),
+                ("ods obtain bound\u{AD}", 114.0),
+                ("ing boxes", 126.0),
+            ]
+            .iter()
+            .map(|(t, y)| TextItem {
+                text: t.to_string(),
+                x: 55.0,
+                y: *y,
+                width: 150.0,
+                height: 10.0,
+                ..TextItem::default()
+            })
+            .collect(),
             ..page_with(1, vec![])
         };
         let out = layout_blocks(&page, &[]);

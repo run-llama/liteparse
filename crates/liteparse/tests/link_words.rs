@@ -27,6 +27,8 @@ fn width(text: &str) -> f32 {
 struct Line<'a> {
     text: &'a str,
     baseline: f32,
+    /// A lead-in at the start of `text` set in the bold font, e.g. `"Note:"`.
+    bold: &'a str,
     /// `(words, uri)`: a link annotation over the first occurrence of `words`.
     links: &'a [(&'a str, &'a str)],
 }
@@ -49,9 +51,10 @@ fn pdf(lines: &[Line<'_>]) -> Vec<u8> {
     let content: String = lines
         .iter()
         .map(|l| {
+            let rest = &l.text[l.bold.len()..];
             format!(
-                "BT /F1 {SIZE} Tf {LEFT} {} Td ({}) Tj ET\n",
-                l.baseline, l.text
+                "BT /F2 {SIZE} Tf {LEFT} {} Td ({}) Tj /F1 {SIZE} Tf ({rest}) Tj ET\n",
+                l.baseline, l.bold
             )
         })
         .collect();
@@ -70,27 +73,30 @@ fn pdf(lines: &[Line<'_>]) -> Vec<u8> {
             })
         })
         .collect();
-    let first_annotation = 6;
+    let first_annotation = 7;
     let refs: Vec<String> = (0..annotations.len())
         .map(|i| format!("{} 0 R", first_annotation + i))
         .collect();
+    let widths = (32u8..=126)
+        .map(|b| advance(b as char).to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /Annots [{}] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 5 0 R /Annots [{}] >>",
             refs.join(" ")
         ),
         format!(
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [{}] >>",
-            (32u8..=126)
-                .map(|b| advance(b as char).to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
         ),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
+        ),
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
         ),
     ];
     objects.extend(annotations);
@@ -122,6 +128,7 @@ async fn a_link_inside_a_line_wraps_only_its_words() {
     let md = markdown(&[Line {
         text: "Please see the timetable for the shuttle.",
         baseline: 700.0,
+        bold: "",
         links: &[("the timetable", "https://example.com/t")],
     }])
     .await;
@@ -137,6 +144,7 @@ async fn a_link_on_the_first_word_is_kept() {
     let md = markdown(&[Line {
         text: "Timetable leaves at noon from the square.",
         baseline: 700.0,
+        bold: "",
         links: &[("Timetable", "https://example.com/t")],
     }])
     .await;
@@ -153,11 +161,13 @@ async fn a_link_wrapped_onto_the_next_line_is_one_link() {
         Line {
             text: "The list is in the official",
             baseline: 700.0,
+            bold: "",
             links: &[("official", "https://example.com/h")],
         },
         Line {
             text: "camp handbook for this year.",
             baseline: 688.0,
+            bold: "",
             links: &[("camp handbook", "https://example.com/h")],
         },
     ])
@@ -173,6 +183,7 @@ async fn two_links_on_one_line_keep_their_own_addresses() {
     let md = markdown(&[Line {
         text: "Read the guide or the map before you go.",
         baseline: 700.0,
+        bold: "",
         links: &[
             ("guide", "https://example.com/g"),
             ("map", "https://example.com/m"),
@@ -182,5 +193,37 @@ async fn two_links_on_one_line_keep_their_own_addresses() {
     assert_eq!(
         md,
         "Read the [guide](https://example.com/g) or the [map](https://example.com/m) before you go."
+    );
+}
+
+#[tokio::test]
+async fn a_link_after_a_bold_lead_in_wraps_only_its_words() {
+    // The bold lead-in splits the line into weight pieces; the link still
+    // follows the words, not the regular piece's center.
+    let md = markdown(&[Line {
+        text: "Note: please see the timetable for the shuttle.",
+        baseline: 700.0,
+        bold: "Note:",
+        links: &[("the timetable", "https://example.com/t")],
+    }])
+    .await;
+    assert_eq!(
+        md,
+        "**Note:** please see [the timetable](https://example.com/t) for the shuttle."
+    );
+}
+
+#[tokio::test]
+async fn a_linked_bold_lead_in_keeps_its_link() {
+    let md = markdown(&[Line {
+        text: "Timetable: leaves at noon from the square.",
+        baseline: 700.0,
+        bold: "Timetable:",
+        links: &[("Timetable:", "https://example.com/t")],
+    }])
+    .await;
+    assert_eq!(
+        md,
+        "[**Timetable:**](https://example.com/t) leaves at noon from the square."
     );
 }

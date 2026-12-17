@@ -1,6 +1,6 @@
 use crate::types::{OutlineTarget, ParsedPage, ProjectedLine, Rect, TextItem};
 
-use super::blocks::{Block, Cell, PositionedBlock, paragraph_from_accum};
+use super::blocks::{Block, Cell, PositionedBlock, SpanCell, paragraph_from_accum};
 use super::headings::{
     HEADING_MAX_TEXT_CHARS, MAX_HEADING_LEVELS, heading_level_for, heading_size_of,
     is_caption_line, is_toc_title, looks_like_bold_heading, looks_like_numbered_bold_heading,
@@ -77,9 +77,10 @@ enum Interruption {
     /// A divider rule, carrying the region of the stroke that produced it.
     Hr(crate::types::Rect),
     Figure(crate::types::ImageRef),
-    /// A ruled table detected by the global pass, already fully built. Emitted
-    /// at its top-y position like other interruptions; its lines were pulled
-    /// out of the region pipeline so it won't be re-detected per-region.
+    /// A ruled table that the global pass built, or a caption of that table.
+    /// The classifier puts it at its top y, the same as other interruptions.
+    /// The global pass removes its lines from the region pipeline, so the
+    /// region pass does not find the table again.
     Table(super::blocks::PositionedBlock),
 }
 
@@ -382,8 +383,18 @@ pub fn classify_page_with_filters(
         }
         // a header band printed just above the table joins it (table_fix::absorb_header_band)
         let mut grid = t.grid.clone();
+        // (text item, centre) of each span the table covers, to link to its cell
+        let mut covered: Vec<(usize, f32, f32)> = Vec::new();
         for i in super::table_fix::absorb_header_band(&mut grid, lines, &pboxes, &model_edits) {
             model_edits.insert(i, None);
+            let l = &lines[i];
+            if l.span_item_indices.len() == l.spans.len() {
+                for (sp, &item) in l.spans.iter().zip(&l.span_item_indices) {
+                    if !sp.text.trim().is_empty() {
+                        covered.push((item, sp.x + sp.width / 2.0, sp.y + sp.height / 2.0));
+                    }
+                }
+            }
         }
         let t = &crate::table_model::ModelTable {
             bbox: t.bbox.clone(),
@@ -402,8 +413,9 @@ pub fn classify_page_with_filters(
         let mut edits: Vec<(usize, Option<ProjectedLine>)> = Vec::new();
         for &i in &inside {
             let line = &lines[i];
-            let mut rest: Vec<TextItem> = Vec::new();
-            for sp in &line.spans {
+            let aligned = line.span_item_indices.len() == line.spans.len();
+            let mut rest: Vec<usize> = Vec::new();
+            for (k, sp) in line.spans.iter().enumerate() {
                 let mut need: std::collections::HashMap<char, usize> =
                     std::collections::HashMap::new();
                 // dot leaders ("RIDING WEAR······10.1") are not cell text: the table drops them
@@ -420,19 +432,24 @@ pub fn classify_page_with_filters(
                     for (ch, n) in need {
                         *pool.get_mut(&ch).unwrap() -= n;
                     }
+                    if aligned && !sp.text.trim().is_empty() {
+                        let (cx, cy) = (sp.x + sp.width / 2.0, sp.y + sp.height / 2.0);
+                        covered.push((line.span_item_indices[k], cx, cy));
+                    }
                 } else {
-                    rest.push(sp.clone());
+                    rest.push(k);
                 }
             }
             if rest.len() == line.spans.len() {
                 continue;
             }
-            edits.push((i, residual_line(line, rest)));
+            edits.push((i, residual_line(line, &rest)));
         }
         if edits.is_empty() {
             continue;
         }
-        let (rows, header_rows) = t.grid.to_span_rows();
+        let (mut rows, header_rows) = t.grid.to_span_rows();
+        link_cells_to_items(&mut rows, &covered);
         // placed in the flow at its first line's (projected) position, which equals b.y unless
         // the projection moved the region
         let flow_y = inside
@@ -460,7 +477,9 @@ pub fn classify_page_with_filters(
                     bold: l.all_bold,
                     italic: l.all_italic,
                 };
-                model_tables.push((y, PositionedBlock::new(block, Some(l.bbox.clone()))));
+                let mut pb = PositionedBlock::new(block, Some(l.bbox.clone()));
+                pb.text_item_indices = l.span_item_indices.clone();
+                model_tables.push((y, pb));
             }
             model_edits.insert(i, None);
         }
@@ -558,6 +577,27 @@ pub fn classify_page_with_filters(
             .iter()
             .map(|&i| lines[i].bbox.y)
             .fold(f32::INFINITY, f32::min);
+        // The run's interstitials (a caption above a ruled grid, see
+        // `tables::take_title_rows`) come from consumed lines, so they print
+        // here, above the table. The sort below is stable, so they stay first.
+        for note in run
+            .interstitials
+            .iter()
+            .filter(|n| !n.text.trim().is_empty())
+        {
+            global_ruled_tables.push((
+                top_y,
+                PositionedBlock::sourced(
+                    Block::Paragraph {
+                        text: escape_inline(&collapse_whitespace(&note.text)),
+                        bold: false,
+                        italic: false,
+                    },
+                    note.bbox.clone(),
+                    note.text_item_indices.clone(),
+                ),
+            ));
+        }
         global_ruled_tables.push((
             top_y,
             PositionedBlock::sourced(run.block, run.bbox, run.item_indices),
@@ -755,8 +795,14 @@ pub fn classify_page_with_filters(
     // detection and cross-column paragraph continuation.
     let mut blocks = stitch_regions(blocks, &region_boundaries);
     for b in blocks.iter_mut() {
-        super::table_fix::fix_block(&mut b.block);
-        super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        // A table with covered cells gets its clean-up and its decorations in
+        // `merge_spanned_tables`, after the repeated-header split.
+        if super::table_fix::has_covered_cells(&b.block) {
+            super::table_fix::defer_fix(&mut b.block);
+        } else {
+            super::table_fix::fix_block(&mut b.block);
+            super::table_fix::decorate_table_cells(&mut b.block, &page.text_items);
+        }
     }
     blocks.extend(footer_lines.iter().map(|line| {
         PositionedBlock::sourced(
@@ -942,10 +988,15 @@ fn classify_region(
     let heuristic = heuristic_tables_mode(page);
     let ruled_runs = match heuristic {
         // bordered text panels read as ruled tables too: same prose test as the borderless runs
+        // A run with merged cells (`filled_without_merges` is `Some`) passed this
+        // test on its build without merges (see `build_ruled_table_from`). Its
+        // merged cells hold more words, so the test does not read them.
         HeuristicTables::Smart => {
             detect_ruled_tables(lines, rule_segments, page.page_width, page.page_height)
                 .into_iter()
-                .filter(|run| !table_block_is_prose(&run.block))
+                .filter(|run| {
+                    run.filled_without_merges.is_some() || !table_block_is_prose(&run.block)
+                })
                 .collect()
         }
         HeuristicTables::On => {
@@ -973,7 +1024,10 @@ fn classify_region(
     let (table_runs, vetoed): (Vec<_>, Vec<_>) = merge_table_runs(ruled_runs, borderless_runs)
         .into_iter()
         .filter(|run| run.start < run.end && run.end <= lines.len())
-        .filter(|run| super::tables::run_text_kept(run, lines).is_none_or(|kept| kept >= 0.7))
+        .filter(|run| {
+            super::tables::run_text_kept(run, lines)
+                .is_none_or(|kept| kept >= super::tables::TABLE_MIN_TEXT_KEPT)
+        })
         .partition(|run| {
             heuristic != HeuristicTables::Smart
                 || !model_vetoes_table(page, &lines[run.start..run.end])
@@ -2708,6 +2762,48 @@ mod tests {
         assert!(body < follow, "reading order lost: {md:?}");
     }
 
+    #[test]
+    fn residual_line_keeps_item_indices_aligned_with_spans() {
+        let mut l = line("a b c", 50.0, 50.0, 10.0, 10.0);
+        l.spans = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(k, t)| TextItem {
+                text: t.to_string(),
+                x: 50.0 + 20.0 * k as f32,
+                y: 50.0,
+                width: 10.0,
+                height: 10.0,
+                ..TextItem::default()
+            })
+            .collect();
+        l.span_item_indices = vec![7, 8, 9];
+        let r = residual_line(&l, &[0, 2]).unwrap();
+        assert_eq!(r.text, "a c");
+        assert_eq!(r.span_item_indices, vec![7, 9]);
+    }
+
+    #[test]
+    fn model_table_cells_link_to_the_items_they_cover() {
+        let cell = |t: &str, x: f32| SpanCell {
+            bbox: Some(Rect {
+                x,
+                y: 100.0,
+                width: 50.0,
+                height: 12.0,
+            }),
+            ..SpanCell::new(t)
+        };
+        let mut rows = vec![vec![cell("Date", 50.0), cell("2024-01-15", 120.0)]];
+        // one item centred in each cell, and one just past the second cell (its nearest)
+        link_cells_to_items(
+            &mut rows,
+            &[(4, 140.0, 106.0), (3, 70.0, 106.0), (5, 175.0, 106.0)],
+        );
+        assert_eq!(rows[0][0].text_item_indices, vec![3]);
+        assert_eq!(rows[0][1].text_item_indices, vec![4, 5]);
+    }
+
     fn tag(mut l: crate::types::ProjectedLine, idx: usize) -> crate::types::ProjectedLine {
         l.span_item_indices = vec![idx];
         l
@@ -2902,13 +2998,13 @@ fn vetoed_columns_reordered(
     }
     let mut cols: Vec<Vec<ProjectedLine>> = vec![Vec::new(); cuts.len() + 1];
     for line in rl {
-        let mut parts: Vec<Vec<TextItem>> = vec![Vec::new(); cuts.len() + 1];
-        for sp in &line.spans {
+        let mut parts: Vec<Vec<usize>> = vec![Vec::new(); cuts.len() + 1];
+        for (k, sp) in line.spans.iter().enumerate() {
             let cx = sp.x + sp.width / 2.0;
-            parts[cuts.partition_point(|&c| c < cx)].push(sp.clone());
+            parts[cuts.partition_point(|&c| c < cx)].push(k);
         }
         for (c, part) in parts.into_iter().enumerate() {
-            if let Some(l) = residual_line(line, part) {
+            if let Some(l) = residual_line(line, &part) {
                 cols[c].push(l);
             }
         }
@@ -2933,7 +3029,8 @@ fn vetoed_columns_reordered(
     Some(out)
 }
 
-fn residual_line(line: &ProjectedLine, rest: Vec<TextItem>) -> Option<ProjectedLine> {
+fn residual_line(line: &ProjectedLine, keep: &[usize]) -> Option<ProjectedLine> {
+    let rest: Vec<TextItem> = keep.iter().map(|&k| line.spans[k].clone()).collect();
     if rest.iter().all(|sp| sp.text.trim().is_empty()) {
         return None;
     }
@@ -2959,7 +3056,40 @@ fn residual_line(line: &ProjectedLine, rest: Vec<TextItem>) -> Option<ProjectedL
     };
     l.indent_x = x0;
     l.spans = rest;
+    // `span_item_indices` stays aligned with `spans`
+    l.span_item_indices = if line.span_item_indices.len() == line.spans.len() {
+        keep.iter().map(|&k| line.span_item_indices[k]).collect()
+    } else {
+        Vec::new()
+    };
     Some(l)
+}
+
+/// Give each cell of a model table the text items it was read from: each covered span's item
+/// (`(item, centre x, centre y)`, page space like the cells' boxes) goes to the cell holding its
+/// centre, else the nearest cell, so every item the table covers links to one cell.
+fn link_cells_to_items(rows: &mut [Vec<SpanCell>], covered: &[(usize, f32, f32)]) {
+    let dist = |b: &Rect, x: f32, y: f32| {
+        let dx = (b.x - x).max(x - (b.x + b.width)).max(0.0);
+        let dy = (b.y - y).max(y - (b.y + b.height)).max(0.0);
+        dx * dx + dy * dy
+    };
+    let mut cells: Vec<&mut SpanCell> = rows.iter_mut().flatten().collect();
+    // reading order within a cell: top to bottom, then left to right
+    let mut covered = covered.to_vec();
+    covered.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.total_cmp(&b.1)));
+    for (item, x, y) in covered {
+        let best = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(k, c)| c.bbox.as_ref().map(|b| (k, dist(b, x, y))))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((k, _)) = best
+            && !cells[k].text_item_indices.contains(&item)
+        {
+            cells[k].text_item_indices.push(item);
+        }
+    }
 }
 
 /// Characters that identify text when matching a model table's cells back to its lines:
@@ -2981,7 +3111,7 @@ enum HeuristicTables {
 /// text runs on down each column (a cell that doesn't end a sentence over one that
 /// starts lowercase). The same test as `table_model::Grid::is_prose`; the borderless
 /// detector's false tables on multi-column reports look like this, real tables don't.
-fn table_block_is_prose(block: &Block) -> bool {
+pub(super) fn table_block_is_prose(block: &Block) -> bool {
     let grid: Vec<Vec<&str>> = match block {
         Block::Table { header, rows } => header
             .iter()
