@@ -167,9 +167,9 @@ fn leader_runs(glyphs: &[(i32, Option<char>, bool)]) -> Vec<bool> {
     marks
 }
 
-/// The rectangles rectangular clips leave visible of the page's image objects,
-/// by object id, in page space. An image under a clip that is not a rectangle,
-/// or under an unknown transform, is absent: it counts as unclipped.
+/// The rectangles rectangular clips leave visible of the page's top-level image
+/// objects (the ones `Page::image_objects` lists), by object id, in page space.
+/// An image under a clip that is not a rectangle is absent: it counts as unclipped.
 pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
     let mut clips = ObjectClips {
         objects: HashMap::new(),
@@ -177,7 +177,9 @@ pub(crate) fn image_clips(page: &Page) -> HashMap<usize, RectF> {
         kind: PageObjectKind::Image,
     };
     for index in 0..page.object_count() {
-        if let Some(object) = page.object(index) {
+        if let Some(object) = page.object(index)
+            && object.kind() == PageObjectKind::Image
+        {
             clips.walk(&object, &IDENTITY, None, 0);
         }
     }
