@@ -113,6 +113,11 @@ jobs:
           name: wasm-pkg
           path: packages/wasm/pkg
 
+      # Publishing runs with --ignore-scripts, so prepack does not copy the licence in.
+      - name: Copy LICENSE into the package
+        working-directory: packages/wasm
+        run: node scripts/copy-license.mjs
+
       - name: Publish
         if: ${{ !inputs.dry-run }}
         working-directory: packages/wasm

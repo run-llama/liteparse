@@ -47,6 +47,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "prepack": "node scripts/copy-license.mjs",
     "build:rs": "napi build --cargo-cwd ../../crates/liteparse-napi --platform --release --js false --dts native.d.ts .",
     "build:pdfium": "bash scripts/copy-pdfium.sh .",
     "build:ts": "node scripts/clean-dist.mjs && tsc --noEmit && tsup",
