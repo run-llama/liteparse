@@ -2478,14 +2478,14 @@ fn is_complex_script(c: char) -> bool {
 /// character wedged between two complex-script characters with no space: where a conjunct
 /// or ligature glyph has no Unicode mapping, PDF text extraction yields a stray `(`, `@`, `/`
 /// or Latin letter inside the word ("आ(का", "ب)مه", "خر/داران"). Correctly encoded text in
-/// these scripts essentially never mixes ASCII into a word.
+/// these scripts essentially never mixes ASCII into a word. Digits are not letters of the word:
+/// a Persian date or decimal ("۱۴۰۴/۸/۱۳", "۰/۸") puts a `/` between two of them.
 fn script_intrusions(text: &str) -> (usize, usize) {
     let cs: Vec<char> = text.chars().collect();
-    let script = cs.iter().filter(|&&c| is_complex_script(c)).count();
+    let letter = |c: char| is_complex_script(c) && !c.is_numeric();
+    let script = cs.iter().filter(|&&c| letter(c)).count();
     let intrusions = (1..cs.len().saturating_sub(1))
-        .filter(|&i| {
-            cs[i].is_ascii_graphic() && is_complex_script(cs[i - 1]) && is_complex_script(cs[i + 1])
-        })
+        .filter(|&i| cs[i].is_ascii_graphic() && letter(cs[i - 1]) && letter(cs[i + 1]))
         .count();
     (script, intrusions)
 }
@@ -3884,6 +3884,26 @@ mod tests {
         let page = make_font_page(&items);
         assert!(matches!(garbled_scope(&page), GarbledScope::None));
         assert!(!page_is_garbled(&page));
+    }
+
+    /// A Persian customs receipt: dates and decimals put a `/` between two Persian digits
+    /// ("۱۴۰۴/۸/۱۳", "۰/۸"), which is not an unmapped glyph inside a word. Counting them
+    /// replaced the page's clean text layer with OCR.
+    #[test]
+    fn test_garbled_scope_persian_dates_are_clean() {
+        let rows = [
+            "شماره قبض انبار: ۱۲۳۴۵۶",
+            "تاریخ صدور: ۱۴۰۴/۸/۱۳ نام انبار: انبار شماره دو",
+            "طبق قانون شما مهلت دارید تا تاریخ ۱۴۰۴/۱۱/۱۳ نسبت به انتقال کالای خود از انبار اقدام نمائید",
+            "۱ ABC123456-1 ۱۴۰۴/۸/۱۴ ۰/۰",
+            "شناسه کالا ۰۰۰۱۲۳۴۵ قطعات یدکی ماشین آلات ۰/۸ ۰/۰۰۹۳",
+            "مجموع ۰/۸ ۰/۰۰۹۳ تاریخ ورود به مرز ۱۴۰۴/۸/۱۲",
+        ];
+        let items: Vec<(&str, &str)> = rows.iter().map(|t| ("Vazir", *t)).collect();
+        let page = make_font_page(&items);
+        assert!(matches!(garbled_scope(&page), GarbledScope::None));
+        // an unmapped glyph inside a word still counts
+        assert_eq!(script_intrusions("ب)مه خر/داران"), (10, 2));
     }
 
     #[test]
