@@ -142,19 +142,30 @@ fn hf_token() -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Whether a download from `url` that came back with `status` should be tried again with the
+/// user's Hugging Face token. Downloads go out without it first: the released models are public,
+/// and a saved token that has expired or been revoked makes Hugging Face answer 401 even for a
+/// public file. Only a private (pre-release) repo refuses the anonymous request (401/403, or 404
+/// for a repo the caller can't see), and only huggingface.co ever gets the token.
+fn retry_with_hf_token(url: &str, status: reqwest::StatusCode) -> bool {
+    url.starts_with("https://huggingface.co/") && matches!(status.as_u16(), 401 | 403 | 404)
+}
+
 async fn download(url: &str, dst: &Path, quiet: bool) -> Result<(), LiteParseError> {
-    let mut req = reqwest::Client::new().get(url);
-    // a private (pre-release) model repo needs the user's Hugging Face token; sent only there
-    if url.starts_with("https://huggingface.co/")
+    let client = reqwest::Client::new();
+    let fail = |e: reqwest::Error| err(format!("download {url}: {e}"));
+    let mut resp = client.get(url).send().await.map_err(fail)?;
+    if retry_with_hf_token(url, resp.status())
         && let Some(token) = hf_token()
     {
-        req = req.bearer_auth(token);
+        resp = client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(fail)?;
     }
-    let mut resp = req
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| err(format!("download {url}: {e}")))?;
+    let mut resp = resp.error_for_status().map_err(fail)?;
     let total = resp.content_length();
     let mut f = std::fs::File::create(dst).map_err(|e| err(format!("{}: {e}", dst.display())))?;
     let mut done = 0u64;
@@ -195,7 +206,80 @@ pub struct PullOptions {
     pub quiet: bool,
 }
 
-/// `lit models pull ocria-nano[@version]`: install the package into its model directory.
+/// The `version` and `onnxruntime` fields of the manifest in `dir`, if it has one.
+fn manifest_versions(dir: &Path) -> (Option<String>, Option<String>) {
+    let manifest = std::fs::read(dir.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let field = |k: &str| {
+        manifest
+            .as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+    };
+    (field("version"), field("onnxruntime"))
+}
+
+/// Every pinned file this platform uses is in `dir` at its pinned size, and so is the runtime.
+/// Sizes, not hashes: this runs on every `pull`, and a pull verifies each file's hash anyway.
+fn files_present(dir: &Path) -> bool {
+    OCRIA_NANO_FILES.iter().filter(|f| wanted(f)).all(|f| {
+        std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.is_file() && m.len() == f.size)
+    }) && dir.join("runtime").join(RUNTIME_LIB).is_file()
+}
+
+/// `dir` holds a complete install of the package version (and ONNX Runtime) this build pins.
+fn is_current(dir: &Path) -> bool {
+    let (version, ort) = manifest_versions(dir);
+    version.as_deref() == Some(OCRIA_NANO_VERSION)
+        && ort.as_deref() == Some(ORT_VERSION)
+        && files_present(dir)
+}
+
+/// Move the freshly pulled `tmp` into place as `dir`. The old install is renamed aside first and
+/// deleted last, so a failure at any step leaves it whole: on Windows a package in use by another
+/// process (a loaded ONNX Runtime) can't be renamed or deleted, and deleting it in place would
+/// remove the files that aren't locked and break it (#783).
+fn swap_in(tmp: &Path, dir: &Path) -> Result<(), LiteParseError> {
+    let parent = dir.parent().ok_or_else(|| err("bad model directory"))?;
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let old_prefix = format!(".{name}.old");
+    // old installs a previous swap couldn't delete, because something still had them open
+    for e in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&old_prefix) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    let old = (0..)
+        .map(|i| parent.join(format!("{old_prefix}{i}")))
+        .find(|p| !p.exists())
+        .expect("an unused name");
+    let had_old = dir.exists();
+    if had_old && let Err(e) = std::fs::rename(dir, &old) {
+        let _ = std::fs::remove_dir_all(tmp);
+        return Err(err(format!(
+            "{}: {e} (is {name} in use by another process? The installed copy is unchanged; \
+             close that process and pull again)",
+            dir.display()
+        )));
+    }
+    if let Err(e) = std::fs::rename(tmp, dir) {
+        if had_old {
+            let _ = std::fs::rename(&old, dir);
+        }
+        let _ = std::fs::remove_dir_all(tmp);
+        return Err(err(format!("{}: {e}", dir.display())));
+    }
+    if had_old {
+        // best effort: whatever is still in use stays until the next pull
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    Ok(())
+}
+
+/// `lit models pull ocria-nano[@version]`: install the package into its model directory. A no-op
+/// when that version is already installed and complete, so it is safe to call on every start.
 pub async fn pull(spec: &str, opts: &PullOptions) -> Result<PathBuf, LiteParseError> {
     let (name, version) = spec.split_once('@').unwrap_or((spec, "latest"));
     if name != OCRIA_NANO {
@@ -216,6 +300,16 @@ pub async fn pull(spec: &str, opts: &PullOptions) -> Result<PathBuf, LiteParseEr
         ))
     })?;
     let dir = default_model_dir().ok_or_else(|| err("no home directory to install models into"))?;
+    if is_current(&dir) {
+        if !opts.quiet {
+            eprintln!(
+                "{OCRIA_NANO}@{OCRIA_NANO_VERSION} is already installed in {} \
+                 (`lit models rm {OCRIA_NANO}` first to reinstall).",
+                dir.display()
+            );
+        }
+        return Ok(dir);
+    }
     if !opts.quiet {
         eprintln!("{LICENSE_NOTICE}\n");
         eprintln!(
@@ -314,10 +408,7 @@ pub async fn pull(spec: &str, opts: &PullOptions) -> Result<PathBuf, LiteParseEr
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| err(format!("{}: {e}", dir.display())))?;
-    }
-    std::fs::rename(&tmp, &dir).map_err(|e| err(e.to_string()))?;
+    swap_in(&tmp, &dir)?;
     if !opts.quiet {
         eprintln!(
             "Done. OCR now uses ocria-nano by default (`--ocr-backend tesseract` to override, \
@@ -507,7 +598,7 @@ pub struct Installed {
     pub version: Option<String>,
     pub dir: PathBuf,
     pub bytes: u64,
-    /// Every pinned file is present.
+    /// Every pinned file is present at its pinned size.
     pub complete: bool,
 }
 
@@ -532,19 +623,8 @@ pub fn list() -> Vec<Installed> {
     if !dir.exists() {
         return Vec::new();
     }
-    let version = std::fs::read(dir.join("manifest.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| {
-            v.get("version")
-                .and_then(|x| x.as_str())
-                .map(str::to_string)
-        });
-    let complete = OCRIA_NANO_FILES
-        .iter()
-        .filter(|f| wanted(f))
-        .all(|f| dir.join(f.name).exists())
-        && dir.join("runtime").join(RUNTIME_LIB).exists();
+    let (version, _) = manifest_versions(&dir);
+    let complete = files_present(&dir);
     vec![Installed {
         name: OCRIA_NANO,
         version,
@@ -619,6 +699,119 @@ mod tests {
             z.write_all(data).unwrap();
         }
         z.finish().unwrap();
+    }
+
+    /// A complete install of the pinned package in `dir`, with sparse files of the pinned sizes.
+    fn fake_install(dir: &std::path::Path) {
+        use super::*;
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        for f in OCRIA_NANO_FILES.iter().filter(|f| wanted(f)) {
+            std::fs::File::create(dir.join(f.name))
+                .unwrap()
+                .set_len(f.size)
+                .unwrap();
+        }
+        std::fs::write(dir.join("runtime").join(RUNTIME_LIB), b"lib").unwrap();
+        let manifest = serde_json::json!({
+            "package": OCRIA_NANO, "version": OCRIA_NANO_VERSION, "onnxruntime": ORT_VERSION,
+        });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_install_of_the_pinned_version_is_current() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(OCRIA_NANO);
+        assert!(!is_current(&dir));
+        fake_install(&dir);
+        assert!(is_current(&dir));
+
+        // another package version, or a manifest without the runtime version
+        let manifest = dir.join("manifest.json");
+        std::fs::write(&manifest, r#"{"version":"1.4.0","onnxruntime":"1.31.1"}"#).unwrap();
+        assert!(!is_current(&dir));
+        std::fs::write(
+            &manifest,
+            format!(r#"{{"version":"{OCRIA_NANO_VERSION}"}}"#),
+        )
+        .unwrap();
+        assert!(!is_current(&dir));
+
+        // a truncated file, or no runtime
+        fake_install(&dir);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("det.onnx"))
+            .unwrap()
+            .set_len(10)
+            .unwrap();
+        assert!(!is_current(&dir));
+        assert!(!files_present(&dir));
+        fake_install(&dir);
+        std::fs::remove_file(dir.join("runtime").join(RUNTIME_LIB)).unwrap();
+        assert!(!is_current(&dir));
+    }
+
+    #[test]
+    fn swap_in_replaces_the_install_and_clears_old_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, tmp) = (root.path().join("pkg"), root.path().join(".pkg.partial"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v"), "old").unwrap();
+        // left by an earlier swap whose old copy was still in use
+        std::fs::create_dir_all(root.path().join(".pkg.old0")).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("v"), "new").unwrap();
+
+        super::swap_in(&tmp, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("v")).unwrap(), "new");
+        let mut left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["pkg"]);
+    }
+
+    #[test]
+    fn failed_swap_in_keeps_the_existing_install() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pkg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v"), "old").unwrap();
+        // the new copy can't be moved into place (here: it isn't there)
+        assert!(super::swap_in(&root.path().join(".pkg.partial"), &dir).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("v")).unwrap(), "old");
+        let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+        assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn hf_token_only_retried_on_a_refused_huggingface_download() {
+        use reqwest::StatusCode;
+        let hf = "https://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.0/det.onnx";
+        // a public model downloads without the token, so a stale saved one can't break it
+        assert!(!super::retry_with_hf_token(hf, StatusCode::OK));
+        // a private repo refuses the anonymous request; then the token is sent
+        for code in [401, 403, 404] {
+            assert!(super::retry_with_hf_token(
+                hf,
+                StatusCode::from_u16(code).unwrap()
+            ));
+        }
+        assert!(!super::retry_with_hf_token(
+            hf,
+            StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        // the token never goes to any other host
+        for url in [
+            "https://github.com/microsoft/onnxruntime/releases/download/x.tgz",
+            "https://huggingface.co.evil.example/x",
+            "http://huggingface.co/llamaindex/OCRia-nano/resolve/v1.5.0/det.onnx",
+        ] {
+            assert!(!super::retry_with_hf_token(url, StatusCode::UNAUTHORIZED));
+        }
     }
 
     #[test]

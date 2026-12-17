@@ -20,7 +20,7 @@ These servers allow you to use alternative OCR engines instead of the built-in T
 - **Asian languages**: Use PaddleOCR (best CJK support)
 - **Multilingual / broad scripts**: Use Surya (strong multilingual accuracy)
 - **General use**: EasyOCR (good balance)
-- **Fast CPU OCR / scans**: Use Indra (no GPU; check the model-weights license)
+- **Fast CPU OCR / scans**: Use OCRia-nano-1.5, built into LiteParse (`lit models pull ocria-nano`, no server needed)
 - **Document parsing (tables, formulas, seals)**: Use MiniCPM-OCR (Chinese and English)
 
 ## Available Servers

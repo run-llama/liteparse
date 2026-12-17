@@ -212,6 +212,7 @@ export interface WordBox {
   y: number;
   width: number;
   height: number;
+  confidence?: number;
 }
 
 export interface TextItem {
@@ -332,9 +333,11 @@ export interface ParsedPage {
   /** Present only when `extractStructureTree` is enabled. */
   structureTree?: StructureTree;
   /**
-   * Classified layout blocks in reading order — the same blocks, in the same
-   * order, the page's Markdown is built from. Present only when
-   * `extractBlocks` is enabled.
+   * Classified layout blocks in reading order — the blocks the page's
+   * Markdown is built from. With OCRia-nano-1.5's LayoutNet, text blocks
+   * follow the model's layout instead (tables and figures still match the
+   * Markdown); every text item the Markdown renders belongs to a block.
+   * Present only when `extractBlocks` is enabled.
    */
   blocks?: LayoutBlock[];
 }
@@ -347,6 +350,14 @@ export interface LayoutCell {
    * a ragged grid, or halves of a merged run split at an estimated position.
    */
   bbox?: Rect;
+  /**
+   * Merge spans, present only when > 1. In a `merged_table`, a cell that a
+   * neighbour's span covers is absent from its row (the HTML model). In a
+   * `table`, the covered cell stays in its row as an empty cell without a
+   * box, so each row keeps one cell per column.
+   */
+  colspan?: number;
+  rowspan?: number;
   /**
    * Indices into the page's `textItems` of the items the cell was read from,
    * in reading order. Empty for padding cells.
@@ -362,6 +373,7 @@ export interface LayoutBlock {
     | "list_item"
     | "code"
     | "table"
+    | "merged_table"
     | "grid_fallback"
     | "rule"
     | "figure";
@@ -378,9 +390,16 @@ export interface LayoutBlock {
   lines?: string[];
   /** Best-effort language hint for `code`. */
   lang?: string;
-  /** `table` only. */
+  /** `table`: the header row, when one was detected. */
   header?: LayoutCell[];
+  /**
+   * `table`: the body rows. `merged_table`: all rows (header rows lead,
+   * counted by `headerRows`); rows are ragged — cells covered by a
+   * neighbour's span are absent.
+   */
   rows?: LayoutCell[][];
+  /** `merged_table`: how many leading rows of `rows` are header rows. */
+  headerRows?: number;
   /** `figure` only, matching the `img_{id}.{format}` Markdown target. */
   id?: string;
   format?: string;
