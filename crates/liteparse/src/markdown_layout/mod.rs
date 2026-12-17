@@ -8,7 +8,7 @@
 
 mod blocks;
 mod classify;
-pub(crate) use classify::frame_page_box;
+pub(crate) use classify::{frame_page_box, placed_image_refs};
 mod cross_region;
 mod flags;
 mod headings;
