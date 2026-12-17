@@ -691,9 +691,10 @@ pub fn extract_blocks(
 ) -> Option<Vec<PositionedBlock>> {
     // A page without text can still place images, and they are its only content.
     if page.projected_lines.is_empty()
-        && crate::markdown_layout::placed_image_refs(page)
-            .next()
-            .is_none()
+        && (matches!(options.image_mode, ImageMode::Off)
+            || crate::markdown_layout::placed_image_refs(page)
+                .next()
+                .is_none())
     {
         return None;
     }

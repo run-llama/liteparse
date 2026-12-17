@@ -244,14 +244,6 @@ pub(super) fn classify_page(page: &ParsedPage, heading_map: &[(f32, u8)]) -> Vec
     )
 }
 
-/// Same as `classify_page` but also strips lines matching a precomputed
-/// running header/footer set. Use this when emitting a whole document so
-/// repeating chrome (titles, page numbers) doesn't show up in every page.
-///
-/// `outline` is the document outline filtered to entries whose `page_index`
-/// matches this page (or the full outline — out-of-page entries are
-/// ignored). Heading promotion from struct tree + outline outranks the
-/// font-size heading map.
 /// The page's images that markdown places. A page-sized one is left out: it is
 /// the page's background or scan, and is reported only in `images`; a
 /// placeholder for it would stand in for the page's whole content.
@@ -268,6 +260,14 @@ pub(crate) fn placed_image_refs(
     })
 }
 
+/// Same as `classify_page` but also strips lines matching a precomputed
+/// running header/footer set. Use this when emitting a whole document so
+/// repeating chrome (titles, page numbers) doesn't show up in every page.
+///
+/// `outline` is the document outline filtered to entries whose `page_index`
+/// matches this page (or the full outline — out-of-page entries are
+/// ignored). Heading promotion from struct tree + outline outranks the
+/// font-size heading map.
 pub fn classify_page_with_filters(
     page: &ParsedPage,
     heading_map: &[(f32, u8)],
