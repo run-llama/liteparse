@@ -78,9 +78,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libtesseract-dev libleptonica-dev
 
-      - name: Install system dependencies (macOS)
+      # tesseract-rs compiles leptonica + tesseract from source, so no system Tesseract is
+      # needed. Homebrew stopped shipping Intel bottles, and `brew install tesseract` then
+      # compiled its whole dependency tree from source on macos-26-intel (over an hour, then
+      # failed). The source build only needs CMake, which the runner image ships.
+      - name: Check build tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install tesseract
+        run: command -v cmake >/dev/null || pipx install cmake; cmake --version
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

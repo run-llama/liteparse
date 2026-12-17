@@ -75,6 +75,11 @@ const SIDEWAYS_RETRY_MIN_BOXES: usize = 4;
 const SIDEWAYS_RETRY_MAX_LONG_SHARE: f32 = 0.45;
 /// How much better the turned page's sample must read than the upright page did.
 const SIDEWAYS_RETRY_MARGIN: f32 = 0.15;
+/// A page whose upright detection finds at most this many long lines is also tried a quarter
+/// turn round: a detector that leaves sideways text out altogether (OCRia-nano-1 v1.5.0 finds no
+/// box on a page scanned on its side, issue #771) gives the box-shape and confidence tests above
+/// nothing to judge. The turn's first detection pass must still find far more long lines.
+const SIDEWAYS_SPARSE_MAX_LONG: usize = 5;
 
 /// Mean confidence of a page's reads, weighted by characters.
 fn read_conf(reads: &[rec::Read]) -> f32 {
@@ -451,20 +456,22 @@ impl OcriaEngine {
 
     /// OCR one page image (RGB or grey, row-major).
     pub fn run(&self, data: &[u8], width: u32, height: u32) -> Result<Vec<OcrResult>, OcriaError> {
-        self.run_with(data, width, height, false)
+        self.run_with(data, width, height, false, false)
     }
 
     /// [`Self::run`], reading a large page of dense small text in tiles when `tiling` is set and
-    /// the engine has a tile geometry (`OcriaOptions::tiles`).
+    /// the engine has a tile geometry (`OcriaOptions::tiles`); `native_text`: the page's native
+    /// text is blanked out of the image (`OcrOptions::native_text`).
     pub fn run_with(
         &self,
         data: &[u8],
         width: u32,
         height: u32,
         tiling: bool,
+        native_text: bool,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let t0 = web_time::Instant::now();
-        let out = self.run_page(data, width, height, tiling);
+        let out = self.run_page(data, width, height, tiling, native_text);
         self.pages
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.run_us.fetch_add(
@@ -480,6 +487,7 @@ impl OcriaEngine {
         width: u32,
         height: u32,
         tiling: bool,
+        native_text: bool,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let (w, h) = (width as usize, height as usize);
         let ch = if data.len() == w * h { 1 } else { 3 };
@@ -506,7 +514,7 @@ impl OcriaEngine {
         {
             return self.run_tiled(&img0, t, &first.0);
         }
-        self.run_image_in(&img0, false, Some(first))
+        self.run_image_in(&img0, false, native_text, Some(first))
     }
 
     /// A page of small print too large for the detector's passes, read in overlapping tiles. Each
@@ -535,7 +543,7 @@ impl OcriaEngine {
                 let x1 = (x0 + t.size).min(img.w);
                 let (cx0, cx1) = page::tile_core(&xs, xi, img.w, t.size);
                 let tile = img.crop_rect(x0, y0, x1, y1);
-                for mut r in self.run_image_in(&tile, true, None)? {
+                for mut r in self.run_image_in(&tile, true, false, None)? {
                     let (gx, gy) = (
                         (r.bbox[0] + r.bbox[2]) / 2.0 + x0 as f32,
                         (r.bbox[1] + r.bbox[3]) / 2.0 + y0 as f32,
@@ -637,11 +645,14 @@ impl OcriaEngine {
     /// filters).
     /// [`Self::run_image`]; `tile`: the image is one tile of a page already read upright, so it
     /// makes no orientation decision of its own (a tile of a few lines can look sideways).
+    /// `native_text`: the page's native text is blanked out of `img0`, so a detection that finds
+    /// next to no lines is no sign of a page scanned on its side.
     /// `first`: the first detection pass, when the caller already ran it on `img0`.
     fn run_image_in(
         &self,
         img0: &Img,
         tile: bool,
+        native_text: bool,
         first: Option<det::FirstPass>,
     ) -> Result<Vec<OcrResult>, OcriaError> {
         let (mut boxes, mut faint) = match first {
@@ -686,16 +697,28 @@ impl OcriaEngine {
         };
         // Dense small print on its side can merge into a few wide blobs that pass for lines,
         // so the box shapes above never suggest a turn; the read then comes out as garbage
-        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°.
+        // with low confidence and few long lines, OR a 4-way router directly flags 90°/270°, OR
+        // the detector found next to no lines at all.
         let router_sideways = orient_share[1] + orient_share[3] > 0.55;
         let low_conf_sideways = boxes.len() >= SIDEWAYS_RETRY_MIN_BOXES
             && read_conf(&reads) < SIDEWAYS_RETRY_MAX_CONF
             && (page::long_lines(&boxes) as f32)
                 <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
-        if self.opts.orient && !tile && !sideways && (router_sideways || low_conf_sideways) {
+        let sparse = !native_text && page::long_lines(&boxes) <= SIDEWAYS_SPARSE_MAX_LONG;
+        if self.opts.orient
+            && !tile
+            && !sideways
+            && (router_sideways || low_conf_sideways || sparse)
+        {
             let t = img0.rot90(1);
-            let coarse = self.det.detect_coarse(&t)?;
-            if router_sideways || page::long_lines(&coarse) > 2 * page::long_lines(&boxes) + 5 {
+            // a garbled read is reason enough to compare the two turns; a page that found next to
+            // no lines first needs the turn to find far more (a blank page or a short form
+            // doesn't). Not a line count for the garbled read: a table's cells are short boxes
+            // either way, and v1.5.0 finds few long lines in a turned one (issue #771).
+            if router_sideways
+                || low_conf_sideways
+                || page::long_lines(&self.det.detect_coarse(&t)?) > 2 * page::long_lines(&boxes) + 5
+            {
                 let tboxes = self.det.detect(&t)?;
                 let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
                 let margin = if router_sideways {
@@ -1040,8 +1063,14 @@ impl OcrEngine for OcriaEngine {
         >,
     > {
         Box::pin(async move {
-            self.run_with(image_data, width, height, options.tiling)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            self.run_with(
+                image_data,
+                width,
+                height,
+                options.tiling,
+                options.native_text,
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }
@@ -1060,8 +1089,14 @@ impl OcrEngine for OcriaEngine {
         options: &'b OcrOptions,
     ) -> super::OcrFuture<'a> {
         Box::pin(async move {
-            self.run_with(image_data, width, height, options.tiling)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            self.run_with(
+                image_data,
+                width,
+                height,
+                options.tiling,
+                options.native_text,
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
 }
@@ -1157,7 +1192,13 @@ impl OcrEngine for LazyEngine {
             let engine = shared_engine()
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             engine
-                .run_with(image_data, width, height, options.tiling)
+                .run_with(
+                    image_data,
+                    width,
+                    height,
+                    options.tiling,
+                    options.native_text,
+                )
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
         })
     }
