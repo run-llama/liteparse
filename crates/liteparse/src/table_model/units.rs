@@ -966,8 +966,11 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
     };
     // Some(char) or None for a generated line break
     let mut chars: Vec<Option<Ch>> = Vec::new();
-    for c in tp.chars() {
-        let u = c.unicode();
+    let char_count = tp.char_count();
+    let mut glyph_order = crate::extract::GlyphOrder::default();
+    for (i, c) in tp.chars().enumerate() {
+        // the letters of an RTL ligature glyph in reading order, as the text layer reads them
+        let u = glyph_order.unicode(&tp, i as i32, char_count, c.unicode(), c.char_code());
         let ch = char::from_u32(u);
         if c.is_generated() && matches!(ch, Some('\r') | Some('\n')) {
             chars.push(None);

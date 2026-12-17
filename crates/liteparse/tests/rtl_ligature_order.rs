@@ -3,10 +3,13 @@
 //! an Arabic ligature came back reversed ("يف" for "في", "هللا" for "الله", #545). They now
 //! come back in /ToUnicode order, with any marks, spaces and digits inside the glyph in their
 //! place ("لَا", "اللّه", "صلى الله", "لاً", "ب١٢"). A glyph mapped to a presentation-form ligature
-//! (U+FEFB) and a Latin "fi" ligature keep their order.
+//! (U+FEFB) and a Latin "fi" ligature keep their order. The table model's units, which read
+//! PDFium's chars on their own, get the same order.
 
+use liteparse::table_model::units::pdf_units;
 use liteparse::types::PdfInput;
 use liteparse::{LiteParse, LiteParseConfig};
+use pdfium::Library;
 
 /// One glyph per line, from a Type3 font (a filled box) whose /ToUnicode maps codes 1-5 to
 /// "في", "الله", "لا" (lam-alef as two code points), U+FEFB (lam-alef presentation form), "fi",
@@ -104,5 +107,31 @@ async fn ligature_glyphs_keep_their_tounicode_order() {
             "fi"
         ],
         "{lines:?}"
+    );
+}
+
+#[test]
+fn table_units_read_ligature_glyphs_in_tounicode_order() {
+    let lib = Library::init();
+    let bytes = ligature_pdf();
+    let doc = lib.load_document_from_bytes(&bytes, None).unwrap();
+    let page = doc.page(0).unwrap();
+    let texts: Vec<String> = pdf_units(&page).0.into_iter().map(|u| u.text).collect();
+    for word in [
+        "\u{0644}\u{064E}\u{0627}",
+        "\u{0627}\u{0644}\u{0644}\u{0651}\u{0647}",
+        "صلى الله",
+        "\u{0644}\u{0627}\u{064B}",
+        "ب١٢",
+        "في",
+    ] {
+        assert!(texts.iter().any(|t| t == word), "{word} in {texts:?}");
+    }
+    // PDFium's order of the split glyphs is gone ("يف" for "في", "هللا" for "الله")
+    assert!(
+        texts
+            .iter()
+            .all(|t| !t.contains("يف") && !t.contains("هللا")),
+        "{texts:?}"
     );
 }
