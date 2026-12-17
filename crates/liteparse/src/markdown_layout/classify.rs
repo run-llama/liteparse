@@ -18,7 +18,7 @@ use super::lists::{
 use super::paragraphs::{
     ParaAccum, append_to_paragraph, collapse_whitespace, continues_heading, continues_hyphen_wrap,
     continues_list_item, continues_paragraph, ends_hyphenated, ends_open_hyphen,
-    ends_sentence_final, is_soft_hyphen_break,
+    ends_sentence_final, is_soft_hyphen_break, starts_spaced_paragraph,
 };
 use super::repetition::is_header_or_footer;
 use super::tables::{detect_ruled_tables, detect_tables_banded, merge_table_runs};
@@ -1517,6 +1517,7 @@ fn classify_region(
                         inline: demoted,
                         last: lines[run.last_line].clone(),
                         uniform: None,
+                        line_gap: None,
                         bbox: Some(lines[run.last_line].bbox.clone()),
                         item_indices,
                     });
@@ -1710,7 +1711,8 @@ fn classify_region(
 
         match state.paragraph.as_mut() {
             Some(acc)
-                if continues_paragraph(&acc.last, line)
+                if (continues_paragraph(&acc.last, line)
+                    && !starts_spaced_paragraph(acc, line, next_for_gap))
                     || continues_hyphen_wrap(&acc.last, line) =>
             {
                 append_to_paragraph(acc, line);
@@ -1732,6 +1734,7 @@ fn classify_region(
                     bbox: Some(line.bbox.clone()),
                     last: line.clone(),
                     uniform,
+                    line_gap: None,
                     item_indices: line.span_item_indices.clone(),
                 });
             }
@@ -2210,6 +2213,68 @@ mod tests {
         let map = build_heading_map(&pages, body);
         let blocks = classify_page(&pages[0], &map);
         assert_eq!(blocks.len(), 2);
+    }
+
+    /// Texts of the paragraphs a page of 10pt lines at the given tops produces.
+    fn paragraph_texts(rows: &[(&str, f32)]) -> Vec<String> {
+        let pages = vec![page(
+            rows.iter()
+                .map(|(text, y)| line(text, 50.0, *y, 10.0, 10.0))
+                .collect(),
+        )];
+        let map = build_heading_map(&pages, compute_body_size(&pages));
+        classify_page(&pages[0], &map)
+            .into_iter()
+            .map(|b| match b.block {
+                Block::Paragraph { text, .. } => text,
+                other => panic!("expected paragraph, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paragraph_break_on_gap_wider_than_line_spacing() {
+        // Lines 2pt apart, paragraphs 10pt apart: under the absolute limit of
+        // 15pt, but far wider than the spacing inside each paragraph. The
+        // second paragraph has one line, so the third is judged by its own.
+        let texts = paragraph_texts(&[
+            ("First paragraph starts here", 80.0),
+            ("and it ends here.", 92.0),
+            ("Second paragraph.", 112.0),
+            ("Third paragraph starts here", 132.0),
+            ("and it ends here.", 144.0),
+        ]);
+        assert_eq!(
+            texts,
+            [
+                "First paragraph starts here and it ends here.",
+                "Second paragraph.",
+                "Third paragraph starts here and it ends here.",
+            ]
+        );
+    }
+
+    #[test]
+    fn evenly_double_spaced_paragraph_stays_together() {
+        let texts = paragraph_texts(&[
+            ("A double-spaced sentence.", 80.0),
+            ("Another sentence follows it.", 102.0),
+            ("And a third one", 124.0),
+            ("ends the paragraph.", 146.0),
+        ]);
+        assert_eq!(texts.len(), 1, "got: {texts:?}");
+    }
+
+    #[test]
+    fn wide_gap_inside_a_sentence_does_not_break_the_paragraph() {
+        // A tall inline formula pushes the next line down mid-sentence.
+        let texts = paragraph_texts(&[
+            ("The value of the integral", 80.0),
+            ("over the whole domain", 92.0),
+            ("is finite for every", 112.0),
+            ("choice of the parameter.", 124.0),
+        ]);
+        assert_eq!(texts.len(), 1, "got: {texts:?}");
     }
 
     #[test]
