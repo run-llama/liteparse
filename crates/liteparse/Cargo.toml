@@ -1,6 +1,6 @@
 [package]
 name = "liteparse"
-version = "2.25.0"
+version = "2.26.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -49,8 +49,8 @@ image = { version = "0.25", default-features = false, features = ["default-forma
 matrixmultiply = { version = "0.3", default-features = false, features = ["std"] }
 memchr = "2"
 ordered-float = "5.3.0"
-pdfium = { package = "liteparse-pdfium", version = "1.18.0", path = "../pdfium" }
-pdfium-sys = { package = "liteparse-pdfium-sys", version = "1.18.0", path = "../pdfium-sys" }
+pdfium = { package = "liteparse-pdfium", version = "1.19.0", path = "../pdfium" }
+pdfium-sys = { package = "liteparse-pdfium-sys", version = "1.19.0", path = "../pdfium-sys" }
 reqwest = { version = "0.13.3", default-features = false, features = ["json", "form", "multipart", "rustls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
@@ -60,6 +60,7 @@ tesseract-rs = { version = "0.5.1", features = ["build-tesseract"], optional = t
 tokio = { version = "1.52.3", features = ["rt", "macros", "sync", "time", "io-util"] }
 url = "2"
 unicode-bidi = { version = "0.3.18", optional = true }
+unicode-normalization = "0.1.25"
 sha2 = { version = "0.10.9", optional = true }
 tract-onnx = { version = "0.23", optional = true }
 web-time = "1.1.0"
