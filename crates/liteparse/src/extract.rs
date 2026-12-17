@@ -2447,6 +2447,7 @@ fn extract_page_text_items_pass(
     } = *output_options;
     let char_count = text_page.char_count();
     let mut glyph_order = GlyphOrder::default();
+    let mut actual_text_order = crate::actual_text::ActualTextOrder::default();
     if char_count <= 0 {
         return Ok((Vec::new(), SpaceCal::new(), false));
     }
@@ -2512,7 +2513,10 @@ fn extract_page_text_items_pass(
             seg.flush(&mut items);
             continue;
         }
-        let unicode = glyph_order.unicode(text_page, i, char_count, cv.unicode(), cv.char_code());
+        let code = cv.char_code();
+        let unicode = actual_text_order
+            .unicode(page, text_page, i, code, cv.is_generated())
+            .unwrap_or_else(|| glyph_order.unicode(text_page, i, char_count, cv.unicode(), code));
         let is_generated = cv.is_generated();
 
         // Skip invisible text (render mode 3) only when the page also has visible text.
@@ -2811,9 +2815,18 @@ fn extract_page_text_items_pass(
             // run the second one reads as a jump back by the glyph's width. They stay together.
             let same_glyph =
                 vp_strict.left == seg.last_char_left && vp_strict.right == seg.last_char_right;
+            // A producer that draws right-to-left words left to right hands over each letter
+            // just right of the one before: a step back of one glyph in a right-to-left run,
+            // never a new line. The word is put back in order when the run is flushed.
+            let visual_rtl_step = seg.dir_rtl == Some(true)
+                && is_rtl_char(c)
+                && !is_combining_mark(c)
+                && y_overlap
+                && (vp_strict.left - seg.last_char_right).abs() < 0.5
+                && vp_strict.right > vp_strict.left;
             // A mark sits above or below its base by design (Thai sara u, Arabic kasra under
             // the line): only a far jump moves it to another line.
-            let line_changed = if same_glyph {
+            let line_changed = if same_glyph || visual_rtl_step {
                 false
             } else if is_combining_mark(c) {
                 very_large_backward_jump
@@ -4186,6 +4199,19 @@ const ARABIC_LAM: u32 = 0x0644;
 /// How far (points) past a word's rightmost letter a combining mark may sit and still belong
 /// to the letter just before the word (see `SegmentBuilder::place_rtl_mark`).
 const RTL_MARK_REACH: f32 = 3.0;
+
+/// `s` with its grapheme clusters (a base and the combining marks after it) in reverse order.
+fn reverse_clusters(s: &str) -> String {
+    let mut clusters: Vec<String> = Vec::new();
+    for ch in s.chars() {
+        match clusters.last_mut() {
+            Some(last) if is_combining_mark(ch) => last.push(ch),
+            _ => clusters.push(ch.to_string()),
+        }
+    }
+    clusters.reverse();
+    clusters.concat()
+}
 
 /// Combining marks of the Hebrew and Arabic blocks (points, cantillation, harakat).
 fn is_rtl_combining_mark(c: char) -> bool {
@@ -5708,6 +5734,64 @@ impl SegmentBuilder {
         }
     }
 
+    /// Some producers draw each right-to-left word left to right while putting the words
+    /// themselves in reading order, so a word's letters come over in increasing x and only
+    /// some steps of the segment run left to right. Reverse the grapheme clusters of each such
+    /// word: every letter step inside it goes right on the page. A word written in reading
+    /// order steps left, so it is never touched.
+    fn reverse_visual_words(&mut self) {
+        let mut out = String::with_capacity(self.text.len());
+        let mut changed: Vec<(String, String)> = Vec::new();
+        let mut rest = self.text.as_str();
+        let mut offset = 0;
+        while !rest.is_empty() {
+            let word_len = rest
+                .find(|c: char| !(is_rtl_char(c) || is_combining_mark(c)) || c.is_whitespace())
+                .unwrap_or(rest.len());
+            if word_len == 0 {
+                let c = rest.chars().next().unwrap();
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+                offset += c.len_utf8();
+                continue;
+            }
+            let word = &rest[..word_len];
+            let (start, end) = (offset, offset + word_len);
+            // the word's letters (not marks), by where each ends in the text
+            let letters: Vec<f32> = self
+                .rtl_spans
+                .iter()
+                .filter(|s| s.0 > start && s.0 <= end)
+                .filter(|s| {
+                    !self.text[..s.0]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_combining_mark)
+                })
+                .map(|s| 0.5 * (s.1 + s.2))
+                .collect();
+            let ascending = letters.len() >= 2 && letters.windows(2).all(|w| w[1] > w[0] + 0.5);
+            if ascending {
+                let reversed = reverse_clusters(word);
+                out.push_str(&reversed);
+                changed.push((word.to_string(), reversed));
+            } else {
+                out.push_str(word);
+            }
+            rest = &rest[word_len..];
+            offset += word_len;
+        }
+        if changed.is_empty() {
+            return;
+        }
+        self.text = out;
+        for wb in &mut self.words {
+            if let Some((_, reversed)) = changed.iter().find(|(w, _)| *w == wb.text) {
+                wb.text = reversed.clone();
+            }
+        }
+    }
+
     /// A right-to-left combining mark (Arabic harakat, Hebrew points) that PDFium hands over
     /// after the rest of its word ("يقصدُ" for "يُقصد"): insert it after the letter of the
     /// current word that its box sits over. Returns false when the mark already follows its
@@ -5878,6 +5962,8 @@ impl SegmentBuilder {
                     wb.text = wcl.concat();
                 }
                 self.words.reverse();
+            } else if ltr_steps > 0 {
+                self.reverse_visual_words();
             }
         }
         let trimmed = self.text.trim();

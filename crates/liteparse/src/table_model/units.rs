@@ -968,12 +968,19 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
     let mut chars: Vec<Option<Ch>> = Vec::new();
     let char_count = tp.char_count();
     let mut glyph_order = crate::extract::GlyphOrder::default();
+    let mut actual_text = crate::actual_text::ActualTextOrder::default();
+    // per entry of `chars`, the text object of the right-to-left /ActualText span it comes from
+    let mut span_of: Vec<Option<usize>> = Vec::new();
     for (i, c) in tp.chars().enumerate() {
-        // the letters of an RTL ligature glyph in reading order, as the text layer reads them
-        let u = glyph_order.unicode(&tp, i as i32, char_count, c.unicode(), c.char_code());
+        // RTL ligature glyphs and /ActualText spans in reading order, as the text layer reads them
+        let code = c.char_code();
+        let span_unicode = actual_text.unicode(page, &tp, i as i32, code, c.is_generated());
+        let u = span_unicode
+            .unwrap_or_else(|| glyph_order.unicode(&tp, i as i32, char_count, c.unicode(), code));
         let ch = char::from_u32(u);
         if c.is_generated() && matches!(ch, Some('\r') | Some('\n')) {
             chars.push(None);
+            span_of.push(None);
             continue;
         }
         if u == 0 || matches!(ch, Some('\r') | Some('\n') | Some('\u{fffe}')) {
@@ -1006,6 +1013,27 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
             size: c.font_size(),
             bold: char_bold(&c),
         }));
+        span_of.push(span_unicode.and(c.object_id()));
+    }
+    // a right-to-left /ActualText span that PDFium hands over left to right reads right to left
+    let mut k = 0;
+    while k < chars.len() {
+        let Some(object) = span_of[k] else {
+            k += 1;
+            continue;
+        };
+        let end = (k..chars.len())
+            .find(|&j| span_of[j] != Some(object))
+            .unwrap_or(chars.len());
+        let cx: Vec<f64> = chars[k..end]
+            .iter()
+            .flatten()
+            .map(|c| (c.pb[0] + c.pb[2]) / 2.0)
+            .collect();
+        if cx.len() == end - k && cx.len() >= 2 && cx.windows(2).all(|w| w[1] > w[0]) {
+            chars[k..end].reverse();
+        }
+        k = end;
     }
     // raw runs between PDFium's breaks
     let mut raw_runs: Vec<Vec<Ch>> = Vec::new();
