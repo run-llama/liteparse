@@ -2578,11 +2578,15 @@ fn extract_page_text_items_pass(
     // With the fork's batch API both prescans fold into one chunked pass;
     // otherwise they each walk the page with per-char FFI calls.
     let mut char_chunks = CharInfoChunks::new(text_page);
-    let (skip_invisible, garbage_fonts) = match char_chunks.as_mut() {
+    let (skip_invisible, garbage_fonts, rtl_actual_text) = match char_chunks.as_mut() {
         Some(chunks) => prescan_page_batched(chunks, char_count),
         None => (
             should_skip_invisible(text_page, char_count),
             detect_garbage_unicode_fonts(text_page, char_count),
+            (0..char_count).any(|i| {
+                let c = text_page.char_at_unchecked(i);
+                c.char_code() == 0 && !c.is_generated() && is_actual_text_rtl(c.unicode())
+            }),
         ),
     };
 
@@ -2605,7 +2609,23 @@ fn extract_page_text_items_pass(
     let (tracking_spaces, tracking) = tracking_generated_spaces(text_page, char_count);
     // Built on the first unmapped composite-font glyph; most pages never need it.
     let mut unicode_coded_fonts: Option<std::collections::HashSet<usize>> = None;
-    for i in 0..char_count {
+    // A page whose lines hold right-to-left /ActualText clusters is read in the order those lines
+    // are rebuilt in (see `actual_text`); any other page char by char.
+    let line_order = if rtl_actual_text {
+        actual_text_order.line_order(page, text_page)
+    } else {
+        None
+    };
+    let steps = line_order.as_ref().map_or(char_count as usize, Vec::len);
+    for step in 0..steps {
+        let i = match line_order.as_ref().map(|o| o[step]) {
+            None => step as i32,
+            Some(crate::actual_text::Step::Char(i)) => i,
+            Some(crate::actual_text::Step::Space) => {
+                seg.mark_pending_space(false, u32::from(' '));
+                continue;
+            }
+        };
         let ch = text_page.char_at_unchecked(i);
         let cv = CharView {
             ch: &ch,
@@ -2779,8 +2799,11 @@ fn extract_page_text_items_pass(
             continue;
         }
 
+        // A char of an /ActualText cluster stands in the box of the whole cluster (see
+        // `actual_text`); PDFium put it on one of the cluster's glyphs, often a mark.
+        let cluster_box = actual_text_order.cluster_box(i);
         // Get loose bounds in viewport space for the item bounding box
-        let Some(loose_box) = cv.loose_char_box() else {
+        let Some(loose_box) = cluster_box.or_else(|| cv.loose_char_box()) else {
             if debug {
                 eprintln!("[extract-debug] i={i} SKIP no loose_char_box char='{c}'");
             }
@@ -2804,7 +2827,7 @@ fn extract_page_text_items_pass(
         }
 
         // Also get strict char box for gap calculation (stays in viewport space)
-        let Some(strict_rect) = cv.strict_char_box() else {
+        let Some(strict_rect) = cluster_box.or_else(|| cv.strict_char_box()) else {
             if debug {
                 eprintln!("[extract-debug] i={i} SKIP no char_box char='{c}'");
             }
@@ -2823,10 +2846,14 @@ fn extract_page_text_items_pass(
         }
         let vp_loose = frame.to_frame(&vp_loose);
         let vp_strict = frame.to_frame(&vp_strict);
-        let baseline = ch.origin().map(|(ox, oy)| {
-            let (x, y) = vp_xform.transform_point(ox as f32, oy as f32);
-            frame.y_of(x, y)
-        });
+        // (a cluster's chars carry the origin of the glyph PDFium put them on, maybe a mark)
+        let baseline = ch
+            .origin()
+            .filter(|_| cluster_box.is_none())
+            .map(|(ox, oy)| {
+                let (x, y) = vp_xform.transform_point(ox as f32, oy as f32);
+                frame.y_of(x, y)
+            });
         // A font whose own metrics make its line box several ems tall: every glyph of it gets a
         // normal line box on its baseline (#529).
         let vp_loose = normalize_tall_font_box(
@@ -4969,10 +4996,20 @@ impl CharView<'_, '_> {
 /// [`detect_garbage_unicode_fonts`] from batched records. Must mirror those
 /// functions' logic exactly — they remain the behavior reference (and the
 /// live path) for pdfium builds without the batch API.
+/// PDFium's char type for a char of an /ActualText span (`CPDF_TextPage::CharType::kActualText`).
+const CHAR_TYPE_ACTUAL_TEXT: i32 = 5;
+
+/// A right-to-left letter or a combining mark: what makes an /ActualText span's chars worth a
+/// look (see [`crate::actual_text`]).
+fn is_actual_text_rtl(unicode: u32) -> bool {
+    char::from_u32(unicode).is_some_and(|c| is_rtl_char(c) || is_combining_mark(c))
+}
+
 fn prescan_page_batched(
     chunks: &mut CharInfoChunks<'_, '_, '_>,
     char_count: i32,
-) -> (bool, std::collections::HashSet<usize>) {
+) -> (bool, std::collections::HashSet<usize>, bool) {
+    let mut rtl_actual_text = false;
     let mut visible = 0u32;
     let mut invisible = 0u32;
     let mut counts: std::collections::HashMap<usize, (u32, u32)> = std::collections::HashMap::new();
@@ -4985,6 +5022,7 @@ fn prescan_page_batched(
         };
         let unicode = rec.unicode;
         let generated = rec.char_type == CHAR_TYPE_GENERATED;
+        rtl_actual_text |= rec.char_type == CHAR_TYPE_ACTUAL_TEXT && is_actual_text_rtl(unicode);
 
         // Visible/invisible tally (mirrors `should_skip_invisible`).
         if !matches!(unicode, 0 | 0xFFFE | 0xFFFF) {
@@ -5034,7 +5072,7 @@ fn prescan_page_batched(
         .filter(|&(_, (total, suspicious))| total >= 20 && suspicious * 10 >= total)
         .map(|(key, _)| key)
         .collect();
-    (skip_invisible, garbage_fonts)
+    (skip_invisible, garbage_fonts, rtl_actual_text)
 }
 
 /// A font's own line box (ascent − descent, per em) above which its vertical metrics are treated
