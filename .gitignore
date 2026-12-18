@@ -3,6 +3,9 @@ node_modules/
 pnpm-lock.yaml
 
 # Build output
+# LICENSE is copied into the npm packages at pack time (scripts/copy-license.mjs)
+packages/node/LICENSE
+packages/wasm/LICENSE
 dist/
 dist-browser-compat/
 bin/
