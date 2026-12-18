@@ -519,16 +519,88 @@ fn piece(u: &Unit, ws: Vec<(f64, f64, String)>) -> Unit {
     }
 }
 
-/// [`split_stacked_gutters`], then [`split_aligned`]: each piece with the index of the unit it
-/// came from.
+/// [`split_stacked_gutters`], [`split_aligned`], then [`split_currency_prefix`]: each piece with
+/// the index of the unit it came from.
 fn split_gutters(units: Vec<Unit>, self_evidence: bool) -> Vec<(usize, Unit)> {
     let (from, units): (Vec<usize>, Vec<Unit>) = split_stacked_gutters(units, self_evidence)
         .into_iter()
         .unzip();
-    split_aligned(units)
+    let (from, units): (Vec<usize>, Vec<Unit>) = split_aligned(units)
+        .into_iter()
+        .map(|(k, u)| (from[k], u))
+        .unzip();
+    split_currency_prefix(units)
         .into_iter()
         .map(|(k, u)| (from[k], u))
         .collect()
+}
+
+fn is_currency(t: &str) -> bool {
+    matches!(t, "€" | "$" | "£" | "¥")
+}
+
+/// An accounting-format column puts its currency symbol at the cell's left edge and the amount
+/// flush right, so the symbol sits a thin rule away from the number in the column before, and a
+/// wide amount closes the gap after it: "502.427 € 124.861.427.998,78" is two cells (issue #753).
+/// Cut a number, currency symbol, number run before the symbol when the symbol lines up with a
+/// currency symbol in another row (a symbol column; a column that centres its amounts lines up
+/// only where they are widest). A suffixed amount ("1.200 € 3.400 €") is no such run.
+fn split_currency_prefix(units: Vec<Unit>) -> Vec<(usize, Unit)> {
+    // every currency symbol on the page: (left edge, centre y, direction)
+    let syms: Vec<(f64, f64, u8)> = units
+        .iter()
+        .filter(|u| !u.minor)
+        .flat_map(|u| {
+            let cy = (u.bx[1] + u.bx[3]) / 2.0;
+            u.words
+                .iter()
+                .filter(|w| is_currency(&w.2))
+                .map(move |w| (w.0, cy, u.q))
+                .chain((u.words.is_empty() && is_currency(&u.text)).then_some((u.bx[0], cy, u.q)))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(units.len());
+    for (i, u) in units.iter().enumerate() {
+        let w = &u.words;
+        let h = u.h.max(1.0);
+        let tol = (0.25 * h).max(1.5);
+        let cy = (u.bx[1] + u.bx[3]) / 2.0;
+        let mut cuts = vec![0];
+        if !u.minor {
+            for k in 1..w.len().saturating_sub(1) {
+                let run = is_num(&w[k - 1].2)
+                    && is_currency(&w[k].2)
+                    && is_num(&w[k + 1].2)
+                    && w.get(k + 2).is_none_or(|n| !is_currency(&n.2));
+                if !run {
+                    continue;
+                }
+                let mut rows: Vec<i64> = Vec::new();
+                for &(x, y, q) in &syms {
+                    let key = (y / h).round_ties_even() as i64;
+                    if q == u.q
+                        && (y - cy).abs() > 0.5 * h
+                        && (x - w[k].0).abs() <= tol
+                        && !rows.contains(&key)
+                    {
+                        rows.push(key);
+                    }
+                }
+                if !rows.is_empty() {
+                    cuts.push(k);
+                }
+            }
+        }
+        if cuts.len() == 1 {
+            out.push((i, u.clone()));
+            continue;
+        }
+        cuts.push(w.len());
+        for c in cuts.windows(2) {
+            out.push((i, piece(u, w[c[0]..c[1]].to_vec())));
+        }
+    }
+    out
 }
 
 /// An OCR page's units (one per detector box) cut as a PDF run's are: at word gaps over
@@ -1192,6 +1264,36 @@ mod tests {
         assert!(texts.contains(&"7.7 Hybrid Securities"));
         assert!(!texts.contains(&"7.7"));
     }
+    #[test]
+    fn currency_prefix_column_splits_from_the_number_before() {
+        // issue #753: an accounting-format column's "€" sits a thin rule after the count in the
+        // column before; a wide amount closes the gap after it
+        let units = vec![
+            mk_unit(
+                &[
+                    ("502.427", 101.4, 119.2),
+                    ("€", 122.5, 125.3),
+                    ("124.861.427.998,78", 127.4, 171.4),
+                ],
+                269.8,
+                3.7,
+            ),
+            mk_unit(&[("15.860", 104.6, 119.2), ("€", 122.5, 125.3)], 276.7, 3.7),
+            mk_unit(&[("4.766.460.274,45", 135.0, 171.4)], 276.7, 3.7),
+        ];
+        let out = split_ocr(units);
+        let got: Vec<&str> = out.iter().map(|(_, u)| u.text.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "502.427",
+                "€ 124.861.427.998,78",
+                "15.860 €",
+                "4.766.460.274,45"
+            ]
+        );
+    }
+
     #[test]
     fn ocr_box_bridging_two_cells_splits() {
         // issue #757: the detector read a header over two columns, and a date and a year in

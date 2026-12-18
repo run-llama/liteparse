@@ -765,6 +765,31 @@ pub fn is_short_token(text: &str) -> bool {
         && t.chars().any(char::is_alphanumeric)
 }
 
+/// Boxes that echo part of a longer line: inside another box (to 2 px), at most half its width,
+/// and read as text that line's own read already holds. The detector can box one glyph of a line
+/// again ("1" inside "€ 10.083.560.007,71", issue #753), which then reads as a cell of its own.
+pub fn nested_echoes(boxes: &[Quad], texts: &[&str]) -> Vec<bool> {
+    let squash = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let b: Vec<(f32, f32, f32, f32)> = boxes.iter().map(bounds).collect();
+    (0..boxes.len())
+        .map(|k| {
+            let t = squash(texts[k]);
+            let (x0, y0, x1, y1) = b[k];
+            !t.is_empty()
+                && (0..boxes.len()).any(|j| {
+                    let (a0, b0, a1, b1) = b[j];
+                    j != k
+                        && x0 >= a0 - 2.0
+                        && x1 <= a1 + 2.0
+                        && y0 >= b0 - 2.0
+                        && y1 <= b1 + 2.0
+                        && 2.0 * (x1 - x0) <= a1 - a0
+                        && squash(texts[j]).contains(&t)
+                })
+        })
+        .collect()
+}
+
 /// The box a short token in `q` would have as a [`super::det::Faint`] candidate: its own
 /// extent across, padded, and the band of the level line whose middle half holds its centre
 /// (the nearest such line among `boxes`) down. `None` when no line runs level beside it. A
@@ -859,6 +884,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn nested_echo_drops_a_glyph_boxed_twice() {
+        let q = |x0: f32, y0: f32, x1: f32, y1: f32| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let boxes = [
+            q(811.0, 1471.0, 1043.0, 1495.0),
+            q(832.0, 1477.0, 851.0, 1489.0),
+            q(856.0, 1498.0, 1047.0, 1528.0),
+            q(1060.0, 1477.0, 1075.0, 1489.0),
+        ];
+        // the nested "1" echoes its line; a "9" there, or a "1" outside it, is no echo
+        let echo = nested_echoes(
+            &boxes,
+            &["€ 10.083.560.007,71", "1", "2.486.822.055,73", "1"],
+        );
+        assert_eq!(echo, [false, true, false, false]);
+        let echo = nested_echoes(
+            &boxes,
+            &["€ 10.083.560.007,71", "9", "2.486.822.055,73", "1"],
+        );
+        assert_eq!(echo, [false, false, false, false]);
+    }
 
     #[test]
     fn row_box_takes_the_rows_band() {
