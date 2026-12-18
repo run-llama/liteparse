@@ -1594,7 +1594,11 @@ fn extract_page_image_refs(
     page_size: (f32, f32),
     include_data: bool,
 ) -> ExtractedImageRefs {
-    let mut extracted = page.image_objects(IMAGE_MIN_SIZE_PT, f32::INFINITY, include_data);
+    // Measured by what their clips leave visible: a photo cropped by a clip
+    // reports its whole picture's bounds, which can run off the page.
+    let clips = crate::text_clip::image_clips(page);
+    let mut extracted =
+        page.image_objects_clipped(IMAGE_MIN_SIZE_PT, f32::INFINITY, include_data, &clips);
     let page_sized =
         |b: &pdfium::ImageBounds| covers_page(b.width, b.height, page_size.0, page_size.1);
     // The text layer is read only for a page that has such an image.
