@@ -1234,7 +1234,15 @@ impl Grid {
         }
         // a rule-less boundary folds only a continuation line: the row below starts with an empty
         // first column, fills at most half the columns, or fills columns the row above left
-        // empty; two complete records (a table ruled every other row) stay apart, as do header rows
+        // empty; two complete records (a table ruled every other row) stay apart, as do header rows.
+        // Values don't wrap: two rows with numbers in the same two columns are two records, however
+        // the first column reads (a blank date under a dated row whose rule renders too faint to
+        // detect, issue #780)
+        let number_at = |r: usize, q: usize| {
+            self.cells
+                .iter()
+                .any(|c| c.r0 == r && c.r1 == r && c.c0 == q && c.c1 == q && is_number(&c.text))
+        };
         let filled = |r: usize| -> Vec<usize> {
             let mut cols: Vec<usize> = self
                 .cells
@@ -1253,6 +1261,12 @@ impl Grid {
                 }
                 let (a, b) = (filled(r), filled(r + 1));
                 let overlap = b.iter().filter(|q| a.contains(q)).count();
+                let shared_numbers = (0..self.n_cols)
+                    .filter(|&q| number_at(r, q) && number_at(r + 1, q))
+                    .count();
+                if shared_numbers >= 2 {
+                    return false;
+                }
                 !b.contains(&0) || b.len() * 2 <= self.n_cols || overlap <= 1
             })
             .collect();
@@ -1431,7 +1445,15 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
                 f32::NEG_INFINITY
             };
             forced[a * m + b] = f > 0.0;
-            cell_p[a * m + b] = pr(3, a, b).max(f) as f64;
+            // header units side by side on one line are one cell only if they share a column too:
+            // a detector box bridging a tight header gutter, cut back in two, can still score
+            // same_cell ("Data trasmissione" | "Soggetto erogante", issue #780)
+            let side = xov < 0.0 && vgap < -0.5 * hh[a].min(hh[b]);
+            let mut same = pr(3, a, b);
+            if both_hdr && side {
+                same = same.min(pr(2, a, b));
+            }
+            cell_p[a * m + b] = same.max(f) as f64;
         }
     }
     let mut cells = avg_link(&cell_p, m, 0.0);
@@ -2234,6 +2256,50 @@ mod tests {
         assert_eq!(b, ["b first b second", "2"]);
         let mut g = mk();
         g.merge_unruled_rows(&[]);
+        assert_eq!(g.n_rows, 5);
+    }
+
+    #[test]
+    fn merge_unruled_rows_keeps_records_sharing_numbers() {
+        // issue #780: a blank date under a dated row, the rule between them too faint to detect;
+        // the lower row repeats the numbers of the one above, so it is a record, not a wrap
+        let cell = |r: usize, c: usize, t: &str, y: f64| GridCell {
+            r0: r,
+            c0: c,
+            r1: r,
+            c1: c,
+            text: t.into(),
+            bx: [
+                10.0 + 100.0 * c as f64,
+                y,
+                90.0 + 100.0 * c as f64,
+                y + 10.0,
+            ],
+        };
+        let rows = [
+            ("Data", "Anno", "Importo", 0.0),
+            ("02/12/2024", "2024", "€ 1200,00", 20.0),
+            ("03/12/2024", "2024", "€ 1200,00", 40.0),
+            ("", "2024", "€ 3477,60", 60.0),
+            ("", "2024", "€ 6000,00", 80.0),
+        ];
+        let mut g = Grid {
+            cells: rows
+                .iter()
+                .enumerate()
+                .flat_map(|(r, &(a, b, c, y))| {
+                    [cell(r, 0, a, y), cell(r, 1, b, y), cell(r, 2, c, y)]
+                })
+                .collect(),
+            head_rows: vec![0],
+            n_rows: 5,
+            n_cols: 3,
+        };
+        let rules: Vec<[f32; 3]> = [15.0, 35.0, 75.0]
+            .iter()
+            .map(|&y| [y, 10.0, 290.0])
+            .collect();
+        g.merge_unruled_rows(&rules);
         assert_eq!(g.n_rows, 5);
     }
 
