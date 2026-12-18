@@ -996,13 +996,16 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
             0x02 => (u32::from('-'), Some('-')),
             _ => (u, ch),
         };
-        let Some(b) = c.char_box() else { continue };
-        let pb = rotate_page(
-            [b.left - cl, ct - b.top, b.right - cl, ct - b.bottom],
-            rot,
-            w0,
-            h0,
-        );
+        // a char of an /ActualText cluster stands in the cluster's box, as in the text layer
+        let Some(b) = actual_text
+            .cluster_box(i as i32)
+            .map(|r| [r.left, r.top, r.right, r.bottom].map(f64::from))
+            .or_else(|| c.char_box().map(|b| [b.left, b.top, b.right, b.bottom]))
+        else {
+            continue;
+        };
+        let [left, top, right, bottom] = b;
+        let pb = rotate_page([left - cl, ct - top, right - cl, ct - bottom], rot, w0, h0);
         let space = ch.is_some_and(|x| x.is_whitespace());
         if pb[2] <= pb[0] && pb[3] <= pb[1] && !space {
             continue;

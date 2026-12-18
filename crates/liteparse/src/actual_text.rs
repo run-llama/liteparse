@@ -17,10 +17,25 @@
 //!   in their own order.
 //!
 //! Spans with digits or Latin letters, which run left to right inside, are left as they are.
+//!
+//! A span over several text objects whose text carries combining marks is one cluster: a letter
+//! and its vowel marks (or a ligature and its marks), which Chrome / Skia write as a span over two
+//! or three text objects,
+//! the marks' glyphs and the base glyph. PDFium lays the whole text over the first object only,
+//! often a mark drawn above or below the line, so the cluster left its line ("رَّ" over a shadda,
+//! "כָּ" under a qamats) and its chars came back in any order. A cluster's chars read as its
+//! text, in order, each with the box of all the span's objects together: they stand on the line
+//! as one glyph, like a ligature.
+//!
+//! PDFium also orders a line, breaks lines and places word spaces by the boxes it gave those
+//! chars, so a line with clusters comes over in pieces, its words out of order and spaces inside
+//! them. [`ActualTextOrder::line_order`] rebuilds such lines from the corrected boxes: the
+//! pieces of one line are joined, its letters and clusters ordered along the line, and a gap
+//! between words ends a run.
 
 use std::collections::HashMap;
 
-use pdfium::{Font, Page, PageObject, TextPage};
+use pdfium::{Font, Page, PageObject, RectF, TextPage};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -32,6 +47,8 @@ use crate::glyph_names::resolve_glyph_name;
 struct Span {
     reported: Vec<u32>,
     logical: Option<Vec<u32>>,
+    /// For a cluster (text with combining marks), the box of all the span's objects.
+    cluster: Option<RectF>,
 }
 
 /// Reads the right-to-left /ActualText spans of one page in reading order. Built the first time
@@ -40,6 +57,8 @@ struct Span {
 pub(crate) struct ActualTextOrder {
     /// text object id → its span, for objects with right-to-left /ActualText
     spans: Option<HashMap<usize, Span>>,
+    /// char index → its unicode and box, for the chars of clusters
+    clusters: HashMap<i32, (u32, RectF)>,
     /// the run being read: its first index and the unicode of each of its chars
     run: Option<(i32, Vec<u32>)>,
 }
@@ -72,11 +91,19 @@ impl ActualTextOrder {
         {
             return Some(text[(i - start) as usize]);
         }
+        if self.spans.is_none() {
+            let spans = rtl_spans(page);
+            self.clusters = cluster_chars(text_page, &spans);
+            self.spans = Some(spans);
+        }
+        if let Some(&(u, _)) = self.clusters.get(&i) {
+            return Some(u);
+        }
         let object = text_page.char_at_unchecked(i).object_id()?;
-        let span = self
-            .spans
-            .get_or_insert_with(|| rtl_spans(page))
-            .get(&object)?;
+        let span = self.spans.as_ref()?.get(&object)?;
+        if span.cluster.is_some() {
+            return None;
+        }
         let in_span = |j: i32| {
             (0..text_page.char_count()).contains(&j) && {
                 let c = text_page.char_at_unchecked(j);
@@ -95,6 +122,291 @@ impl ActualTextOrder {
         self.run = Some((start, text));
         Some(u)
     }
+}
+
+/// One step of the order [`ActualTextOrder::line_order`] reads a page in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Read char `i`.
+    Char(i32),
+    /// A gap between words: a word space.
+    Space,
+}
+
+/// Word spaces in a rebuilt line, as shares of the line's height. PDFium's own space stays where
+/// the letters around it stand at least `SPACE_KEEP_EM` apart: it placed spaces by the boxes it
+/// gave the clusters, and some fall inside words, between letters that touch. A gap of
+/// `SPACE_ADD_EM` or more is a space wherever PDFium put one or not. (Joined Arabic letters touch
+/// or overlap; at 16pt, Hebrew letters stand 1-3pt apart and words 5-6pt, about half the line.)
+const SPACE_KEEP_EM: f32 = 0.2;
+const SPACE_ADD_EM: f32 = 0.5;
+
+impl ActualTextOrder {
+    /// The order to read the page's chars in when some line holds an /ActualText cluster, None
+    /// otherwise (read the chars as PDFium gives them). Lines without clusters keep PDFium's
+    /// order. A line with clusters, joined with the pieces PDFium split off it (lines that share
+    /// its height on the page), is rebuilt: its letters and clusters (a cluster's chars together,
+    /// in its text's order) ordered right to left, or left to right if most of its letters are,
+    /// with runs in the other direction (digits, Latin) kept as they read; its spaces dropped, and
+    /// a [`Step::Space`] at each gap of a quarter of the line's height or more. PDFium's
+    /// spaces in such a line come from the boxes it gave the clusters and fall inside words.
+    pub(crate) fn line_order(&mut self, page: &Page, text_page: &TextPage) -> Option<Vec<Step>> {
+        if self.spans.is_none() {
+            let spans = rtl_spans(page);
+            self.clusters = cluster_chars(text_page, &spans);
+            self.spans = Some(spans);
+        }
+        if self.clusters.is_empty() {
+            return None;
+        }
+        let n = text_page.char_count();
+        let is_break = |j: i32| {
+            let c = text_page.char_at_unchecked(j);
+            c.is_generated() && matches!(c.unicode(), 0x0D | 0x0A)
+        };
+        // PDFium's lines: (chars, the line-break chars after them)
+        let mut lines: Vec<(Vec<i32>, Vec<i32>)> = vec![(Vec::new(), Vec::new())];
+        for j in 0..n {
+            if is_break(j) {
+                lines.last_mut().unwrap().1.push(j);
+            } else {
+                if !lines.last().unwrap().1.is_empty() {
+                    lines.push((Vec::new(), Vec::new()));
+                }
+                lines.last_mut().unwrap().0.push(j);
+            }
+        }
+        let char_box = |j: i32| -> Option<RectF> {
+            self.cluster_box(j).or_else(|| {
+                text_page.char_at_unchecked(j).char_box().map(|b| RectF {
+                    left: b.left as f32,
+                    top: b.top as f32,
+                    right: b.right as f32,
+                    bottom: b.bottom as f32,
+                })
+            })
+        };
+        let unicode = |j: i32| {
+            self.clusters
+                .get(&j)
+                .map(|&(u, _)| u)
+                .unwrap_or_else(|| text_page.char_at_unchecked(j).unicode())
+        };
+        let is_space = |j: i32| char::from_u32(unicode(j)).is_some_and(char::is_whitespace);
+        // vertical extent of a line's inked chars, y up
+        let band = |chars: &[i32]| -> Option<(f32, f32)> {
+            chars
+                .iter()
+                .filter(|&&j| !is_space(j))
+                .filter_map(|&j| char_box(j))
+                .filter(|b| b.top > b.bottom)
+                .map(|b| (b.bottom, b.top))
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        };
+        let shares_band = |a: (f32, f32), b: (f32, f32)| {
+            let overlap = a.1.min(b.1) - a.0.max(b.0);
+            overlap > 0.5 * (a.1 - a.0).min(b.1 - b.0)
+        };
+        let has_cluster = |chars: &[i32]| chars.iter().any(|j| self.clusters.contains_key(j));
+
+        let mut steps: Vec<Step> = Vec::with_capacity(n as usize);
+        let mut k = 0;
+        while k < lines.len() {
+            // the line and the pieces after it that share its height, if any of them has a cluster
+            let mut end = k + 1;
+            let mut joined_band = band(&lines[k].0);
+            let mut clustered = has_cluster(&lines[k].0);
+            while end < lines.len() {
+                let (Some(a), Some(b)) = (joined_band, band(&lines[end].0)) else {
+                    break;
+                };
+                if !shares_band(a, b) || !(clustered || has_cluster(&lines[end].0)) {
+                    break;
+                }
+                joined_band = Some((a.0.min(b.0), a.1.max(b.1)));
+                clustered |= has_cluster(&lines[end].0);
+                end += 1;
+            }
+            if !clustered {
+                steps.extend(lines[k].0.iter().chain(&lines[k].1).map(|&j| Step::Char(j)));
+                k += 1;
+                continue;
+            }
+            let chars: Vec<i32> = lines[k..end]
+                .iter()
+                .flat_map(|l| l.0.iter().copied())
+                .collect();
+            steps.extend(rebuilt_line(&chars, &char_box, &unicode, &is_space, |j| {
+                self.clusters
+                    .contains_key(&j)
+                    .then(|| text_page.char_at_unchecked(j).object_id())
+                    .flatten()
+            }));
+            // the break after the joined line
+            steps.extend(lines[end - 1].1.iter().map(|&j| Step::Char(j)));
+            k = end;
+        }
+        Some(steps)
+    }
+}
+
+/// The steps for one rebuilt line (see [`ActualTextOrder::line_order`]). `cluster_of` names the
+/// cluster a char belongs to.
+fn rebuilt_line(
+    chars: &[i32],
+    char_box: &dyn Fn(i32) -> Option<RectF>,
+    unicode: &dyn Fn(i32) -> u32,
+    is_space: &dyn Fn(i32) -> bool,
+    cluster_of: impl Fn(i32) -> Option<usize>,
+) -> Vec<Step> {
+    // units: a cluster's chars in the order they came, or one char
+    let mut units: Vec<(Vec<i32>, RectF)> = Vec::new();
+    let mut unit_of_cluster: HashMap<usize, usize> = HashMap::new();
+    // where PDFium put its spaces along the line
+    let mut spaces: Vec<f32> = Vec::new();
+    for &j in chars {
+        if is_space(j) {
+            if let Some(b) = char_box(j) {
+                spaces.push((b.left + b.right) / 2.0);
+            }
+            continue;
+        }
+        let Some(b) = char_box(j) else { continue };
+        match cluster_of(j) {
+            Some(c) => match unit_of_cluster.get(&c) {
+                Some(&u) => units[u].0.push(j),
+                None => {
+                    unit_of_cluster.insert(c, units.len());
+                    units.push((vec![j], b));
+                }
+            },
+            None => units.push((vec![j], b)),
+        }
+    }
+    let letter = |u: &(Vec<i32>, RectF)| -> Option<char> {
+        u.0.iter()
+            .filter_map(|&j| char::from_u32(unicode(j)))
+            .find(|c| c.is_alphabetic())
+    };
+    let rtl_letters = units
+        .iter()
+        .filter(|u| letter(u).is_some_and(is_rtl_char))
+        .count();
+    let ltr_letters = units
+        .iter()
+        .filter(|u| letter(u).is_some_and(|c| !is_rtl_char(c)))
+        .count();
+    let rtl = rtl_letters >= ltr_letters;
+    let cx = |b: &RectF| (b.left + b.right) / 2.0;
+    if rtl {
+        units.sort_by(|a, b| cx(&b.1).total_cmp(&cx(&a.1)));
+    } else {
+        units.sort_by(|a, b| cx(&a.1).total_cmp(&cx(&b.1)));
+    }
+    // runs that read the other way: digits (with the punctuation between them) and Latin in a
+    // right-to-left line, right-to-left letters in a left-to-right one
+    let other_way = |u: &(Vec<i32>, RectF)| -> Option<bool> {
+        let c =
+            u.0.iter()
+                .filter_map(|&j| char::from_u32(unicode(j)))
+                .next()?;
+        if c.is_numeric() || (c.is_alphabetic() && !is_rtl_char(c)) {
+            Some(rtl)
+        } else if is_rtl_char(c) && c.is_alphabetic() {
+            Some(!rtl)
+        } else {
+            None // punctuation: joins a run only between two of its members
+        }
+    };
+    let ways: Vec<Option<bool>> = units.iter().map(other_way).collect();
+    let mut a = 0;
+    while a < units.len() {
+        if ways[a] != Some(true) {
+            a += 1;
+            continue;
+        }
+        let mut b = a + 1;
+        while b < units.len() {
+            match ways[b] {
+                Some(true) => b += 1,
+                None if ways[b + 1..].iter().find(|w| w.is_some()) == Some(&Some(true)) => b += 1,
+                _ => break,
+            }
+        }
+        // trailing punctuation is not part of the run
+        while b > a + 1 && ways[b - 1].is_none() {
+            b -= 1;
+        }
+        units[a..b].reverse();
+        a = b;
+    }
+    let mut heights: Vec<f32> = units.iter().map(|u| u.1.top - u.1.bottom).collect();
+    heights.sort_by(f32::total_cmp);
+    let em = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+    let mut steps = Vec::new();
+    for (k, (chars, b)) in units.iter().enumerate() {
+        if k > 0 {
+            let p = &units[k - 1].1;
+            // the room between this unit and the one before, whichever side it is on
+            let gap = (p.left - b.right).max(b.left - p.right);
+            let (from, to) = (p.right.min(b.right), p.left.max(b.left));
+            let pdfium_space = spaces.iter().any(|&x| x >= from - 0.5 && x <= to + 0.5);
+            if gap >= SPACE_ADD_EM * em || (pdfium_space && gap >= SPACE_KEEP_EM * em) {
+                steps.push(Step::Space);
+            }
+        }
+        steps.extend(chars.iter().map(|&j| Step::Char(j)));
+    }
+    steps
+}
+
+impl ActualTextOrder {
+    /// The box char `i` stands in when it belongs to a cluster ([`Span::cluster`]): all of the
+    /// cluster's objects, in page space (y up). Read after [`Self::unicode`] for the same char.
+    pub(crate) fn cluster_box(&self, i: i32) -> Option<RectF> {
+        if self.clusters.is_empty() {
+            return None;
+        }
+        self.clusters.get(&i).map(|&(_, b)| b)
+    }
+}
+
+/// The chars of each cluster on the page, with the unicode they read as (the span's text, in
+/// the order PDFium hands its chars over) and the cluster's box. A cluster whose chars are not
+/// all found is left out.
+fn cluster_chars(text_page: &TextPage, spans: &HashMap<usize, Span>) -> HashMap<i32, (u32, RectF)> {
+    let mut out = HashMap::new();
+    if !spans.values().any(|s| s.cluster.is_some()) {
+        return out;
+    }
+    let mut by_object: HashMap<usize, Vec<i32>> = HashMap::new();
+    for j in 0..text_page.char_count() {
+        let c = text_page.char_at_unchecked(j);
+        if c.char_code() != 0 || c.is_generated() {
+            continue;
+        }
+        if let Some(object) = c.object_id()
+            && spans.get(&object).is_some_and(|s| s.cluster.is_some())
+        {
+            by_object.entry(object).or_default().push(j);
+        }
+    }
+    for (object, chars) in by_object {
+        let span = &spans[&object];
+        let (Some(bx), reading) = (
+            span.cluster,
+            span.logical.as_ref().unwrap_or(&span.reported),
+        ) else {
+            continue;
+        };
+        if chars.len() != reading.len() {
+            continue;
+        }
+        for (&j, &u) in chars.iter().zip(reading) {
+            out.insert(j, (u, bx));
+        }
+    }
+    out
 }
 
 /// The unicode of each char of the run `start..end` (see [`ActualTextOrder::unicode`]); None
@@ -129,15 +441,58 @@ fn run_text(text_page: &TextPage, start: i32, end: i32, span: &Span) -> Option<V
 fn rtl_spans(page: &Page) -> HashMap<usize, Span> {
     let mut fonts: HashMap<usize, FontText> = HashMap::new();
     let mut spans = HashMap::new();
-    for path in page.object_paths().into_values() {
-        let Some(object) = page.object_at(&path) else {
+    let mut paths: Vec<Vec<usize>> = page.object_paths().into_values().collect();
+    paths.sort();
+    // consecutive objects of one marked-content span: the same /ActualText on siblings
+    let mut groups: Vec<Vec<(PageObject<'_, '_>, String, usize)>> = Vec::new();
+    let mut prev: Option<&Vec<usize>> = None;
+    for path in &paths {
+        let Some(object) = page.object_at(path) else {
             continue;
         };
-        if let Some(span) = rtl_span(&object, &mut fonts) {
-            spans.insert(object.id(), span);
+        let Some(text) = object.actual_text() else {
+            prev = None;
+            continue;
+        };
+        let follows = prev.is_some_and(|p| {
+            p.len() == path.len()
+                && p[..p.len() - 1] == path[..path.len() - 1]
+                && p[p.len() - 1] + 1 == path[path.len() - 1]
+        });
+        match groups.last_mut() {
+            Some(g) if follows && g[0].1 == text => g.push((object, text, path.len())),
+            _ => groups.push(vec![(object, text, path.len())]),
+        }
+        prev = Some(path);
+    }
+    for group in groups {
+        // (the bounds of a Form XObject's objects lack the form's matrix)
+        let top_level = group[0].2 == 1;
+        // only a span over several objects: in one object PDFium lays the text over the glyphs
+        // it covers (see `run_text`)
+        let cluster = (top_level && group.len() >= 2 && group[0].1.chars().any(is_combining_mark))
+            .then(|| union_bounds(group.iter().map(|(o, _, _)| o)))
+            .flatten();
+        for (object, _, _) in &group {
+            if let Some(mut span) = rtl_span(object, &mut fonts) {
+                span.cluster = cluster;
+                spans.insert(object.id(), span);
+            }
         }
     }
     spans
+}
+
+/// The box around the objects' bounds, y up.
+fn union_bounds<'a, 'p: 'a, 'l: 'a>(
+    objects: impl Iterator<Item = &'a PageObject<'p, 'l>>,
+) -> Option<RectF> {
+    objects.filter_map(|o| o.bounds()).reduce(|a, b| RectF {
+        left: a.left.min(b.left),
+        top: a.top.max(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.min(b.bottom),
+    })
 }
 
 fn rtl_span(object: &PageObject<'_, '_>, fonts: &mut HashMap<usize, FontText>) -> Option<Span> {
@@ -166,6 +521,7 @@ fn rtl_span(object: &PageObject<'_, '_>, fonts: &mut HashMap<usize, FontText>) -
     Some(Span {
         reported: reported.iter().map(|&c| c as u32).collect(),
         logical: logical.map(|l| l.iter().map(|&c| c as u32).collect()),
+        cluster: None,
     })
 }
 
