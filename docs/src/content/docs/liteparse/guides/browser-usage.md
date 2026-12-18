@@ -40,6 +40,7 @@ console.log(result.pages[0]);
 - **Built-in OCR with OCRia-nano-1.5**: LiteParse's own models, including LayoutNet for tables and layout (see below)
 - **Custom OCR** via the `ocrEngine` callback interface (see below)
 - **Text, JSON, and markdown output formats**
+- **PDF bookmarks** on `result.outline`: one entry per resolved bookmark, in document order, with a 1-based `level`, a `title`, a zero-based `pageIndex`, and an optional `yPdf`. It covers the whole document even when selecting pages or parsing in batches, and is empty when the PDF has no bookmarks
 - **Document complexity** via `parser.isComplex(bytes)` — see the [complexity guide](/liteparse/guides/complexity/)
 - **The extraction options** — annotations, form fields, structure trees, vector graphics, and the rest. See [Extraction options](/liteparse/guides/extraction/)
 
