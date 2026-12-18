@@ -372,6 +372,7 @@ export interface JsVectorLine {
 export interface JsVectorGraphics {
   shapes: Array<JsVectorShape>
   lines: Array<JsVectorLine>
+  figures: Array<JsRect>
 }
 export interface JsDocumentAnnotation {
   subtype: string

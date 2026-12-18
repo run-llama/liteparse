@@ -519,9 +519,11 @@ mod tests {
                 has_curve: true,
             }],
             lines: vec![],
+            figures: vec![],
         });
         let enabled_json = format_json(&[with_vectors]).unwrap();
         assert!(enabled_json.contains("\"vector_graphics\""));
+        assert!(!enabled_json.contains("\"figures\""));
         assert!(enabled_json.contains("\"has_curve\": true"));
         assert!(enabled_json.contains("\"stroke_color\": \"ff000000\""));
     }
