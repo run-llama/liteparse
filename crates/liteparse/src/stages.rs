@@ -1431,7 +1431,10 @@ mod tests {
         let out = layout_blocks(&page, &blocks);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].kind, "figure");
-        assert!(out.iter().all(|b| b.target.is_none() && b.caption.is_none()));
+        assert!(
+            out.iter()
+                .all(|b| b.target.is_none() && b.caption.is_none())
+        );
     }
 
     #[test]
