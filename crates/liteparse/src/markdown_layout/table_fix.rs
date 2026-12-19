@@ -417,6 +417,15 @@ fn has_digit(t: &str) -> bool {
     t.chars().any(|ch| ch.is_ascii_digit())
 }
 
+/// The dash an accounting format prints for zero, alone or with the next cell's symbol glued on
+/// (`- €`): a value as much as a number is (issue #753).
+fn zero_dash(t: &str) -> bool {
+    let mut w = t.split_whitespace();
+    matches!(w.next(), Some("-" | "–" | "—"))
+        && w.next().is_none_or(|s| CURRENCY.contains(&s))
+        && w.next().is_none()
+}
+
 /// A run of 4+ leader characters (dots / underscores / middle dots), spaces allowed between.
 fn strip_leader_runs(t: &str) -> String {
     let chars: Vec<char> = t.chars().collect();
@@ -465,7 +474,7 @@ fn move_currency(d: &mut Dense) -> Vec<usize> {
             let (Some(a), Some(b)) = (single(d, r, c), single(d, r, c + 1)) else {
                 continue;
             };
-            if !starts_numeric(&d.cells[b].text) {
+            if !starts_numeric(&d.cells[b].text) && !zero_dash(&d.cells[b].text) {
                 continue;
             }
             let ta = d.cells[a].text.trim().to_string();
@@ -482,7 +491,10 @@ fn move_currency(d: &mut Dense) -> Vec<usize> {
             // a value with the next column's symbol glued to its end
             if let Some((head, sym)) = ta.rsplit_once(' ')
                 && CURRENCY.contains(&sym)
-                && has_digit(head)
+                && (has_digit(head)
+                    || zero_dash(
+                        head.trim_start_matches(|ch: char| !matches!(ch, '-' | '–' | '—')),
+                    ))
             {
                 d.cells[a].text = head.trim_end().to_string();
                 d.cells[b].text = format!("{sym} {}", d.cells[b].text.trim());
@@ -791,6 +803,60 @@ fn span_group_headers(d: &mut Dense) {
             d.cells[k].cs = end - c + 1;
             c = end + 1;
         }
+        span_group_headers_left(d, h);
+    }
+}
+
+/// The mirror case: a group header placed over its last sub-columns, empty slots before it that
+/// the next header row fills ("A/9 aperti al pubblico" over two of its three columns, issue
+/// #753), reaches back over them when that centres it over the group better.
+fn span_group_headers_left(d: &mut Dense, h: usize) {
+    let centre = |b: &Rect| b.x + b.width / 2.0;
+    for k in 0..d.cells.len() {
+        let (c0, c1) = (d.cells[k].c0, d.cells[k].c0 + d.cells[k].cs - 1);
+        if d.cells[k].r0 != h || d.cells[k].rs != 1 || d.cells[k].text.trim().is_empty() {
+            continue;
+        }
+        let Some(hb) = d.cells[k].bbox.clone() else {
+            continue;
+        };
+        let group = |s: usize| -> Option<Rect> {
+            (s..=c1)
+                .map(|cc| at(d, h + 1, cc).and_then(|j| d.cells[j].bbox.clone()))
+                .collect::<Option<Vec<Rect>>>()
+                .and_then(|v| v.into_iter().reduce(union))
+        };
+        let Some(now) = group(c0) else { continue };
+        let mut best = (c0, (centre(&hb) - centre(&now)).abs());
+        let mut s = c0;
+        while s > 0
+            && single(d, h, s - 1).is_some_and(|j| d.cells[j].text.trim().is_empty())
+            && at(d, h + 1, s - 1).is_some_and(|j| !d.cells[j].text.trim().is_empty())
+        {
+            s -= 1;
+            if let Some(g) = group(s) {
+                let dist = (centre(&hb) - centre(&g)).abs();
+                if dist < best.1 {
+                    best = (s, dist);
+                }
+            }
+        }
+        if best.0 < c0 {
+            let s = best.0;
+            d.cells[k].c0 = s;
+            d.cells[k].cs = c1 - s + 1;
+            // the emptied slots it now covers
+            let cover: Vec<usize> = (0..d.cells.len())
+                .filter(|&j| {
+                    j != k && d.cells[j].r0 == h && d.cells[j].rs == 1 && d.cells[j].cs == 1
+                })
+                .filter(|&j| (s..c0).contains(&d.cells[j].c0))
+                .collect();
+            for j in cover.into_iter().rev() {
+                d.cells.remove(j);
+            }
+            return span_group_headers_left(d, h);
+        }
     }
 }
 
@@ -1043,6 +1109,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn currency_moves_onto_accounting_zero_dashes() {
+        // issue #753: "€ -" cells (Excel's accounting zero) read as "€ | - € | -"
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![sc("Dato"), sc(""), sc("Totale"), sc("Importi")],
+                vec![
+                    sc("Dato Nazionale"),
+                    sc(""),
+                    sc("€ 1.056.066,97"),
+                    sc("€ 1.056.066,97"),
+                ],
+                vec![sc("Abruzzo"), sc("€"), sc("- €"), sc("-")],
+            ],
+            header_rows: 1,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(
+            texts(&rows),
+            vec![
+                vec!["Dato", "Totale", "Importi"],
+                vec!["Dato Nazionale", "€ 1.056.066,97", "€ 1.056.066,97"],
+                vec!["Abruzzo", "€ -", "€ -"]
+            ]
+        );
+    }
+
     /// A cell read from the text items `items`.
     fn sci(t: &str, items: &[usize]) -> SpanCell {
         SpanCell {
@@ -1239,5 +1335,56 @@ mod tests {
         };
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[0][1].colspan, 2);
+    }
+
+    #[test]
+    fn group_header_reaches_back_over_its_first_column() {
+        // issue #753: "A/9 aperti al pubblico" placed over the last two of its three columns
+        let r = |x: f32, w: f32| {
+            Some(Rect {
+                x,
+                y: 0.0,
+                width: w,
+                height: 10.0,
+            })
+        };
+        let cell = |t: &str, b: Option<Rect>, cs: u16| SpanCell {
+            text: t.into(),
+            colspan: cs,
+            rowspan: 1,
+            bbox: b,
+            text_item_indices: Vec::new(),
+        };
+        let mut b = Block::MergedTable {
+            rows: vec![
+                vec![
+                    cell("", None, 1),
+                    cell("", None, 1),
+                    cell("A/9 aperti al pubblico", r(738.4, 49.7), 2),
+                ],
+                vec![
+                    cell("Dato", r(0.0, 50.0), 1),
+                    cell("Numero", r(694.9, 31.4), 1),
+                    cell("Totale", r(730.6, 47.8), 1),
+                    cell("Importi", r(783.3, 47.7), 1),
+                ],
+                vec![
+                    cell("Calabria", None, 1),
+                    cell("1", None, 1),
+                    cell("€ 516.784,76", None, 1),
+                    cell("€ 516.784,76", None, 1),
+                ],
+            ],
+            header_rows: 2,
+        };
+        fix_block(&mut b);
+        let Block::MergedTable { rows, .. } = b else {
+            panic!()
+        };
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(
+            (rows[0][1].text.as_str(), rows[0][1].colspan),
+            ("A/9 aperti al pubblico", 3)
+        );
     }
 }
