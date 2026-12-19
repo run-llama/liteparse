@@ -45,6 +45,23 @@ const png = new Uint8Array(await (await fetch("/scan.png")).arrayBuffer());
 const result = await parser.parse(png);
 ```
 
+## PDF bookmarks
+
+PDF bookmarks are available as a document-level outline on every parse result:
+
+```ts
+const result = await parser.parse(bytes);
+for (const entry of result.outline) {
+  console.log("  ".repeat(entry.level - 1), entry.title, "page", entry.pageIndex + 1);
+}
+```
+
+Entries follow bookmark order. `level` starts at 1, `pageIndex` starts at 0,
+and `yPdf` is an optional PDF-space Y coordinate measured from the bottom of
+the page. The list is empty when there are no resolved bookmark destinations.
+It describes the whole document, even when selecting pages or parsing in
+batches; unresolved destinations are omitted.
+
 ## Document complexity
 
 Before committing to a full parse, check whether a document needs OCR or heavier
