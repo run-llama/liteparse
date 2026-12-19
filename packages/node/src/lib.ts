@@ -376,8 +376,13 @@ export interface LayoutBlock {
     | "merged_table"
     | "grid_fallback"
     | "rule"
+    | "caption"
     | "figure";
-  /** Rendered text for `heading`, `paragraph`, and `list_item`. */
+  /** Zero-based index of the linked table or figure in this page's blocks. */
+  target?: number;
+  /** Zero-based index of the linked caption in this page's blocks. */
+  caption?: number;
+  /** Rendered text for `heading`, `paragraph`, `caption`, and `list_item`. */
   text?: string;
   /** Heading level (1-6), or list nesting depth for `list_item`. */
   level?: number;

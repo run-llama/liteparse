@@ -27,6 +27,32 @@ function runCliJson(args) {
   return JSON.parse(stdout);
 }
 
+test("CLI JSON preserves caption and table links at index zero", async () => {
+  // The CLI bundles this module without a standalone dist entry.
+  const { default: ts } = await import("typescript");
+  const source = readFileSync(join(packageDir, "src", "cli-json.ts"), "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const { parseResultToCliJson } = await import(
+    `data:text/javascript,${encodeURIComponent(outputText)}`
+  );
+
+  for (const target of [0, 1]) {
+    const caption = 1 - target;
+    const blocks = [];
+    blocks[target] = { kind: "table", caption, textItemIndices: [] };
+    blocks[caption] = { kind: "caption", target, textItemIndices: [] };
+    const json = parseResultToCliJson({
+      outline: [],
+      images: [],
+      pages: [{ textItems: [], blocks }],
+    });
+    assert.equal(json.pages[0].blocks[caption].target, target);
+    assert.equal(json.pages[0].blocks[target].caption, caption);
+  }
+});
+
 test("parse --format json omits blocks unless --extract-blocks is set", () => {
   const json = runCliJson([
     "parse",

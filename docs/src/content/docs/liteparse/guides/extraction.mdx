@@ -283,10 +283,12 @@ Only the fields that apply to a block's `kind` are present:
 
 | Field | Kinds | Meaning |
 |-------|-------|---------|
-| `kind` | all | `heading`, `paragraph`, `list_item`, `code`, `table`, `merged_table`, `grid_fallback`, `rule`, `figure` |
+| `kind` | all | `heading`, `paragraph`, `list_item`, `code`, `table`, `merged_table`, `grid_fallback`, `rule`, `figure`, `caption` |
 | `bbox` | all | Region occupied, in the same coordinate space as `text_items` |
 | `text_item_indices` | all | Indices into `text_items` of the items the block was read from, sorted. Empty for `figure` and for a `rule` drawn as a stroke |
-| `text` | `heading`, `paragraph`, `list_item` | Rendered text |
+| `text` | `heading`, `paragraph`, `list_item`, `caption` | Rendered text |
+| `target` | `caption` | Index of the linked table or figure in this page's `blocks` |
+| `caption` | `table`, `merged_table`, `figure` | Index of the linked caption in this page's `blocks` |
 | `level` | `heading`, `list_item` | Heading level 1–6, or list nesting depth |
 | `bold`, `italic` | `paragraph`, `list_item` | Set when the whole block is emphasized |
 | `ordered`, `marker` | `list_item` | Whether the list is ordered, and the marker as it appeared (`138.`, `iii)`, `•`) |
@@ -296,6 +298,12 @@ Only the fields that apply to a block's `kind` are present:
 | `id`, `format` | `figure` | Matches the `img_{id}.{format}` target in Markdown output |
 
 `bbox` is the union of every source line that fed the block, so a wrapped heading or multi-line paragraph reports the whole band it occupies — not just its first line.
+
+### Captions
+
+LayoutNet can identify a standalone `caption` in any language. LiteParse looks above and below it for a nearby table or figure that overlaps it horizontally. A prefix such as “Table” or “Fig.” helps choose between candidates. Text already inside a table cell or classified as a heading stays there.
+
+Links are one-to-one and use zero-based indices into the same page's `blocks` array. For example, if `blocks[0].target` is `1`, then `blocks[1].caption` is `0`. Check for a missing value explicitly because zero is a valid index. When there is no clear match, the caption still appears and JSON omits the link fields. Python uses `None` for missing links.
 
 ### Tables
 

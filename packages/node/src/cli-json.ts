@@ -240,6 +240,8 @@ function layoutCellToCliJson(cell: LayoutCell) {
 function layoutBlockToCliJson(block: LayoutBlock) {
   return {
     kind: block.kind,
+    ...(block.target !== undefined ? { target: block.target } : {}),
+    ...(block.caption !== undefined ? { caption: block.caption } : {}),
     ...(block.text !== undefined ? { text: block.text } : {}),
     ...(block.level !== undefined ? { level: block.level } : {}),
     ...(block.bold ? { bold: true } : {}),

@@ -81,14 +81,19 @@ fn unique(indices: &[usize]) -> Vec<usize> {
 /// A classified block plus where it sits on the page.
 ///
 /// `kind` discriminates the block; see each field for which kinds populate it.
-/// Blocks appear in reading order, matching the order the markdown renderer
-/// emits them, so the Nth block here is the Nth block of that page's markdown.
+/// Blocks appear in reading order. Model text blocks can differ from Markdown groupings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`, `caption`.
     pub kind: String,
-    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
+    /// Zero-based index of the linked table or figure in this page's blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
+    /// Zero-based index of the linked caption in this page's blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<usize>,
+    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`, `caption`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text in
     /// `lines`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -151,6 +156,8 @@ impl LayoutBlock {
     fn of(kind: &'static str, bbox: Option<Rect>) -> Self {
         LayoutBlock {
             kind: kind.to_string(),
+            target: None,
+            caption: None,
             text: None,
             level: None,
             bold: false,
@@ -271,7 +278,7 @@ impl From<&PositionedBlock> for LayoutBlock {
 /// The page's layout blocks with a joint model's blocks in place of the
 /// heuristic text blocks: heuristic figures and tables stay (their rows / ids come from those
 /// paths), every model block whose centre falls in a kept table is dropped, and the rest are
-/// emitted by class (heading / title, page header / footer, list item, code, else paragraph,
+/// emitted by class (heading / title, page header / footer, list item, code, caption, else paragraph,
 /// which also takes a table block no kept table covers; figure text is left to the figures).
 /// Text the model blocks leave unclaimed links to the kept table or figure holding it, else
 /// keeps its heuristic block, so every item the Markdown renders is in some block.
@@ -311,6 +318,7 @@ pub(crate) fn with_model_blocks(
                 "Heading" => ("heading", Some(2)),
                 "PageHeader" => ("page_header", None),
                 "PageFooter" => ("page_footer", None),
+                "Caption" => ("caption", None),
                 "List" => ("list_item", None),
                 "Code" => ("code", None),
                 // figure text (chart labels, a diagram's words) is the figure's: it links to the
@@ -435,6 +443,73 @@ pub(crate) fn with_model_blocks(
     let order = xy_cut_order(&out, page.page_width * page.page_height);
     let mut slots: Vec<Option<LayoutBlock>> = out.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// Link only standalone model captions, once the page is in reading order.
+pub(crate) fn link_captions(blocks: &mut [LayoutBlock]) {
+    fn valid_box(block: &LayoutBlock) -> Option<&Rect> {
+        block.bbox.as_ref().filter(|r| {
+            r.width > 0.0
+                && r.height > 0.0
+                && (r.x + r.width).is_finite()
+                && (r.y + r.height).is_finite()
+        })
+    }
+
+    let mut proposals = Vec::new();
+    for (i, caption) in blocks.iter().enumerate() {
+        if caption.kind != "caption" {
+            continue;
+        }
+        let Some(c) = valid_box(caption) else {
+            continue;
+        };
+        let prefix = caption
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .trim_start()
+            .split(|ch: char| !ch.is_alphabetic())
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mut candidates = Vec::new();
+        for (j, target) in blocks.iter().enumerate() {
+            let mismatch = match target.kind.as_str() {
+                "figure" => prefix == "table",
+                "table" | "merged_table" => matches!(prefix.as_str(), "fig" | "figure"),
+                _ => continue,
+            };
+            let Some(t) = valid_box(target) else {
+                continue;
+            };
+            // Require at least half the narrower box in the same column and a gap
+            // of at most two caption heights, capped for multi-line captions.
+            let overlap = (c.x + c.width).min(t.x + t.width) - c.x.max(t.x);
+            let alignment = overlap / c.width.min(t.width);
+            let gap = (c.y - (t.y + t.height)).max(t.y - (c.y + c.height));
+            if alignment >= 0.5 && (0.0..=(2.0 * c.height).min(36.0)).contains(&gap) {
+                candidates.push(((mismatch, gap, -alignment), j));
+            }
+        }
+        // A caption with equally plausible targets stays unlinked. Never redirect
+        // a losing caption to a more distant object when its first choice is taken.
+        candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let Some(&(score, j)) = candidates.first() else {
+            continue;
+        };
+        if candidates.get(1).is_none_or(|next| next.0 != score) {
+            proposals.push((score, i, j));
+        }
+    }
+    // Prefer the closest, best aligned caption, breaking ties in reading order.
+    proposals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    for (_, i, j) in proposals {
+        if blocks[j].caption.is_none() {
+            blocks[i].target = Some(j);
+            blocks[j].caption = Some(i);
+        }
+    }
 }
 
 /// The text of `items[idxs]` as lines, top to bottom, each line's items in reading order (left
@@ -1185,6 +1260,71 @@ mod tests {
                     prec: Vec::new(),
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn standalone_caption_keeps_its_items_and_model_box() {
+        let bbox = rect(40.0, 40.0, 120.0, 14.0);
+        let page = model_page(
+            &[("Résultats", rect(42.0, 42.0, 80.0, 10.0))],
+            &[("Caption", bbox.clone(), "raw")],
+        );
+        let out = crate::stages::layout_blocks(&page, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "caption");
+        assert_eq!(out[0].text.as_deref(), Some("Résultats"));
+        assert_eq!(out[0].bbox, Some(bbox.clone()));
+        assert_eq!(out[0].text_item_indices, vec![0]);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert!(json.get("target").is_none() && json.get("caption").is_none());
+
+        // Text inside a retained table stays with that table.
+        let table = LayoutBlock {
+            text_item_indices: vec![0],
+            ..LayoutBlock::of("table", Some(bbox))
+        };
+        let out = with_model_blocks(&page, vec![table]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "table");
+        assert_eq!(out[0].text_item_indices, vec![0]);
+    }
+
+    #[test]
+    fn captions_choose_only_aligned_nearby_targets() {
+        let at = |kind, x, y| LayoutBlock::of(kind, Some(rect(x, y, 100.0, 10.0)));
+        let mut blocks = vec![
+            at("caption", 10.0, 20.0),
+            at("caption", 120.0, 35.0),
+            at("table", 120.0, 50.0),
+            at("table", 10.0, 50.0),
+            at("caption", 10.0, 35.0),
+            LayoutBlock::of("caption", None),
+            LayoutBlock::of("figure", None),
+            at("caption", 10.0, 200.0),
+            at("grid_fallback", 10.0, 215.0),
+        ];
+        link_captions(&mut blocks);
+        assert_eq!(blocks[2].caption, Some(1));
+        assert_eq!(blocks[1].target, Some(2));
+        assert_eq!(blocks[3].caption, Some(4));
+        assert_eq!(blocks[4].target, Some(3));
+        for i in [0, 5, 6, 7, 8] {
+            assert!(blocks[i].target.is_none() && blocks[i].caption.is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_prefix_resolves_ambiguous_geometry() {
+        for (text, expected) in [("Results", None), ("Fig. 1", Some(0)), ("TABLE 1", Some(2))] {
+            let mut blocks = [
+                LayoutBlock::of("figure", Some(rect(0.0, 0.0, 100.0, 50.0))),
+                LayoutBlock::of("caption", Some(rect(0.0, 55.0, 100.0, 10.0))),
+                LayoutBlock::of("merged_table", Some(rect(0.0, 70.0, 100.0, 50.0))),
+            ];
+            blocks[1].text = Some(text.into());
+            link_captions(&mut blocks);
+            assert_eq!(blocks[1].target, expected);
         }
     }
 
