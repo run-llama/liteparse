@@ -797,7 +797,9 @@ pub fn layout_blocks(page: &ParsedPage, blocks: &[PositionedBlock]) -> Vec<Layou
     let mut out = if page.model_blocks.is_empty() {
         heuristic
     } else {
-        crate::layout::with_model_blocks(page, heuristic)
+        let mut blocks = crate::layout::with_model_blocks(page, heuristic);
+        crate::layout::link_captions(&mut blocks);
+        blocks
     };
     // The blocks read the same words as the markdown: a model block's text and a wrapped
     // table cell keep a line-end hyphen as a SOFT HYPHEN plus a space (`meth\u{AD} ods`),
@@ -1343,6 +1345,96 @@ mod tests {
         let rows = out[0].rows.as_ref().unwrap();
         assert!(rows[0][0].text_item_indices.is_empty());
         assert_eq!(rows[1][1].text_item_indices, vec![1]);
+    }
+
+    #[test]
+    fn caption_indices_follow_final_page_order() {
+        let bbox = |y, height| Rect {
+            x: 50.0,
+            y,
+            width: 150.0,
+            height,
+        };
+        let mut page = page_with(1, vec![]);
+        for (class, text, y) in [
+            ("Caption", "Figure 1", 460.0),
+            ("Text", "Table 3", 375.0),
+            ("Caption", "Table 2", 180.0),
+            ("Heading", "Table 1", 160.0),
+            ("Caption", "Données", 30.0),
+        ] {
+            page.model_blocks.push(crate::table_model::ModelBlock {
+                bbox: bbox(y, 10.0),
+                class: crate::table_model::BLOCK_CLASSES
+                    .iter()
+                    .position(|c| *c == class)
+                    .unwrap(),
+                text: text.into(),
+                prec: Vec::new(),
+            });
+            page.text_items.push(TextItem {
+                text: text.into(),
+                x: 50.0,
+                y,
+                width: 120.0,
+                height: 10.0,
+                ..TextItem::default()
+            });
+        }
+        let blocks = [
+            PositionedBlock::new(
+                Block::Figure {
+                    id: "1".into(),
+                    format: "png".into(),
+                },
+                Some(bbox(400.0, 50.0)),
+            ),
+            PositionedBlock::new(
+                Block::Table {
+                    header: None,
+                    rows: vec![],
+                },
+                Some(bbox(200.0, 50.0)),
+            ),
+            PositionedBlock::new(
+                Block::MergedTable {
+                    rows: vec![],
+                    header_rows: 0,
+                },
+                Some(bbox(50.0, 50.0)),
+            ),
+        ];
+        let out = layout_blocks(&page, &blocks);
+        assert_eq!(out.len(), 8);
+        assert_eq!(out[2].kind, "heading");
+        assert_eq!(out[5].kind, "paragraph");
+        for (i, j, kind) in [(0, 1, "merged_table"), (3, 4, "table"), (7, 6, "figure")] {
+            assert_eq!(out[i].kind, "caption");
+            assert_eq!(out[i].target, Some(j));
+            assert_eq!(out[j].kind, kind);
+            assert_eq!(out[j].caption, Some(i));
+        }
+        for (i, block) in out.iter().enumerate() {
+            if let Some(j) = block.target {
+                assert_eq!(out[j].caption, Some(i));
+            }
+            if let Some(j) = block.caption {
+                assert_eq!(out[j].target, Some(i));
+            }
+        }
+        let json = serde_json::to_value(out).unwrap();
+        assert_eq!(json[1]["caption"], 0);
+        assert_eq!(json[0]["target"], 1);
+        assert!(json[2].get("target").is_none());
+
+        page.model_blocks.clear();
+        let out = layout_blocks(&page, &blocks);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].kind, "figure");
+        assert!(
+            out.iter()
+                .all(|b| b.target.is_none() && b.caption.is_none())
+        );
     }
 
     #[test]
