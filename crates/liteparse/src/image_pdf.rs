@@ -3,7 +3,8 @@
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use image::{GenericImageView, ImageFormat};
+use image::metadata::Orientation;
+use image::{GenericImageView, ImageDecoder, ImageFormat, ImageReader};
 use resvg::tiny_skia::Pixmap;
 use resvg::usvg::{Options, Tree};
 use std::io::{self, Write};
@@ -265,6 +266,32 @@ fn rasterize_svg(data: &[u8]) -> Result<(Vec<u8>, u32, u32), LiteParseError> {
     Ok((rgba, width, height))
 }
 
+/// The EXIF orientation of an image: how a viewer turns the stored pixels to show it upright.
+/// Phones store most photos sideways and set this. `NoTransforms` when there is none to read.
+fn read_orientation(data: &[u8]) -> Orientation {
+    ImageReader::new(io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_decoder().ok())
+        .and_then(|mut decoder| decoder.orientation().ok())
+        .unwrap_or(Orientation::NoTransforms)
+}
+
+/// The `cm` matrix that draws the unit-square image XObject over a `w` × `h` page (its size as
+/// displayed), turned by `orientation`.
+fn placement_matrix(orientation: Orientation, w: f32, h: f32) -> [f32; 6] {
+    match orientation {
+        Orientation::NoTransforms => [w, 0.0, 0.0, h, 0.0, 0.0],
+        Orientation::FlipHorizontal => [-w, 0.0, 0.0, h, w, 0.0],
+        Orientation::Rotate180 => [-w, 0.0, 0.0, -h, w, h],
+        Orientation::FlipVertical => [w, 0.0, 0.0, -h, 0.0, h],
+        Orientation::Rotate90FlipH => [0.0, -h, -w, 0.0, w, h],
+        Orientation::Rotate90 => [0.0, -h, w, 0.0, 0.0, h],
+        Orientation::Rotate270FlipH => [0.0, h, w, 0.0, 0.0, 0.0],
+        Orientation::Rotate270 => [0.0, h, -w, 0.0, w, 0.0],
+    }
+}
+
 /// Describes an image ready to be written into the PDF, in whatever
 /// encoding is cheapest for the caller to produce.
 struct EmbeddedImage {
@@ -431,9 +458,15 @@ fn prepare_image(data: Vec<u8>, is_svg: bool) -> Result<EmbeddedImage, LiteParse
 }
 
 /// An image (PNG, JPEG, TIFF, WebP, BMP, GIF, ... or SVG when `is_svg`) as a one-page PDF whose page
-/// is the image at its physical size (its DPI metadata, else 150 dpi). PNG data and JPEG bytes are
-/// embedded as they are where PDF can read them; other formats are decoded and stored.
+/// is the image at its physical size (its DPI metadata, else 150 dpi), turned upright by its EXIF
+/// orientation. PNG data and JPEG bytes are embedded as they are where PDF can read them; other
+/// formats are decoded and stored.
 pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseError> {
+    let orientation = if is_svg {
+        Orientation::NoTransforms
+    } else {
+        read_orientation(&data)
+    };
     let EmbeddedImage {
         width,
         height,
@@ -446,8 +479,17 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
     // native physical resolution. A 2400×3000 300-DPI scan becomes an
     // 8"×10" (576×720 pt) page rather than a nonsensical 33"×42" one.
     // The image XObject stays at full pixel resolution; only the CTM shrinks.
-    let page_width_pt = width as f32 * 72.0 / dpi_x;
-    let page_height_pt = height as f32 * 72.0 / dpi_y;
+    let mut page_width_pt = width as f32 * 72.0 / dpi_x;
+    let mut page_height_pt = height as f32 * 72.0 / dpi_y;
+    if matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    ) {
+        std::mem::swap(&mut page_width_pt, &mut page_height_pt);
+    }
 
     // Object layout depends on whether we need a separate soft-mask XObject.
     //   With SMask:    1=Pages, 2=Image, 3=SMask, 4=Page, 5=Contents, 6=Catalog  (7 entries)
@@ -567,11 +609,11 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
     let content_stream_pos = pdf_data.len();
     // The CTM scales the 1×1 unit-square image XObject to fill the page in
     // point-space; MediaBox uses the same values, so together they preserve
-    // the source image's physical (DPI-aware) size.
-    let content = format!(
-        "q\n{:.4} 0 0 {:.4} 0 0 cm\n/Im{} Do\nQ",
-        page_width_pt, page_height_pt, image_object_id
-    );
+    // the source image's physical (DPI-aware) size. It also turns the image
+    // upright, so JPEG and PNG data still pass through undecoded.
+    let [a, b, c, d, e, f] = placement_matrix(orientation, page_width_pt, page_height_pt);
+    let content =
+        format!("q\n{a:.4} {b:.4} {c:.4} {d:.4} {e:.4} {f:.4} cm\n/Im{image_object_id} Do\nQ");
     writeln!(
         pdf_data,
         "{} 0 obj\n<< /Length {} >>",
@@ -878,6 +920,57 @@ mod tests {
         let px_h: u32 = xobj_caps[2].parse().unwrap();
         assert_eq!(px_w, 200, "XObject width must retain full pixel count");
         assert_eq!(px_h, 100, "XObject height must retain full pixel count");
+    }
+
+    /// A phone photo is stored sideways with an EXIF orientation: the page must show it upright,
+    /// as `image` does when it applies the same orientation.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_image_to_pdf_applies_exif_orientation() {
+        // A different colour in each corner, so every turn and flip looks different.
+        let stored = image::RgbImage::from_fn(80, 40, |x, y| match (x < 40, y < 20) {
+            (true, true) => image::Rgb([220, 30, 30]),
+            (false, true) => image::Rgb([30, 200, 30]),
+            (true, false) => image::Rgb([30, 30, 220]),
+            (false, false) => image::Rgb([240, 240, 240]),
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .encode_image(&stored)
+            .unwrap();
+
+        let lib = pdfium::Library::init();
+        for exif in 1..=8u8 {
+            // APP1 right after SOI: a little-endian TIFF with one IFD entry, Orientation (0x0112).
+            let mut app1 = b"\xFF\xE1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+            app1.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, exif, 0, 0, 0, 0, 0, 0, 0]);
+            let mut photo = jpeg.clone();
+            photo.splice(2..2, app1);
+
+            let mut expected = image::DynamicImage::ImageRgb8(stored.clone());
+            expected.apply_orientation(Orientation::from_exif(exif).unwrap());
+            let expected = expected.into_rgb8();
+            let (w, h) = expected.dimensions();
+
+            let pdf = image_to_pdf(photo, false).unwrap();
+            let doc = lib.load_document_from_bytes(&pdf, None).unwrap();
+            let bitmap = doc.page(0).unwrap().render(DEFAULT_IMAGE_DPI).unwrap();
+            assert_eq!(
+                (bitmap.width() as u32, bitmap.height() as u32),
+                (w, h),
+                "page size for orientation {exif}"
+            );
+            let rgba = bitmap.to_rgba();
+            for (x, y) in [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(i, j)| (w * i / 4, h * j / 4)) {
+                let at = ((y * w + x) * 4) as usize;
+                let want = expected.get_pixel(x, y).0;
+                assert!(
+                    (0..3).all(|c| rgba[at + c].abs_diff(want[c]) < 25),
+                    "orientation {exif} at ({x}, {y}): {:?}, expected {want:?}",
+                    &rgba[at..at + 3]
+                );
+            }
+        }
     }
 
     #[test]
