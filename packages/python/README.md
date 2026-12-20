@@ -142,7 +142,7 @@ models.list()                              # installed packages
 models.rm("ocria-nano")                    # remove
 ```
 
-The CLI has the same commands (`lit models pull|list|rm`). With OCRia-nano-1.5, pages render at 250 dpi (Tesseract: 150)
+The CLI has the same commands (`lit models pull|list|rm`) and accepts `--model-dir <path>` to use a custom or portable model directory (overriding `LITEPARSE_MODEL_DIR`). With OCRia-nano-1.5, pages render at 250 dpi (Tesseract: 150)
 unless `dpi` is set, and `ocr_language` is ignored (it detects each line's script). The model weights are licensed
 separately from LiteParse (see the `LICENSE` installed with them).
 
