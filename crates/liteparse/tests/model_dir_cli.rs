@@ -102,10 +102,14 @@ fn parse_loads_models_from_the_flag_or_env_dir() {
         let output = command.output().unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let expected = custom.join("ocria-nano");
+        let unique_root = temp.path().file_name().unwrap().to_string_lossy();
+        let expected_suffix = format!(
+            "{unique_root}{sep}portable-models{sep}ocria-nano",
+            sep = std::path::MAIN_SEPARATOR
+        );
         assert!(
-            stderr.contains(expected.to_string_lossy().as_ref()),
-            "stderr: {stderr}"
+            stderr.contains(&expected_suffix),
+            "expected suffix {expected_suffix:?}, stderr: {stderr}"
         );
     }
 }
