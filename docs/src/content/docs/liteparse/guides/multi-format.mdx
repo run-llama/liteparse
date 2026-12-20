@@ -66,7 +66,7 @@ lit batch-parse ./documents ./output --recursive
 
 ## How it works
 
-1. LiteParse detects the file extension
+1. LiteParse detects the file type from the path extension, or from the file bytes when no name is available (stdin, uploads, in-memory buffers)
 2. If it's not a PDF, it converts to PDF — office documents via LibreOffice, images and SVGs natively in Rust
 3. The resulting PDF is parsed normally
 4. Temporary conversion files are cleaned up automatically
