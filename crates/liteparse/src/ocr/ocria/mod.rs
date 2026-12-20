@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use super::{OcrEngine, OcrOptions, OcrResult};
 use crate::error::LiteParseError;
@@ -1124,19 +1124,49 @@ pub struct OcriaModels {
     pub world: Option<RecModel>,
 }
 
-/// Where ocria-nano's model directory lives: `$LITEPARSE_MODEL_DIR/ocria-nano`, else
-/// `~/.cache/liteparse/models/ocria-nano` (`%LOCALAPPDATA%\liteparse\models` on Windows).
+/// The CLI's explicit model directory, taking precedence over `LITEPARSE_MODEL_DIR`.
+#[cfg(not(target_arch = "wasm32"))]
+static MODEL_DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Use `dir` as the base directory for optional model packages (`None` clears the override).
+/// The CLI wires its global `--model-dir` here before touching the OCR or model-management
+/// paths; library callers can still use `LITEPARSE_MODEL_DIR`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_model_dir_override(dir: Option<PathBuf>) {
+    if let Ok(mut override_dir) = MODEL_DIR_OVERRIDE.write() {
+        *override_dir = dir;
+    }
+}
+
+/// Where ocria-nano's model directory lives: the CLI override or
+/// `$LITEPARSE_MODEL_DIR/ocria-nano`, else `~/.cache/liteparse/models/ocria-nano`
+/// (`%LOCALAPPDATA%\liteparse\models` on Windows).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn default_model_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("LITEPARSE_MODEL_DIR") {
-        return Some(PathBuf::from(d).join("ocria-nano"));
-    }
+    let override_dir = MODEL_DIR_OVERRIDE
+        .read()
+        .ok()
+        .and_then(|override_dir| override_dir.clone());
+    let env_dir = std::env::var_os("LITEPARSE_MODEL_DIR").map(PathBuf::from);
     #[cfg(windows)]
     let base =
         std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("liteparse").join("models"));
     #[cfg(not(windows))]
     let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/liteparse/models"));
-    base.map(|b| b.join("ocria-nano"))
+    resolve_model_dir(override_dir, env_dir, base)
+}
+
+/// The package directory for a CLI override, else the environment, else the system default.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_model_dir(
+    override_dir: Option<PathBuf>,
+    env_dir: Option<PathBuf>,
+    system_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    override_dir
+        .or(env_dir)
+        .or(system_dir)
+        .map(|base| base.join("ocria-nano"))
 }
 
 /// Whether a complete ocria-nano package is installed (models + runtime), checked once per
@@ -1261,6 +1291,30 @@ pub fn shared_engine() -> Result<Arc<OcriaEngine>, LiteParseError> {
 #[cfg(test)]
 mod tests {
     use super::read_conf;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn model_dir_resolution_prefers_the_cli_then_env_then_system_default() {
+        use std::path::PathBuf;
+
+        let cli = Some(PathBuf::from("cli-models"));
+        let env = Some(PathBuf::from("env-models"));
+        let system = Some(PathBuf::from("system-models"));
+
+        assert_eq!(
+            super::resolve_model_dir(cli.clone(), env.clone(), system.clone()),
+            Some(PathBuf::from("cli-models").join("ocria-nano"))
+        );
+        assert_eq!(
+            super::resolve_model_dir(None, env, system.clone()),
+            Some(PathBuf::from("env-models").join("ocria-nano"))
+        );
+        assert_eq!(
+            super::resolve_model_dir(None, None, system),
+            Some(PathBuf::from("system-models").join("ocria-nano"))
+        );
+        assert_eq!(super::resolve_model_dir(None, None, None), None);
+    }
 
     #[test]
     fn read_conf_weights_by_characters() {
