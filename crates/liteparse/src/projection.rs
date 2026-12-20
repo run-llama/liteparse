@@ -119,23 +119,49 @@ fn canonical_rotation(rotation: f32) -> i32 {
     }
 }
 
-/// Append `right` (the item to the right on the page) to `left` in reading order: after it for
-/// a left-to-right pair, before it when the pair reads right to left (Hebrew / Arabic words
-/// PDFium emitted as separate runs). Joining in x order reversed RTL word order.
+/// Append `right` to `left`. Callers that walk a line in reading order pass the
+/// next reading-order piece as `right`, so a plain append is the join.
 fn join_in_reading_order(left: &mut String, right: &str, sep: &str) {
-    if crate::bidi::is_rtl_pieces([left.as_str(), right]) {
-        let mut joined = right.trim_end().to_string();
-        if !sep.is_empty() && !joined.is_empty() {
-            joined.push_str(sep);
-        }
-        joined.push_str(left.trim_start());
-        *left = joined;
-    } else {
-        if !sep.is_empty() && !left.ends_with(' ') {
-            left.push_str(sep);
-        }
-        left.push_str(right);
+    if !sep.is_empty() && !left.ends_with(' ') {
+        left.push_str(sep);
     }
+    left.push_str(right);
+}
+
+fn horizontal_gap(a: &ProjectedTextItem, b: &ProjectedTextItem) -> f32 {
+    if b.item.x >= a.item.x {
+        b.item.x - (a.item.x + a.item.width)
+    } else {
+        a.item.x - (b.item.x + b.item.width)
+    }
+}
+
+fn join_line_reading_order(line: &[ProjectedTextItem]) -> String {
+    let mut ordered: Vec<&ProjectedTextItem> = line.iter().collect();
+    ordered.sort_by(|a, b| a.item.x.total_cmp(&b.item.x));
+    crate::bidi::reorder_x_sorted_reading_order(&mut ordered, |item| item.item.text.as_str());
+
+    let mut out = String::new();
+    let mut prev: Option<&ProjectedTextItem> = None;
+    for item in ordered {
+        let text = item.item.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(prev) = prev {
+            let gap = horizontal_gap(prev, item);
+            let spaced = prev.item.followed_by_space
+                || prev.item.text.ends_with(char::is_whitespace)
+                || item.item.text.starts_with(char::is_whitespace)
+                || gap > 0.1 * prev.item.height.max(item.item.height);
+            if spaced && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        out.push_str(text);
+        prev = Some(item);
+    }
+    out
 }
 
 /// Join the pieces of a rotated label that extraction cut at a word space.
@@ -795,8 +821,8 @@ fn form_lines(
     }
 
     // Every joiner must leave the merged item with `next`'s trailing-space
-    // state; a stale flag would add a space later. The line pass joins
-    // through here; the bbox pass below appends in stream order.
+    // state; a stale flag would add a space later. The line pass walks each
+    // line in reading order and joins through here.
     fn append_text(prev: &mut ProjectedTextItem, next: &ProjectedTextItem, sep: &str) {
         join_in_reading_order(&mut prev.item.text, &next.item.text, sep);
         prev.item.followed_by_space = next.item.followed_by_space;
@@ -831,7 +857,15 @@ fn form_lines(
             })
             .unwrap_or(false);
 
-        if should_merge {
+        // Touching Arabic pieces stay separate here. This pass walks x order,
+        // and joining a right-to-left pair before the whole line is known
+        // fuses neutrals such as `75.00` and `SAR` first. The line pass below
+        // joins those pieces once the line direction is known.
+        let rtl_pair = should_merge
+            && merged_items.last().is_some_and(|prev| {
+                crate::bidi::is_rtl_pieces([prev.item.text.as_str(), cur.item.text.as_str()])
+            });
+        if should_merge && !rtl_pair {
             if let Some(prev) = merged_items.last_mut() {
                 let merged = merge_bbox(prev, &cur);
                 let sep = if prev.item.text.ends_with(' ') {
@@ -1015,13 +1049,18 @@ fn form_lines(
     }
 
     for line in lines.iter_mut() {
+        // Walk the line in reading order so a right-to-left line joins from
+        // its highest x, with embedded Latin runs kept left to right.
+        line.sort_by(|a, b| a.item.x.total_cmp(&b.item.x));
+        let rtl_line = crate::bidi::is_rtl_pieces(line.iter().map(|item| item.item.text.as_str()));
+        crate::bidi::reorder_x_sorted_reading_order(line, |item| item.item.text.as_str());
         let mut merged_line: Vec<ProjectedTextItem> = Vec::with_capacity(line.len());
         for mut item in line.drain(..) {
             if let Some(prev) = merged_line.last_mut() {
                 let both_are_numbers = looks_like_table_number(&prev.item.text)
                     && looks_like_table_number(&item.item.text);
 
-                let delta_x = item.item.x - prev.item.x - prev.item.width;
+                let delta_x = horizontal_gap(prev, &item);
                 // Don't merge items with noticeably different y positions (>1.5px).
                 // Items on the same baseline typically differ by <0.5px.
                 let y_diff = (item.item.y - prev.item.y).abs();
@@ -1053,7 +1092,15 @@ fn form_lines(
                     if keep_style_pieces(&prev.item, &item.item) {
                         record_style_piece(&mut prev.item, &item.item, "");
                     }
-                    prev.item.width = item.item.x + item.item.width - prev.item.x;
+                    if rtl_line {
+                        let merged = merge_bbox(prev, &item);
+                        prev.item.x = merged.0;
+                        prev.item.y = merged.1;
+                        prev.item.width = merged.2;
+                        prev.item.height = merged.3;
+                    } else {
+                        prev.item.width = item.item.x + item.item.width - prev.item.x;
+                    }
                     append_text(prev, &item, "");
                     prev.item.words.append(&mut item.item.words);
                     merge_orig_bbox(prev, &item);
@@ -1069,8 +1116,13 @@ fn form_lines(
                 // builder inserts a space based on `gap > space_threshold`.
                 // Punctuation joins (`Standards`+`.`, `width`+`)`, etc.)
                 // and overlapping/negative-gap merges still go through.
+                let (left, right) = if prev.item.x <= item.item.x {
+                    (&*prev, &item)
+                } else {
+                    (&item, &*prev)
+                };
                 let gap = use_native_gaps
-                    .then(|| native_gap(prev, &item))
+                    .then(|| native_gap(left, right))
                     .flatten()
                     .unwrap_or(delta_x);
                 let alpha_alpha_gap = gap > 0.0
@@ -1099,7 +1151,15 @@ fn form_lines(
                     if keep_pieces {
                         record_style_piece(&mut prev.item, &item.item, sep);
                     }
-                    prev.item.width = item.item.x + item.item.width - prev.item.x;
+                    if rtl_line {
+                        let merged = merge_bbox(prev, &item);
+                        prev.item.x = merged.0;
+                        prev.item.y = merged.1;
+                        prev.item.width = merged.2;
+                        prev.item.height = merged.3;
+                    } else {
+                        prev.item.width = item.item.x + item.item.width - prev.item.x;
+                    }
                     append_text(prev, &item, sep);
                     prev.item.words.append(&mut item.item.words);
                     merge_orig_bbox(prev, &item);
@@ -1112,7 +1172,15 @@ fn form_lines(
                     if keep_pieces {
                         record_style_piece(&mut prev.item, &item.item, " ");
                     }
-                    prev.item.width = item.item.x + item.item.width - prev.item.x;
+                    if rtl_line {
+                        let merged = merge_bbox(prev, &item);
+                        prev.item.x = merged.0;
+                        prev.item.y = merged.1;
+                        prev.item.width = merged.2;
+                        prev.item.height = merged.3;
+                    } else {
+                        prev.item.width = item.item.x + item.item.width - prev.item.x;
+                    }
                     append_text(prev, &item, " ");
                     prev.item.words.append(&mut item.item.words);
                     merge_orig_bbox(prev, &item);
@@ -1123,6 +1191,7 @@ fn form_lines(
             merged_line.push(item);
         }
 
+        merged_line.sort_by(|a, b| a.item.x.total_cmp(&b.item.x));
         *line = merged_line;
     }
 
@@ -3190,6 +3259,23 @@ fn project_to_grid(
     // Fix sparse blocks (per block)
     for block in &blocks {
         fix_sparse_blocks(&mut raw_lines, block.start, block.end);
+    }
+
+    // The grid places boxes by x, which writes a right-to-left line in visual
+    // order. Rebuild those lines in reading order and keep the indent the
+    // grid already chose.
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line.is_empty()
+            || !crate::bidi::is_rtl_pieces(line.iter().map(|item| item.item.text.as_str()))
+        {
+            continue;
+        }
+        let indent = raw_lines[line_idx]
+            .chars()
+            .take_while(|c| *c == ' ')
+            .count();
+        let joined = join_line_reading_order(line);
+        raw_lines[line_idx] = format!("{}{joined}", " ".repeat(indent));
     }
 
     // Persist projected positions and flatten in line order.
@@ -6174,7 +6260,7 @@ fn build_one_line(
     // left-to-right document takes exactly the path it took before.
     let rtl = crate::bidi::is_rtl_pieces(piece_texts.iter().copied());
     if rtl {
-        piece_texts.reverse();
+        crate::bidi::reorder_x_sorted_reading_order(&mut piece_texts, |piece| *piece);
     }
     let mut text = String::new();
     for piece in &piece_texts {
@@ -6481,6 +6567,45 @@ mod tests {
         let lines: Vec<String> = text.lines().map(words).collect();
         assert!(lines.iter().any(|l| l == "Hong Kong"), "{text}");
         assert!(lines.iter().any(|l| l == "described in"), "{text}");
+    }
+
+    #[test]
+    fn arabic_invoice_line_merges_in_reading_order() {
+        // Chrome-printed Arabic invoice pieces, already in logical character
+        // order, sitting right-to-left on the page. Pairwise x-order joins
+        // used to emit `المجموع الفرعي SAR 75.00 :`.
+        let mut items = vec![
+            item_at("SAR", 388.36, 92.92, 31.0, 17.0),
+            item_at("75.00", 423.38, 92.92, 38.0, 17.0),
+            item_at(":", 465.08, 92.92, 4.0, 17.0),
+            item_at("الفرعي", 469.50, 92.92, 34.0, 17.0),
+            item_at("المجموع", 507.54, 92.92, 41.0, 17.0),
+        ];
+        items[1].item.followed_by_space = true;
+        items[2].item.followed_by_space = true;
+        let lines = form_lines(&mut items, 10.0, 17.0, 612.0, 792.0, false);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            join_line_reading_order(&lines[0]),
+            "المجموع الفرعي: 75.00 SAR"
+        );
+    }
+
+    #[test]
+    fn arabic_line_keeps_embedded_latin_run_order() {
+        let mut items = vec![
+            item_at("2020", 317.99, 122.17, 33.0, 17.0),
+            item_at("سنة", 355.47, 124.05, 17.0, 10.0),
+            item_at("Microsoft", 376.96, 122.17, 61.0, 17.0),
+            item_at("Excel", 441.92, 122.17, 37.0, 17.0),
+            item_at("استعمل النظام", 482.81, 122.17, 65.0, 17.0),
+        ];
+        let lines = form_lines(&mut items, 10.0, 17.0, 612.0, 792.0, false);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            join_line_reading_order(&lines[0]),
+            "استعمل النظام Microsoft Excel سنة 2020"
+        );
     }
 
     #[test]

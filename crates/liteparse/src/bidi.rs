@@ -93,6 +93,70 @@ pub(crate) fn is_rtl_pieces<'a>(pieces: impl IntoIterator<Item = &'a str> + Clon
     is_rtl_chars(pieces.into_iter().flat_map(str::chars))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PieceDir {
+    Rtl,
+    Ltr,
+    Neutral,
+}
+
+fn piece_dir(s: &str) -> PieceDir {
+    let mut rtl = false;
+    let mut ltr = false;
+    for c in s.chars() {
+        if is_rtl_char(c) {
+            rtl = true;
+        } else if is_strong_ltr_char(c) {
+            ltr = true;
+        }
+    }
+    match (rtl, ltr) {
+        (true, true) => {
+            if is_rtl_text(s) {
+                PieceDir::Rtl
+            } else {
+                PieceDir::Ltr
+            }
+        }
+        (true, false) => PieceDir::Rtl,
+        (false, true) => PieceDir::Ltr,
+        (false, false) => PieceDir::Neutral,
+    }
+}
+
+/// Reorder pieces that are already sorted left-to-right by x into reading order.
+///
+/// A right-to-left line is read from the highest x, so the x-sorted slice is
+/// reversed. Embedded left-to-right runs keep their own left-to-right order:
+/// after the reverse, each strong-LTR run (with neutrals that sit between its
+/// letters) is reversed back. Digits and punctuation stay where the reverse
+/// placed them, which is the order an Arabic amount such as `75.00 SAR` is read.
+pub(crate) fn reorder_x_sorted_reading_order<T>(items: &mut [T], text: impl Fn(&T) -> &str) {
+    if items.len() < 2 || !is_rtl_pieces(items.iter().map(|item| text(item))) {
+        return;
+    }
+    items.reverse();
+    let dirs: Vec<PieceDir> = items.iter().map(|item| piece_dir(text(item))).collect();
+    let mut i = 0;
+    while i < items.len() {
+        if dirs[i] != PieceDir::Ltr {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut last_ltr = i;
+        let mut j = i + 1;
+        while j < items.len() && matches!(dirs[j], PieceDir::Ltr | PieceDir::Neutral) {
+            if dirs[j] == PieceDir::Ltr {
+                last_ltr = j;
+            }
+            j += 1;
+        }
+        items[start..=last_ltr].reverse();
+        i = last_ltr + 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +219,23 @@ mod tests {
     fn currency_code_does_not_flip_short_rtl_line() {
         // "USD" is 3 strong LTR chars; the Hebrew must still win.
         assert!(is_rtl_text("סך הכל לתשלום 87.75 ILS"));
+    }
+
+    #[test]
+    fn arabic_line_pieces_reorder_into_reading_order() {
+        let mut invoice = ["SAR", "75.00", ":", "الفرعي", "المجموع"];
+        reorder_x_sorted_reading_order(&mut invoice, |s| *s);
+        assert_eq!(invoice, ["المجموع", "الفرعي", ":", "75.00", "SAR"]);
+
+        let mut mixed = ["2020", "سنة", "Microsoft", "Excel", "استعمل النظام"];
+        reorder_x_sorted_reading_order(&mut mixed, |s| *s);
+        assert_eq!(
+            mixed,
+            ["استعمل النظام", "Microsoft", "Excel", "سنة", "2020"]
+        );
+
+        let mut latin = ["Total", "due", "75.00", "SAR"];
+        reorder_x_sorted_reading_order(&mut latin, |s| *s);
+        assert_eq!(latin, ["Total", "due", "75.00", "SAR"]);
     }
 }

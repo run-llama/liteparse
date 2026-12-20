@@ -244,10 +244,9 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
     // `line.text` — the uniform-style shortcut below falls back on that string,
     // so the two orderings have to agree.
     let mut spans = spans;
+    spans.sort_by(|a, b| a.x.total_cmp(&b.x));
     if line.rtl {
-        spans.sort_by(|a, b| b.x.total_cmp(&a.x));
-    } else {
-        spans.sort_by(|a, b| a.x.total_cmp(&b.x));
+        crate::bidi::reorder_x_sorted_reading_order(&mut spans, |span| span.text.as_str());
     }
 
     let styles: Vec<SpanStyle> = spans.iter().map(|s| SpanStyle::from_item(s)).collect();
@@ -313,17 +312,24 @@ fn spans_separated(a: &TextItem, b: &TextItem, line_text: &str, rtl: bool) -> bo
     // a raised / lowered script hugs its word: projection's join spaces it off, the page doesn't
     let script = a.sup || a.sub || b.sup || b.sub;
     if !script && !last.is_empty() && !first.is_empty() {
-        let (l, r) = if rtl { (first, last) } else { (last, first) };
+        // An embedded Latin run on a right-to-left line still reads left to
+        // right, so the touching words follow x order inside that run.
+        let latin_run = b.x >= a.x;
+        let (l, r) = if rtl && !latin_run {
+            (first, last)
+        } else {
+            (last, first)
+        };
         let apart = line_text.contains(&format!("{l} {r}"));
         let joined = line_text.contains(&format!("{l}{r}"));
         if apart != joined {
             return apart;
         }
     }
-    let gap = if rtl {
-        a.x - (b.x + b.width)
-    } else {
+    let gap = if b.x >= a.x {
         b.x - (a.x + a.width)
+    } else {
+        a.x - (b.x + b.width)
     };
     gap > a.height.min(b.height) * 0.125
 }
