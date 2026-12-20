@@ -462,65 +462,110 @@ fn le32(b: &[u8], at: usize) -> u64 {
 /// (stored or deflated, checked against its CRC-32). `false` when the server ignores range
 /// requests, so the caller downloads the whole archive instead.
 async fn fetch_zip_member(url: &str, member: &str, dst: &Path) -> Result<bool, LiteParseError> {
+    const MAX_PREALLOC: u64 = 16 * 1024 * 1024;
     let bad = |what: &str| err(format!("{url}: {what}"));
     let client = reqwest::Client::new();
     // the EOCD record (22 bytes) ends the file, after a comment of at most 65,535 bytes
     let Some((tail, total)) = get_range(&client, url, "-65557").await? else {
         return Ok(false);
     };
+    let tail_off = total
+        .checked_sub(tail.len() as u64)
+        .ok_or_else(|| bad("invalid Content-Range total"))?;
     let eocd = (0..tail.len().saturating_sub(21))
         .rev()
-        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .find(|&i| {
+            tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] && i + 22 + le16(&tail, i + 20) == tail.len()
+        })
         .ok_or_else(|| bad("no end of central directory"))?;
     let (cd_size, cd_off) = (le32(&tail, eocd + 12), le32(&tail, eocd + 16));
-    if cd_off == 0xffff_ffff || cd_off + cd_size > total {
+    let cd_end = cd_off
+        .checked_add(cd_size)
+        .ok_or_else(|| bad("zip64 or truncated central directory"))?;
+    if cd_off == 0xffff_ffff || cd_size == 0xffff_ffff || cd_size == 0 || cd_end > total {
         return Err(bad("zip64 or truncated central directory"));
     }
-    let tail_off = total - tail.len() as u64;
     let cd = if cd_off >= tail_off {
-        tail[(cd_off - tail_off) as usize..][..cd_size as usize].to_vec()
+        let start =
+            usize::try_from(cd_off - tail_off).map_err(|_| bad("truncated central directory"))?;
+        let len = usize::try_from(cd_size).map_err(|_| bad("truncated central directory"))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| bad("truncated central directory"))?;
+        tail.get(start..end)
+            .ok_or_else(|| bad("truncated central directory"))?
+            .to_vec()
     } else {
-        let range = format!("{cd_off}-{}", cd_off + cd_size - 1);
-        get_range(&client, url, &range)
+        let range = format!("{cd_off}-{}", cd_end - 1);
+        let cd = get_range(&client, url, &range)
             .await?
             .ok_or_else(|| bad("range ignored"))?
-            .0
+            .0;
+        if cd.len() as u64 != cd_size {
+            return Err(bad("truncated central directory"));
+        }
+        cd
     };
-    let mut at = 0;
+    let mut at = 0usize;
     let entry = loop {
-        if at + 46 > cd.len() || cd[at..at + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        let Some(name_start) = at.checked_add(46) else {
+            return Err(bad(&format!("{member} not found")));
+        };
+        if name_start > cd.len() || cd[at..at + 4] != [0x50, 0x4b, 0x01, 0x02] {
             return Err(bad(&format!("{member} not found")));
         }
         let (nlen, xlen, clen) = (le16(&cd, at + 28), le16(&cd, at + 30), le16(&cd, at + 32));
-        if cd.get(at + 46..at + 46 + nlen) == Some(member.as_bytes()) {
+        let Some(name_end) = name_start.checked_add(nlen) else {
+            return Err(bad(&format!("{member} not found")));
+        };
+        if cd.get(name_start..name_end) == Some(member.as_bytes()) {
             break at;
         }
-        at += 46 + nlen + xlen + clen;
+        let Some(next) = name_end.checked_add(xlen).and_then(|v| v.checked_add(clen)) else {
+            return Err(bad(&format!("{member} not found")));
+        };
+        at = next;
     };
     let (method, crc) = (le16(&cd, entry + 10), le32(&cd, entry + 16) as u32);
     let (csize, usize_) = (le32(&cd, entry + 20), le32(&cd, entry + 24));
     let lho = le32(&cd, entry + 42);
-    let head = get_range(&client, url, &format!("{lho}-{}", lho + 29))
+    if csize == 0xffff_ffff || usize_ == 0xffff_ffff || lho == 0xffff_ffff {
+        return Err(bad("zip64 entry unsupported"));
+    }
+    let head_end = lho.checked_add(29).ok_or_else(|| bad("bad local header"))?;
+    let head = get_range(&client, url, &format!("{lho}-{head_end}"))
         .await?
         .ok_or_else(|| bad("range ignored"))?
         .0;
     if head.len() < 30 || head[..4] != [0x50, 0x4b, 0x03, 0x04] {
         return Err(bad("bad local header"));
     }
-    let start = lho + 30 + le16(&head, 26) as u64 + le16(&head, 28) as u64;
+    let start = lho
+        .checked_add(30)
+        .and_then(|v| v.checked_add(le16(&head, 26) as u64))
+        .and_then(|v| v.checked_add(le16(&head, 28) as u64))
+        .ok_or_else(|| bad("bad local header"))?;
     let data = if csize == 0 {
         Vec::new()
     } else {
-        get_range(&client, url, &format!("{start}-{}", start + csize - 1))
+        let data_end = start
+            .checked_add(csize - 1)
+            .ok_or_else(|| bad("truncated member data"))?;
+        let data = get_range(&client, url, &format!("{start}-{data_end}"))
             .await?
             .ok_or_else(|| bad("range ignored"))?
-            .0
+            .0;
+        if data.len() as u64 != csize {
+            return Err(bad("truncated member data"));
+        }
+        data
     };
-    let mut out = Vec::with_capacity(usize_ as usize);
+    let mut out = Vec::with_capacity(usize_.min(MAX_PREALLOC) as usize);
     match method {
         0 => out.extend_from_slice(&data),
         8 => {
             flate2::read::DeflateDecoder::new(&data[..])
+                .take(usize_.saturating_add(1))
                 .read_to_end(&mut out)
                 .map_err(|e| bad(&format!("{member}: {e}")))?;
         }
@@ -559,7 +604,6 @@ async fn install_runtime(
 fn extract_one(archive: &Path, member: &str, dst: &Path) -> Result<(), LiteParseError> {
     let f = std::fs::File::open(archive).map_err(|e| err(e.to_string()))?;
     let name = archive.to_string_lossy();
-    let mut out = std::fs::File::create(dst).map_err(|e| err(e.to_string()))?;
     if name.ends_with(".zip") || name.ends_with(".nupkg") {
         let mut z = zip::ZipArchive::new(f).map_err(|e| err(e.to_string()))?;
         let found = z
@@ -571,6 +615,7 @@ fn extract_one(archive: &Path, member: &str, dst: &Path) -> Result<(), LiteParse
         let mut m = z
             .by_name(&found)
             .map_err(|e| err(format!("{member}: {e}")))?;
+        let mut out = std::fs::File::create(dst).map_err(|e| err(e.to_string()))?;
         std::io::copy(&mut m, &mut out).map_err(|e| err(e.to_string()))?;
         return Ok(());
     }
@@ -585,6 +630,7 @@ fn extract_one(archive: &Path, member: &str, dst: &Path) -> Result<(), LiteParse
             .trim_start_matches("./")
             == member
         {
+            let mut out = std::fs::File::create(dst).map_err(|e| err(e.to_string()))?;
             std::io::copy(&mut entry, &mut out).map_err(|e| err(e.to_string()))?;
             return Ok(());
         }
@@ -837,5 +883,124 @@ mod tests {
         super::extract_one(&archive, "LICENSE", &out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"licence");
         assert!(super::extract_one(&archive, "missing.so", &out).is_err());
+    }
+
+    #[test]
+    fn extract_one_does_not_create_or_truncate_dst_when_member_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("pkg.nupkg");
+        write_zip(&archive, &[("present.bin", b"ok")]);
+
+        let existing = dir.path().join("existing.so");
+        std::fs::write(&existing, b"keep me").unwrap();
+        assert!(super::extract_one(&archive, "missing.so", &existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
+
+        let fresh = dir.path().join("fresh.so");
+        assert!(super::extract_one(&archive, "missing.so", &fresh).is_err());
+        assert!(!fresh.exists());
+    }
+
+    async fn serve_range_bytes(payload: Vec<u8>, override_total: Option<u64>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/pkg.nupkg", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let reported_total = override_total.unwrap_or(payload.len() as u64);
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = vec![0u8; 4096];
+                let n = match sock.read(&mut req_buf).await {
+                    Ok(n) if n > 0 => n,
+                    _ => continue,
+                };
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let range_hdr = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then_some(v.trim())
+                    })
+                    .unwrap_or("");
+                let spec = range_hdr.strip_prefix("bytes=").unwrap_or("");
+                let (start, end) = if let Some(suffix) = spec.strip_prefix('-') {
+                    let s: usize = suffix.parse().unwrap_or(0);
+                    let start = payload.len().saturating_sub(s);
+                    (start, payload.len().saturating_sub(1))
+                } else if let Some((a, b)) = spec.split_once('-') {
+                    let a: usize = a.parse().unwrap_or(0);
+                    let b: usize = b.parse().unwrap_or(payload.len().saturating_sub(1));
+                    (a, b.min(payload.len().saturating_sub(1)))
+                } else {
+                    (0, payload.len().saturating_sub(1))
+                };
+                let slice = if start <= end && end < payload.len() {
+                    &payload[start..=end]
+                } else {
+                    &[][..]
+                };
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{reported_total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(slice).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn fetch_zip_member_ignores_eocd_signature_inside_zip_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("commented.nupkg");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            z.start_file("runtimes/lib.so", opts).unwrap();
+            z.write_all(b"hello runtime payload").unwrap();
+            // Embed a decoy EOCD signature followed by 22 bytes inside the archive comment.
+            let mut comment = vec![0x50, 0x4b, 0x05, 0x06];
+            comment.extend_from_slice(&[0xff; 22]);
+            z.set_raw_comment(comment.into()).unwrap();
+            z.finish().unwrap();
+        }
+        let zip_bytes = std::fs::read(&archive).unwrap();
+        let url = serve_range_bytes(zip_bytes, None).await;
+        let out = dir.path().join("out.so");
+        assert!(
+            super::fetch_zip_member(&url, "runtimes/lib.so", &out)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello runtime payload");
+    }
+
+    #[tokio::test]
+    async fn fetch_zip_member_rejects_bad_total_and_empty_cd_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.so");
+
+        // 1) Content-Range total smaller than returned tail length must return Err, not underflow.
+        let mut fake_eocd = vec![0u8; 30];
+        fake_eocd[8..12].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        let url_small_total = serve_range_bytes(fake_eocd, Some(10)).await;
+        assert!(
+            super::fetch_zip_member(&url_small_total, "a", &out)
+                .await
+                .is_err()
+        );
+
+        // 2) EOCD with cd_size = 0 and cd_off < tail_off must return Err, not underflow cd_size - 1.
+        let mut empty_cd = vec![0u8; 70_000];
+        let eocd_at = empty_cd.len() - 22;
+        empty_cd[eocd_at..eocd_at + 4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        // cd_size = 0, cd_off = 0 (which is < tail_off = 70000 - 65557)
+        let url_empty_cd = serve_range_bytes(empty_cd, None).await;
+        assert!(
+            super::fetch_zip_member(&url_empty_cd, "a", &out)
+                .await
+                .is_err()
+        );
     }
 }
