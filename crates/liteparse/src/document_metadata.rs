@@ -167,33 +167,154 @@ fn count_occurrences_before(haystack: &[u8], needle: &[u8], start_limit: usize) 
         .min(u32::MAX as usize) as u32
 }
 
+fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode a PDF hexadecimal string `<...>` starting at `start` (pointing at `<`).
+/// Ignores embedded PDF whitespace, decodes hex digits case-insensitively, and
+/// pads an odd trailing digit with `0` per PDF 1.7 §7.3.4.3.
+fn parse_pdf_hex_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if bytes.get(start) != Some(&b'<') {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut out = Vec::new();
+    let mut high: Option<u8> = None;
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
+        if b == b'>' {
+            if let Some(hi) = high {
+                out.push(hi << 4);
+            }
+            return Some((out, pos));
+        }
+        if is_pdf_whitespace(b) {
+            continue;
+        }
+        let nibble = hex_nibble(b)?;
+        match high.take() {
+            None => high = Some(nibble),
+            Some(hi) => out.push((hi << 4) | nibble),
+        }
+    }
+    None
+}
+
+/// Decode a PDF literal string `(...)` starting at `start` (pointing at `(`)
+/// per PDF 1.7 §7.3.4.2, handling balanced parentheses, backslash escapes,
+/// octal codes, line continuations, and CR/CRLF normalization.
+fn parse_pdf_literal_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    if bytes.get(start) != Some(&b'(') {
+        return None;
+    }
+    let mut pos = start + 1;
+    let mut depth = 1usize;
+    let mut out = Vec::new();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
+        match b {
+            b'(' => {
+                depth += 1;
+                out.push(b'(');
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((out, pos));
+                }
+                out.push(b')');
+            }
+            b'\r' => {
+                if bytes.get(pos) == Some(&b'\n') {
+                    pos += 1;
+                }
+                out.push(b'\n');
+            }
+            b'\\' => {
+                let esc = *bytes.get(pos)?;
+                pos += 1;
+                match esc {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'(' | b')' | b'\\' => out.push(esc),
+                    b'\n' => {}
+                    b'\r' => {
+                        if bytes.get(pos) == Some(&b'\n') {
+                            pos += 1;
+                        }
+                    }
+                    b'0'..=b'7' => {
+                        let mut val = (esc - b'0') as u16;
+                        for _ in 0..2 {
+                            if let Some(&d @ b'0'..=b'7') = bytes.get(pos) {
+                                val = val * 8 + (d - b'0') as u16;
+                                pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push((val & 0xFF) as u8);
+                    }
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn parse_pdf_string(bytes: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+    match bytes.get(start)? {
+        b'<' => parse_pdf_hex_string(bytes, start),
+        b'(' => parse_pdf_literal_string(bytes, start),
+        _ => None,
+    }
+}
+
 fn trailer_id_pair_differs(bytes: &[u8]) -> Option<bool> {
     let mut cursor = 0usize;
-    let mut last_pair: Option<(&[u8], &[u8])> = None;
+    let mut last_pair: Option<(Vec<u8>, Vec<u8>)> = None;
     while let Some(offset) = find_bytes(&bytes[cursor..], b"/ID") {
         let id_start = cursor + offset;
         let mut pos = id_start + 3;
-        while bytes
-            .get(pos)
-            .is_some_and(|b| matches!(b, b' ' | b'\r' | b'\n' | b'\t'))
-        {
+        while bytes.get(pos).is_some_and(|b| is_pdf_whitespace(*b)) {
             pos += 1;
         }
         if bytes.get(pos) == Some(&b'[') {
             pos += 1;
-            let mut values = Vec::with_capacity(2);
-            while pos < bytes.len() && bytes[pos] != b']' && values.len() < 2 {
-                if bytes[pos] == b'<' {
-                    let start = pos + 1;
-                    if let Some(close) = bytes[start..].iter().position(|b| *b == b'>') {
-                        values.push(&bytes[start..start + close]);
-                        pos = start + close;
-                    }
-                }
+            while bytes.get(pos).is_some_and(|b| is_pdf_whitespace(*b)) {
                 pos += 1;
             }
-            if values.len() == 2 {
-                last_pair = Some((values[0], values[1]));
+            if let Some((first, after_first)) = parse_pdf_string(bytes, pos) {
+                pos = after_first;
+                while bytes.get(pos).is_some_and(|b| is_pdf_whitespace(*b)) {
+                    pos += 1;
+                }
+                if let Some((second, after_second)) = parse_pdf_string(bytes, pos) {
+                    pos = after_second;
+                    while bytes.get(pos).is_some_and(|b| is_pdf_whitespace(*b)) {
+                        pos += 1;
+                    }
+                    if bytes.get(pos) == Some(&b']') {
+                        last_pair = Some((first, second));
+                    }
+                }
             }
         }
         cursor = id_start + 3;
@@ -259,5 +380,44 @@ mod tests {
         let metadata = extract_raw_facts(&mut std::io::Cursor::new(pdf));
         assert_eq!(metadata.startxref_count, Some(1));
         assert_eq!(metadata.eof_section_count, Some(1));
+    }
+
+    #[test]
+    fn trailer_id_normalizes_hex_case_whitespace_and_odd_digit() {
+        assert_eq!(trailer_id_pair_differs(b"/ID [<AABB> <aabb>]"), Some(false));
+        assert_eq!(
+            trailer_id_pair_differs(b"/ID [<aa bb> <aabb>]"),
+            Some(false)
+        );
+        assert_eq!(trailer_id_pair_differs(b"/ID [<aab> <aab0>]"), Some(false));
+        assert_eq!(trailer_id_pair_differs(b"/ID [<AABB> <aabc>]"), Some(true));
+    }
+
+    #[test]
+    fn trailer_id_supports_literal_and_mixed_pdf_strings() {
+        assert_eq!(
+            trailer_id_pair_differs(b"/ID [(abc123)(abc123)]"),
+            Some(false)
+        );
+        assert_eq!(
+            trailer_id_pair_differs(b"/ID [(orig\\(1\\)) (mod\\(2\\))]"),
+            Some(true)
+        );
+        assert_eq!(
+            trailer_id_pair_differs(b"/ID [(\\101\\102) <4142>]"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn trailer_id_rejects_unclosed_hex_and_longer_key_names() {
+        assert_eq!(
+            trailer_id_pair_differs(b"/ID [<aa> <bb] /Other <cc>]"),
+            None
+        );
+        assert_eq!(
+            trailer_id_pair_differs(b"/ID [<aa><bb>] /IDFoo [<cc><cc>]"),
+            Some(true)
+        );
     }
 }
