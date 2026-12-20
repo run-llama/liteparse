@@ -46,13 +46,18 @@ pub fn search_items(items: &[TextItem], options: &SearchOptions) -> Vec<TextItem
     let mut start = 0;
     while start < items.len() {
         let mut combined = String::new();
+        let mut suffix_norm_len = 0usize;
         let mut found = false;
 
         for end in start..items.len() {
             if end > start {
                 combined.push_str(seps[end]);
+                suffix_norm_len += seps[end].len();
             }
             combined.push_str(&items[end].text);
+            if end > start {
+                suffix_norm_len += normalize(&items[end].text).len();
+            }
 
             if normalize(&combined).contains(&q) {
                 // Narrow from the left: drop leading items that aren't part of the match
@@ -99,8 +104,11 @@ pub fn search_items(items: &[TextItem], options: &SearchOptions) -> Vec<TextItem
                 break;
             }
 
-            // Stop expanding if combined text is already much longer than the query
-            if combined.len() > q.len() * 2 {
+            // Stop expanding once the text appended after items[start] is already
+            // at least as long as the normalized query: any match that uses at least
+            // one character from items[start] must finish before this point, and
+            // matches starting later will be found once `start` advances.
+            if end > start && suffix_norm_len >= q.len() {
                 break;
             }
         }
@@ -218,5 +226,68 @@ mod tests {
         };
         let results = search_items(&items, &opts);
         assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn phrase_spanning_after_long_leading_item() {
+        let items = vec![
+            make_item(
+                "The quick brown fox jumps over the lazy dog and says hello",
+                0.0,
+                0.0,
+                300.0,
+            ),
+            make_item("world", 310.0, 0.0, 30.0),
+        ];
+        let opts = SearchOptions {
+            phrase: "hello world".into(),
+            case_sensitive: false,
+        };
+        let results = search_items(&items, &opts);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].x, 0.0);
+        assert_eq!(results[0].width, 340.0);
+    }
+
+    #[test]
+    fn phrase_spanning_three_items_after_long_leading_item() {
+        let items = vec![
+            make_item(
+                "Operating temperature range for this device is 0°C",
+                0.0,
+                0.0,
+                250.0,
+            ),
+            make_item("to", 260.0, 0.0, 12.0),
+            make_item("70°C", 282.0, 0.0, 24.0),
+        ];
+        let opts = SearchOptions {
+            phrase: "0°C to 70°C".into(),
+            case_sensitive: false,
+        };
+        let results = search_items(&items, &opts);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].x, 0.0);
+        assert_eq!(results[0].width, 306.0);
+    }
+
+    #[test]
+    fn case_insensitive_unicode_phrase_after_long_item() {
+        let items = vec![
+            make_item(
+                "Long introductory sentence mentioning İSTANBUL",
+                0.0,
+                0.0,
+                220.0,
+            ),
+            make_item("TURKEY", 230.0, 0.0, 40.0),
+        ];
+        let opts = SearchOptions {
+            phrase: "İSTANBUL TURKEY".into(),
+            case_sensitive: false,
+        };
+        let results = search_items(&items, &opts);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].width, 270.0);
     }
 }
