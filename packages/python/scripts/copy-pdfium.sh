@@ -54,9 +54,20 @@ find_pdfium() {
         *)       cache_base="${XDG_CACHE_HOME:-$HOME/.cache}/pdfium-rs" ;;
     esac
 
-    if [ -d "$cache_base" ]; then
+    # Match the pinned release tag directory written by pdfium-sys/build.rs
+    local build_rs="${SCRIPT_DIR}/../../../crates/pdfium-sys/build.rs"
+    local tag
+    tag=$(sed -n -E 's/^const PDFIUM_RELEASE_TAG: &str = "([^"]+)";.*/\1/p' "$build_rs")
+    if [ -z "$tag" ]; then
+        echo "Error: Could not parse PDFIUM_RELEASE_TAG from ${build_rs}" >&2
+        return 1
+    fi
+    local cache_dir
+    cache_dir="${cache_base}/$(printf '%s' "$tag" | tr '/' '_')"
+
+    if [ -d "$cache_dir" ]; then
         local found
-        found=$(find "$cache_base" -name "$DYLIB" -type f 2>/dev/null | head -1)
+        found=$(find "$cache_dir" -name "$DYLIB" -type f 2>/dev/null | LC_ALL=C sort | head -1)
         if [ -n "$found" ]; then
             echo "$found"
             return
