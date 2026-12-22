@@ -376,9 +376,10 @@ fn fuse_cluster(cluster: &Cluster, path: &[u16]) -> ProjectedLine {
     // walking left-to-right would emit its cells backwards. `fused.spans` is
     // re-sorted x-ascending at the end either way, keeping cell geometry intact.
     let rtl = crate::bidi::is_rtl_pieces(members.iter().map(|m| m.text.as_str()));
-    members.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
     if rtl {
-        crate::bidi::reorder_x_sorted_reading_order(&mut members, |m| m.text.as_str());
+        members.sort_by(|a, b| b.bbox.x.total_cmp(&a.bbox.x));
+    } else {
+        members.sort_by(|a, b| a.bbox.x.total_cmp(&b.bbox.x));
     }
 
     let first = members[0];
@@ -389,10 +390,10 @@ fn fuse_cluster(cluster: &Cluster, path: &[u16]) -> ProjectedLine {
     for m in &members[1..] {
         // Gap to the previously-fused run, measured along the reading
         // direction so the space count stays proportional in both.
-        let gap = if m.bbox.x >= fused.bbox.x {
-            (m.bbox.x - (fused.bbox.x + fused.bbox.width)).max(0.0)
-        } else {
+        let gap = if rtl {
             (fused.bbox.x - (m.bbox.x + m.bbox.width)).max(0.0)
+        } else {
+            (m.bbox.x - (fused.bbox.x + fused.bbox.width)).max(0.0)
         };
         let approx_char_w = (fused.dominant_font_size * 0.5).max(2.0);
         let n_spaces = ((gap / approx_char_w) as usize).clamp(2, 24);

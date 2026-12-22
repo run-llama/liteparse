@@ -219,17 +219,16 @@ fn apply_style(inner: &str, style: SpanStyle) -> String {
 /// A line's spans as the renderer styles them: a merged item that kept its differently-styled
 /// pieces (`TextItem::style_pieces`) contributes those pieces.
 fn styled_spans(line: &ProjectedLine) -> Vec<&TextItem> {
-    line.spans
-        .iter()
-        .flat_map(|s| {
-            if s.style_pieces.is_empty() {
-                std::slice::from_ref(s)
-            } else {
-                s.style_pieces.as_slice()
-            }
-        })
-        .filter(|s| !s.text.trim().is_empty())
-        .collect()
+    line.spans.iter().flat_map(styled_pieces).collect()
+}
+
+fn styled_pieces(item: &TextItem) -> impl Iterator<Item = &TextItem> {
+    let pieces = if item.style_pieces.is_empty() {
+        std::slice::from_ref(item)
+    } else {
+        item.style_pieces.as_slice()
+    };
+    pieces.iter().filter(|s| !s.text.trim().is_empty())
 }
 
 pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
@@ -238,15 +237,22 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
         return collapse_whitespace(&line.text);
     }
 
-    // Sort spans into reading order regardless of extraction order. Stable so
-    // equal-x spans keep their original sequence. A right-to-left line reads
-    // from the highest x down, matching the join `build_one_line` used for
-    // `line.text` — the uniform-style shortcut below falls back on that string,
-    // so the two orderings have to agree.
+    // Spans in reading order regardless of extraction order. Stable so equal-x spans keep
+    // their original sequence. On a line with right-to-left text the items are ordered as
+    // `build_one_line` ordered them for `line.text` (the uniform-style shortcut below falls
+    // back on that string, so the two have to agree), and the pieces of a merged item stay in
+    // the order they were joined in.
     let mut spans = spans;
-    spans.sort_by(|a, b| a.x.total_cmp(&b.x));
-    if line.rtl {
-        crate::bidi::reorder_x_sorted_reading_order(&mut spans, |span| span.text.as_str());
+    if line.rtl || line.text.chars().any(crate::bidi::is_rtl_char) {
+        let mut items: Vec<&TextItem> = line.spans.iter().collect();
+        items.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let pieces: Vec<_> = items.iter().map(|s| crate::bidi::Piece::of(s)).collect();
+        spans = crate::bidi::reading_order(&pieces, line.rtl)
+            .into_iter()
+            .flat_map(|(i, _)| styled_pieces(items[i]))
+            .collect();
+    } else {
+        spans.sort_by(|a, b| a.x.total_cmp(&b.x));
     }
 
     let styles: Vec<SpanStyle> = spans.iter().map(|s| SpanStyle::from_item(s)).collect();
@@ -291,7 +297,7 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
         // word (`Taha` + raised `1`, `**Note**` + `:`) abuts its neighbour.
         if !out.is_empty()
             && !out.ends_with(' ')
-            && (i == 0 || spans_separated(spans[i - 1], spans[i], &line.text, line.rtl))
+            && (i == 0 || spans_separated(spans[i - 1], spans[i], &line.text))
         {
             out.push(' ');
         }
@@ -306,30 +312,22 @@ pub(super) fn render_line_inline(line: &ProjectedLine) -> String {
 /// the two spans' touching words either joined or apart (not at a sub/superscript, which its
 /// join spaces off); otherwise the page geometry does: a
 /// gap over an eighth of the smaller span's height (a word space is a quarter em or more).
-fn spans_separated(a: &TextItem, b: &TextItem, line_text: &str, rtl: bool) -> bool {
+fn spans_separated(a: &TextItem, b: &TextItem, line_text: &str) -> bool {
     let last = a.text.split_whitespace().next_back().unwrap_or("");
     let first = b.text.split_whitespace().next().unwrap_or("");
     // a raised / lowered script hugs its word: projection's join spaces it off, the page doesn't
     let script = a.sup || a.sub || b.sup || b.sub;
     if !script && !last.is_empty() && !first.is_empty() {
-        // An embedded Latin run on a right-to-left line still reads left to
-        // right, so the touching words follow x order inside that run.
-        let latin_run = b.x >= a.x;
-        let (l, r) = if rtl && !latin_run {
-            (first, last)
-        } else {
-            (last, first)
-        };
-        let apart = line_text.contains(&format!("{l} {r}"));
-        let joined = line_text.contains(&format!("{l}{r}"));
+        let apart = line_text.contains(&format!("{last} {first}"));
+        let joined = line_text.contains(&format!("{last}{first}"));
         if apart != joined {
             return apart;
         }
     }
-    let gap = if b.x >= a.x {
-        b.x - (a.x + a.width)
-    } else {
+    let gap = if b.x < a.x {
         a.x - (b.x + b.width)
+    } else {
+        b.x - (a.x + a.width)
     };
     gap > a.height.min(b.height) * 0.125
 }

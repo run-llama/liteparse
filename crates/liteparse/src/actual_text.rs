@@ -131,6 +131,8 @@ pub(crate) enum Step {
     Char(i32),
     /// A gap between words: a word space.
     Space,
+    /// The end of a run: the next char starts an item of its own.
+    Break,
 }
 
 /// Word spaces in a rebuilt line, as shares of the line's height. PDFium's own space stays where

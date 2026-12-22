@@ -29,6 +29,7 @@ pub mod glyph_resolver;
 pub mod layout;
 pub mod parser;
 pub mod raw_text;
+mod run_order;
 pub mod search;
 pub mod stages;
 mod tex_math;

@@ -12,7 +12,7 @@
 //!     (see `SegmentBuilder::gap_to`), so RTL runs are not sheared into
 //!     fragments by the line-change heuristics.
 //!   * line assembly concatenates a line's items in reading order, which for an
-//!     RTL line runs right-to-left across the page.
+//!     RTL line runs right-to-left across the page ([`reading_order`]).
 
 /// Strong right-to-left character (Unicode bidi class R or AL). Covers Hebrew,
 /// Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic, Adlam and the Arabic
@@ -93,73 +93,195 @@ pub(crate) fn is_rtl_pieces<'a>(pieces: impl IntoIterator<Item = &'a str> + Clon
     is_rtl_chars(pieces.into_iter().flat_map(str::chars))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PieceDir {
-    Rtl,
-    Ltr,
-    Neutral,
+/// One piece of a line: its text and where it stands.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece<'a> {
+    pub text: &'a str,
+    pub left: f32,
+    pub right: f32,
+    /// line height, the scale gaps are judged by
+    pub height: f32,
 }
 
-fn piece_dir(s: &str) -> PieceDir {
-    let mut rtl = false;
-    let mut ltr = false;
-    for c in s.chars() {
-        if is_rtl_char(c) {
-            rtl = true;
-        } else if is_strong_ltr_char(c) {
-            ltr = true;
+impl<'a> Piece<'a> {
+    pub(crate) fn of(item: &'a crate::types::TextItem) -> Self {
+        Piece {
+            text: &item.text,
+            left: item.x,
+            right: item.x + item.width,
+            height: item.height,
         }
-    }
-    match (rtl, ltr) {
-        (true, true) => {
-            if is_rtl_text(s) {
-                PieceDir::Rtl
-            } else {
-                PieceDir::Ltr
-            }
-        }
-        (true, false) => PieceDir::Rtl,
-        (false, true) => PieceDir::Ltr,
-        (false, false) => PieceDir::Neutral,
     }
 }
 
-/// Reorder pieces that are already sorted left-to-right by x into reading order.
+/// Whether text holds a right-to-left letter that is part of right-to-left text. A font with a
+/// broken mapping turns odd glyphs of a left-to-right page into Arabic letters, which then stand
+/// against Latin letters, control characters or replacement characters ("Ǐ˛ƧƵ\u{3}ۋ\u{3}À");
+/// those do not count.
+pub(crate) fn has_rtl_word(chars: impl IntoIterator<Item = char>) -> bool {
+    let broken = |c: char| is_strong_ltr_char(c) || c.is_control() || c == '\u{FFFD}';
+    let line_end = |c: char| matches!(c, '\r' | '\n' | '\t');
+    let mut before_broken = false;
+    // a right-to-left letter whose left neighbour is fine, waiting for its right one
+    let mut open = false;
+    for c in chars {
+        let is_broken = broken(c) && !line_end(c);
+        if open && !is_broken {
+            return true;
+        }
+        open = is_rtl_char(c) && !before_broken;
+        before_broken = is_broken;
+    }
+    open
+}
+
+/// Direction of one piece by its strong characters; None for digits and punctuation.
+pub(crate) fn piece_rtl(s: &str) -> Option<bool> {
+    s.chars()
+        .any(|c| is_rtl_char(c) || is_strong_ltr_char(c))
+        .then(|| is_rtl_text(s))
+}
+
+/// The reading order of a line's pieces, given sorted by x: indices into `pieces`, each with
+/// whether it stands in a run that reads against the line's base direction `rtl`.
 ///
-/// A right-to-left line is read from the highest x, so the x-sorted slice is
-/// reversed. Embedded left-to-right runs keep their own left-to-right order:
-/// after the reverse, each strong-LTR run (with neutrals that sit between its
-/// letters) is reversed back. Digits and punctuation stay where the reverse
-/// placed them, which is the order an Arabic amount such as `75.00 SAR` is read.
-pub(crate) fn reorder_x_sorted_reading_order<T>(items: &mut [T], text: impl Fn(&T) -> &str) {
-    if items.len() < 2 || !is_rtl_pieces(items.iter().map(|item| text(item))) {
-        return;
+/// Pieces follow the base direction, except that a run of pieces of the other direction (with
+/// the digits and punctuation between them) keeps its own: "Microsoft" "Excel" in an Arabic
+/// line, two Arabic words in an English one. Digits at a run's edge follow the base direction,
+/// so an Arabic amount reads "75.00 SAR". A run holds words of one phrase: it ends at a gap
+/// wider than the line is high, so the cells of a table row always follow the base direction.
+pub(crate) fn reading_order(pieces: &[Piece], rtl: bool) -> Vec<(usize, bool)> {
+    let mut order: Vec<(usize, bool)> = (0..pieces.len()).map(|i| (i, false)).collect();
+    if rtl {
+        order.reverse();
     }
-    items.reverse();
-    let dirs: Vec<PieceDir> = items.iter().map(|item| piece_dir(text(item))).collect();
-    let mut i = 0;
-    while i < items.len() {
-        if dirs[i] != PieceDir::Ltr {
-            i += 1;
+    if pieces.iter().all(|p| p.text.is_ascii()) && !rtl {
+        return order;
+    }
+    let near = |a: usize, b: usize| {
+        let (l, r) = (&pieces[a.min(b)], &pieces[a.max(b)]);
+        r.left - l.right <= l.height.max(r.height)
+    };
+    let against: Vec<Option<bool>> = order
+        .iter()
+        .map(|&(i, _)| piece_rtl(pieces[i].text).map(|d| d != rtl))
+        .collect();
+    let mut start = 0;
+    while start < order.len() {
+        if against[start] != Some(true) {
+            start += 1;
             continue;
         }
-        let start = i;
-        let mut last_ltr = i;
-        let mut j = i + 1;
-        while j < items.len() && matches!(dirs[j], PieceDir::Ltr | PieceDir::Neutral) {
-            if dirs[j] == PieceDir::Ltr {
-                last_ltr = j;
+        let mut last = start;
+        let mut next = start + 1;
+        while next < order.len()
+            && against[next] != Some(false)
+            && near(order[next - 1].0, order[next].0)
+        {
+            if against[next] == Some(true) {
+                last = next;
             }
-            j += 1;
+            next += 1;
         }
-        items[start..=last_ltr].reverse();
-        i = last_ltr + 1;
+        order[start..=last].reverse();
+        order[start..=last].iter_mut().for_each(|o| o.1 = true);
+        start = last + 1;
     }
+    order
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reading order of `(text, gap to the next piece)`, listed left to right, 10pt high.
+    fn read(line: &[(&str, f32)]) -> Vec<String> {
+        let mut x = 0.0;
+        let pieces: Vec<Piece> = line
+            .iter()
+            .map(|&(text, gap)| {
+                let left = x;
+                x += 20.0 + gap;
+                Piece {
+                    text,
+                    left,
+                    right: left + 20.0,
+                    height: 10.0,
+                }
+            })
+            .collect();
+        reading_order(&pieces, is_rtl_pieces(pieces.iter().map(|p| p.text)))
+            .into_iter()
+            .map(|(i, _)| pieces[i].text.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn pieces_read_in_the_line_direction() {
+        assert_eq!(
+            read(&[
+                ("SAR", 3.0),
+                ("75.00", 3.0),
+                (":", 0.0),
+                ("الفرعي", 3.0),
+                ("المجموع", 0.0)
+            ]),
+            ["المجموع", "الفرعي", ":", "75.00", "SAR"]
+        );
+        assert_eq!(
+            read(&[("Total", 3.0), ("due", 3.0), ("75.00", 3.0), ("SAR", 0.0)]),
+            ["Total", "due", "75.00", "SAR"]
+        );
+    }
+
+    #[test]
+    fn embedded_runs_keep_their_own_direction() {
+        // Latin in an Arabic line
+        assert_eq!(
+            read(&[
+                ("سنة", 3.0),
+                ("Microsoft", 3.0),
+                ("Excel", 3.0),
+                ("استعمل النظام", 0.0)
+            ]),
+            ["استعمل النظام", "Microsoft", "Excel", "سنة"]
+        );
+        // Arabic in an English line
+        assert_eq!(
+            read(&[
+                ("Application", 3.0),
+                ("Form", 3.0),
+                ("طلب", 3.0),
+                ("استمارة", 0.0)
+            ]),
+            ["Application", "Form", "استمارة", "طلب"]
+        );
+    }
+
+    #[test]
+    fn stray_letters_of_a_broken_font_are_not_rtl_text() {
+        let has = |s: &str| has_rtl_word(s.chars());
+        assert!(has("Total المجموع"));
+        assert!(has("نص"));
+        assert!(has("a و b"));
+        assert!(has("المجموع\r\n"));
+        assert!(!has("\u{1cf}\u{2db}\u{1a7}\u{3}\u{6cb}\u{3}\u{c0}\u{1b5}"));
+        assert!(!has("\u{1ff}\u{629}\u{3}"));
+        assert!(!has("Total due 75.00"));
+    }
+
+    #[test]
+    fn a_column_gap_ends_a_run() {
+        // two Latin cells of an Arabic row: the row reads right to left
+        assert_eq!(
+            read(&[
+                ("Riyadh", 60.0),
+                ("Omar", 60.0),
+                ("اسم الموظف والمدينة", 0.0)
+            ]),
+            ["اسم الموظف والمدينة", "Omar", "Riyadh"]
+        );
+    }
 
     #[test]
     fn strong_direction_classification() {
@@ -219,23 +341,5 @@ mod tests {
     fn currency_code_does_not_flip_short_rtl_line() {
         // "USD" is 3 strong LTR chars; the Hebrew must still win.
         assert!(is_rtl_text("סך הכל לתשלום 87.75 ILS"));
-    }
-
-    #[test]
-    fn arabic_line_pieces_reorder_into_reading_order() {
-        let mut invoice = ["SAR", "75.00", ":", "الفرعي", "المجموع"];
-        reorder_x_sorted_reading_order(&mut invoice, |s| *s);
-        assert_eq!(invoice, ["المجموع", "الفرعي", ":", "75.00", "SAR"]);
-
-        let mut mixed = ["2020", "سنة", "Microsoft", "Excel", "استعمل النظام"];
-        reorder_x_sorted_reading_order(&mut mixed, |s| *s);
-        assert_eq!(
-            mixed,
-            ["استعمل النظام", "Microsoft", "Excel", "سنة", "2020"]
-        );
-
-        let mut latin = ["Total", "due", "75.00", "SAR"];
-        reorder_x_sorted_reading_order(&mut latin, |s| *s);
-        assert_eq!(latin, ["Total", "due", "75.00", "SAR"]);
     }
 }

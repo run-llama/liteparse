@@ -459,7 +459,12 @@ fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
         .into_iter()
         .map(|mut l| {
             l.sort_by(|a, b| a.x.total_cmp(&b.x));
-            crate::bidi::reorder_x_sorted_reading_order(&mut l, |it| it.text.as_str());
+            let rtl = crate::bidi::is_rtl_pieces(l.iter().map(|it| it.text.as_str()));
+            let pieces: Vec<_> = l.iter().map(|it| crate::bidi::Piece::of(it)).collect();
+            let l: Vec<&TextItem> = crate::bidi::reading_order(&pieces, rtl)
+                .into_iter()
+                .map(|(i, _)| l[i])
+                .collect();
             let mut out = String::new();
             let mut prev: Option<&TextItem> = None;
             for it in l {
@@ -468,10 +473,10 @@ fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
                     continue;
                 }
                 if let Some(p) = prev {
-                    let gap = if it.x >= p.x {
-                        it.x - (p.x + p.width)
-                    } else {
+                    let gap = if it.x < p.x {
                         p.x - (it.x + it.width)
+                    } else {
+                        it.x - (p.x + p.width)
                     };
                     let spaced = p.text.ends_with(char::is_whitespace)
                         || it.text.starts_with(char::is_whitespace);
