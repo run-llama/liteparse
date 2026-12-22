@@ -943,6 +943,8 @@ pub struct ProjectedTextItem {
     pub orig_width: f32,
     pub orig_height: f32,
     pub orig_rotation: f32,
+    /// Place among the page's items as extraction emitted them.
+    pub stream_index: usize,
 }
 
 #[doc(hidden)]

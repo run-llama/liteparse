@@ -39,6 +39,7 @@ pnpm-debug.log*
 screenshots/
 *.pdf
 !tests/fixtures/*.pdf
+!crates/liteparse/tests/fixtures/*.pdf
 
 # Temporary files
 tmp/

@@ -460,9 +460,11 @@ fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
         .map(|mut l| {
             l.sort_by(|a, b| a.x.total_cmp(&b.x));
             let rtl = crate::bidi::is_rtl_pieces(l.iter().map(|it| it.text.as_str()));
-            if rtl {
-                l.reverse();
-            }
+            let pieces: Vec<_> = l.iter().map(|it| crate::bidi::Piece::of(it)).collect();
+            let l: Vec<&TextItem> = crate::bidi::reading_order(&pieces, rtl)
+                .into_iter()
+                .map(|(i, _)| l[i])
+                .collect();
             let mut out = String::new();
             let mut prev: Option<&TextItem> = None;
             for it in l {
@@ -471,7 +473,7 @@ fn item_lines(items: &[TextItem], idxs: &[usize]) -> Vec<String> {
                     continue;
                 }
                 if let Some(p) = prev {
-                    let gap = if rtl {
+                    let gap = if it.x < p.x {
                         p.x - (it.x + it.width)
                     } else {
                         it.x - (p.x + p.width)

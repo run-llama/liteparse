@@ -119,23 +119,8 @@ fn canonical_rotation(rotation: f32) -> i32 {
     }
 }
 
-/// Append `right` (the item to the right on the page) to `left` in reading order: after it for
-/// a left-to-right pair, before it when the pair reads right to left (Hebrew / Arabic words
-/// PDFium emitted as separate runs). Joining in x order reversed RTL word order.
-fn join_in_reading_order(left: &mut String, right: &str, sep: &str) {
-    if crate::bidi::is_rtl_pieces([left.as_str(), right]) {
-        let mut joined = right.trim_end().to_string();
-        if !sep.is_empty() && !joined.is_empty() {
-            joined.push_str(sep);
-        }
-        joined.push_str(left.trim_start());
-        *left = joined;
-    } else {
-        if !sep.is_empty() && !left.ends_with(' ') {
-            left.push_str(sep);
-        }
-        left.push_str(right);
-    }
+fn has_rtl_text(p: &ProjectedTextItem) -> bool {
+    !p.item.text.is_ascii() && crate::bidi::has_rtl_word(p.item.text.chars())
 }
 
 /// Join the pieces of a rotated label that extraction cut at a word space.
@@ -795,10 +780,13 @@ fn form_lines(
     }
 
     // Every joiner must leave the merged item with `next`'s trailing-space
-    // state; a stale flag would add a space later. The line pass joins
-    // through here; the bbox pass below appends in stream order.
+    // state; a stale flag would add a space later. `next` follows `prev` in
+    // reading order.
     fn append_text(prev: &mut ProjectedTextItem, next: &ProjectedTextItem, sep: &str) {
-        join_in_reading_order(&mut prev.item.text, &next.item.text, sep);
+        if !sep.is_empty() && !prev.item.text.ends_with(' ') {
+            prev.item.text.push_str(sep);
+        }
+        prev.item.text.push_str(&next.item.text);
         prev.item.followed_by_space = next.item.followed_by_space;
     }
 
@@ -816,10 +804,24 @@ fn form_lines(
                 || !same_emphasis(prev, next))
     };
 
+    // This pass joins in x order, which reverses right-to-left pieces and fixes the order of
+    // the punctuation and numbers around them too early. Rows with right-to-left text wait for
+    // the line pass (`join_rtl_line`).
+    let rtl_rows: HashSet<i64> = items
+        .iter()
+        .filter(|p| has_rtl_text(p))
+        .flat_map(|p| (-1..=1).map(move |d| (p, d)))
+        .map(|(p, d)| snap_y(p.item.y) + d)
+        .collect();
+
+    let rtl_page = !rtl_rows.is_empty()
+        && crate::bidi::is_rtl_pieces(items.iter().map(|p| p.item.text.as_str()));
+
     let mut merged_items: Vec<ProjectedTextItem> = Vec::with_capacity(items.len());
     for mut cur in items.drain(..) {
         let should_merge = merged_items
             .last()
+            .filter(|_| rtl_rows.is_empty() || !rtl_rows.contains(&snap_y(cur.item.y)))
             .map(|prev| {
                 can_merge(
                     prev,
@@ -1014,7 +1016,128 @@ fn form_lines(
         has_digit
     }
 
+    /// Join the pieces of a line that holds right-to-left text.
+    ///
+    /// Pieces a word space or less apart form a cluster, one phrase or cell. Which pieces join
+    /// is decided from the page alone, before any order, so a phrase never joins across a
+    /// column gap and columns keep their place on the grid. Each cluster is then read in its
+    /// own direction ([`crate::bidi::reading_order`]).
+    fn join_rtl_line(
+        mut line: Vec<ProjectedTextItem>,
+        rtl_page: bool,
+        keep_style_pieces: &dyn Fn(&TextItem, &TextItem) -> bool,
+    ) -> Vec<ProjectedTextItem> {
+        /// A wide word space, as a share of the type size. Item boxes hug the ink, so the
+        /// letters' side bearings add to the font's own space (0.32 em in DejaVu Sans).
+        const WORD_SPACE_EM: f32 = 0.45;
+        let gap = |l: &ProjectedTextItem, r: &ProjectedTextItem| r.item.x - l.item.x - l.item.width;
+        let is_script = |p: &ProjectedTextItem| p.item.sup || p.item.sub;
+        let joins = |l: &ProjectedTextItem, r: &ProjectedTextItem| {
+            let (a, b) = (&l.item, &r.item);
+            // Boxes of words with and without tall letters start at different heights on one
+            // baseline, so pieces side by side share a line when their boxes mostly overlap.
+            let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+            let same_line = (a.y - b.y).abs() <= 1.5
+                || (!is_script(l) && !is_script(r) && overlap >= 0.5 * a.height.min(b.height));
+            let gap = gap(l, r);
+            let decimal_tail = (-2.0..=1.0).contains(&gap)
+                && a.text.ends_with(|c: char| c.is_ascii_digit())
+                && b.text
+                    .strip_prefix('.')
+                    .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()));
+            let two_numbers = looks_like_table_number(&a.text) && looks_like_table_number(&b.text);
+            let char_width = a.width / a.text.chars().count().max(1) as f32;
+            let em = a.font_height.unwrap_or(a.height);
+            same_line
+                && (decimal_tail
+                    || (!two_numbers
+                        && (gap <= MERGE_THRESHOLD || gap < char_width.max(WORD_SPACE_EM * em))))
+        };
+
+        line.sort_by(|a, b| a.item.x.total_cmp(&b.item.x));
+        let mut clusters: Vec<Vec<ProjectedTextItem>> = Vec::new();
+        for item in line {
+            match clusters.last_mut() {
+                Some(c) if joins(&c[c.len() - 1], &item) => c.push(item),
+                _ => clusters.push(vec![item]),
+            }
+        }
+
+        let join = |cluster: Vec<ProjectedTextItem>| -> ProjectedTextItem {
+            // Pieces the document gives from right to left are read so, whatever their letters:
+            // an Arabic sentence can hold more Latin letters than Arabic ones, and "SAR 75.00"
+            // on the page, far from its label, holds no Arabic at all. Any other order says
+            // little (Chrome draws right-to-left lines from their left end), so letters decide.
+            let given_right_to_left = cluster
+                .windows(2)
+                .all(|w| w[0].stream_index > w[1].stream_index);
+            // On a right-to-left page a phrase that starts and ends in right-to-left text reads
+            // so around the Latin in it, even when that has more letters.
+            let mut ends = cluster
+                .iter()
+                .filter_map(|p| crate::bidi::piece_rtl(&p.item.text));
+            let rtl_ends = ends.next() == Some(true) && ends.next_back() == Some(true);
+            let rtl = given_right_to_left
+                || (rtl_page && rtl_ends)
+                || crate::bidi::is_rtl_pieces(cluster.iter().map(|p| p.item.text.as_str()));
+            let pieces: Vec<_> = cluster
+                .iter()
+                .map(|p| crate::bidi::Piece::of(&p.item))
+                .collect();
+            let order = crate::bidi::reading_order(&pieces, rtl);
+            // room between two pieces that follow each other in reading order
+            let gaps: Vec<f32> = cluster.windows(2).map(|w| gap(&w[0], &w[1])).collect();
+            let room = |(a, _): (usize, bool), (b, b_in_run): (usize, bool)| {
+                // Into or out of a run against the line the two may not be neighbours; the
+                // room is beside the one outside the run, on the side of the other.
+                let (from, to) = if b_in_run { (a, b) } else { (b, a) };
+                gaps[if to > from { from } else { from - 1 }]
+            };
+            let seps: Vec<&'static str> = order
+                .windows(2)
+                .map(|w| {
+                    let (a, b) = (&cluster[w[0].0], &cluster[w[1].0]);
+                    let room = if w[0].1 == w[1].1 && w[0].0.abs_diff(w[1].0) == 1 {
+                        gaps[w[0].0.min(w[1].0)]
+                    } else {
+                        room(w[0], w[1])
+                    };
+                    let words_apart = room > 0.0
+                        && a.item.text.ends_with(char::is_alphabetic)
+                        && b.item.text.starts_with(char::is_alphabetic);
+                    if room > MERGE_THRESHOLD || words_apart {
+                        " "
+                    } else {
+                        trailing_sep(a)
+                    }
+                })
+                .collect();
+
+            let mut cluster: Vec<Option<ProjectedTextItem>> =
+                cluster.into_iter().map(Some).collect();
+            let mut ordered = order.iter().filter_map(|&(i, _)| cluster[i].take());
+            let mut joined = ordered.next().expect("a cluster has a piece");
+            for (mut next, sep) in ordered.zip(seps) {
+                if keep_style_pieces(&joined.item, &next.item) {
+                    record_style_piece(&mut joined.item, &next.item, sep);
+                }
+                let bbox = merge_bbox(&joined, &next);
+                (joined.item.x, joined.item.y) = (bbox.0, bbox.1);
+                (joined.item.width, joined.item.height) = (bbox.2, bbox.3);
+                append_text(&mut joined, &next, sep);
+                joined.item.words.append(&mut next.item.words);
+                merge_orig_bbox(&mut joined, &next);
+            }
+            joined
+        };
+        clusters.into_iter().map(join).collect()
+    }
+
     for line in lines.iter_mut() {
+        if line.iter().any(has_rtl_text) {
+            *line = join_rtl_line(std::mem::take(line), rtl_page, &keep_style_pieces);
+            continue;
+        }
         let mut merged_line: Vec<ProjectedTextItem> = Vec::with_capacity(line.len());
         for mut item in line.drain(..) {
             if let Some(prev) = merged_line.last_mut() {
@@ -3442,7 +3565,9 @@ fn project_pages(pages: Vec<Page>, style_runs: bool) -> Vec<ParsedPage> {
             let projection_boxes = page
                 .text_items
                 .iter()
-                .map(|item| ProjectedTextItem {
+                .enumerate()
+                .map(|(stream_index, item)| ProjectedTextItem {
+                    stream_index,
                     orig_x: item.x,
                     orig_y: item.y,
                     orig_width: item.width,
@@ -3671,7 +3796,9 @@ fn mark_script_items(line: &mut [ProjectedTextItem]) {
         let it = &mut p.item;
         let n = it.text.trim().chars().count();
         let (gy, gh) = geom(it);
-        if n == 0 || n > 6 || gh > body_h * 0.78 {
+        // Right-to-left scripts have no raised letters, and the box of a short word without
+        // tall letters ("سنة") looks like one.
+        if n == 0 || n > 6 || gh > body_h * 0.78 || it.text.chars().any(crate::bidi::is_rtl_char) {
             continue;
         }
         let bottom = gy + gh;
@@ -6167,17 +6294,21 @@ fn build_one_line(
 
     // Join the line in reading order. PDFium already hands back each item's
     // characters in logical order, so a right-to-left line only needs its
-    // *items* walked right-to-left across the page — otherwise an invoice line
+    // *items* walked in reading order — otherwise an invoice line
     // like "المجموع الفرعي: 75.00 SAR" comes out as "SAR 75.00 المجموع الفرعي:",
     // detaching every label from its value. Direction is decided from the
     // assembled line, so a neutral-only line (pure digits) stays LTR and every
     // left-to-right document takes exactly the path it took before.
     let rtl = crate::bidi::is_rtl_pieces(piece_texts.iter().copied());
-    if rtl {
-        piece_texts.reverse();
-    }
+    let pieces: Vec<_> = sorted
+        .iter()
+        .map(|&i| crate::bidi::Piece::of(&items[i].item))
+        .collect();
+    let piece_texts = crate::bidi::reading_order(&pieces, rtl)
+        .into_iter()
+        .map(|(i, _)| pieces[i].text);
     let mut text = String::new();
-    for piece in &piece_texts {
+    for piece in piece_texts {
         if !text.is_empty() && !text.ends_with(' ') {
             text.push(' ');
         }
@@ -6381,6 +6512,7 @@ mod tests {
             orig_width: width,
             orig_height: height,
             orig_rotation: 0.0,
+            stream_index: 0,
         }
     }
 
@@ -6437,6 +6569,7 @@ mod tests {
             orig_width: w,
             orig_height: h,
             orig_rotation: 0.0,
+            stream_index: 0,
         }
     }
 
@@ -6481,6 +6614,42 @@ mod tests {
         let lines: Vec<String> = text.lines().map(words).collect();
         assert!(lines.iter().any(|l| l == "Hong Kong"), "{text}");
         assert!(lines.iter().any(|l| l == "described in"), "{text}");
+    }
+
+    #[test]
+    fn phrase_between_arabic_words_reads_right_to_left_on_an_arabic_page() {
+        // The Latin words have more letters than the Arabic ones around them.
+        let line = |y: f32| {
+            vec![
+                item_at("للمزيد", 392.2, y, 25.4, 12.0),
+                item_at("Microsoft Excel", 422.1, y, 99.3, 12.0),
+                item_at("راجع", 526.0, y, 22.2, 12.0),
+            ]
+        };
+        let read = |mut items: Vec<ProjectedTextItem>| {
+            let lines = form_lines(&mut items, 6.0, 12.0, 612.0, 792.0, false);
+            assert_eq!(lines[0].len(), 1);
+            lines[0][0].item.text.clone()
+        };
+        let mut page = line(100.0);
+        page.push(item_at(
+            "هذا نص طويل في العمود الأول",
+            300.0,
+            140.0,
+            248.0,
+            12.0,
+        ));
+        assert_eq!(read(page), "راجع Microsoft Excel للمزيد");
+        // on an English page the letters decide
+        let mut page = line(100.0);
+        page.push(item_at(
+            "a long line of English text",
+            60.0,
+            140.0,
+            248.0,
+            12.0,
+        ));
+        assert_eq!(read(page), "للمزيد Microsoft Excel راجع");
     }
 
     #[test]

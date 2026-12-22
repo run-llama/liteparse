@@ -2578,7 +2578,7 @@ fn extract_page_text_items_pass(
     // With the fork's batch API both prescans fold into one chunked pass;
     // otherwise they each walk the page with per-char FFI calls.
     let mut char_chunks = CharInfoChunks::new(text_page);
-    let (skip_invisible, garbage_fonts, rtl_actual_text) = match char_chunks.as_mut() {
+    let (skip_invisible, garbage_fonts, rtl_actual_text, rtl_text) = match char_chunks.as_mut() {
         Some(chunks) => prescan_page_batched(chunks, char_count),
         None => (
             should_skip_invisible(text_page, char_count),
@@ -2586,6 +2586,9 @@ fn extract_page_text_items_pass(
             (0..char_count).any(|i| {
                 let c = text_page.char_at_unchecked(i);
                 c.char_code() == 0 && !c.is_generated() && is_actual_text_rtl(c.unicode())
+            }),
+            (0..char_count).any(|i| {
+                char::from_u32(text_page.char_at_unchecked(i).unicode()).is_some_and(is_rtl_char)
             }),
         ),
     };
@@ -2616,6 +2619,12 @@ fn extract_page_text_items_pass(
     } else {
         None
     };
+    // PDFium turns Latin runs around in right-to-left lines: read them as they are drawn.
+    let line_order = if rtl_text {
+        crate::run_order::drawn_order(text_page, line_order.as_deref()).or(line_order)
+    } else {
+        line_order
+    };
     let steps = line_order.as_ref().map_or(char_count as usize, Vec::len);
     for step in 0..steps {
         let i = match line_order.as_ref().map(|o| o[step]) {
@@ -2623,6 +2632,10 @@ fn extract_page_text_items_pass(
             Some(crate::actual_text::Step::Char(i)) => i,
             Some(crate::actual_text::Step::Space) => {
                 seg.mark_pending_space(false, u32::from(' '));
+                continue;
+            }
+            Some(crate::actual_text::Step::Break) => {
+                seg.flush(&mut items);
                 continue;
             }
         };
@@ -5008,8 +5021,9 @@ fn is_actual_text_rtl(unicode: u32) -> bool {
 fn prescan_page_batched(
     chunks: &mut CharInfoChunks<'_, '_, '_>,
     char_count: i32,
-) -> (bool, std::collections::HashSet<usize>, bool) {
+) -> (bool, std::collections::HashSet<usize>, bool, bool) {
     let mut rtl_actual_text = false;
+    let mut rtl_text = false;
     let mut visible = 0u32;
     let mut invisible = 0u32;
     let mut counts: std::collections::HashMap<usize, (u32, u32)> = std::collections::HashMap::new();
@@ -5022,6 +5036,7 @@ fn prescan_page_batched(
         };
         let unicode = rec.unicode;
         let generated = rec.char_type == CHAR_TYPE_GENERATED;
+        rtl_text |= char::from_u32(unicode).is_some_and(is_rtl_char);
         rtl_actual_text |= rec.char_type == CHAR_TYPE_ACTUAL_TEXT && is_actual_text_rtl(unicode);
 
         // Visible/invisible tally (mirrors `should_skip_invisible`).
@@ -5072,7 +5087,7 @@ fn prescan_page_batched(
         .filter(|&(_, (total, suspicious))| total >= 20 && suspicious * 10 >= total)
         .map(|(key, _)| key)
         .collect();
-    (skip_invisible, garbage_fonts, rtl_actual_text)
+    (skip_invisible, garbage_fonts, rtl_actual_text, rtl_text)
 }
 
 /// A font's own line box (ascent − descent, per em) above which its vertical metrics are treated
