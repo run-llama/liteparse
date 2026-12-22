@@ -117,7 +117,8 @@ impl<'a> Piece<'a> {
 /// Whether text holds a right-to-left letter that is part of right-to-left text. A font with a
 /// broken mapping turns odd glyphs of a left-to-right page into Arabic letters, which then stand
 /// against Latin letters, control characters or replacement characters ("Ǐ˛ƧƵ\u{3}ۋ\u{3}À");
-/// those do not count.
+/// those do not count. Neither does an accent without a letter (a TeX hook arrow decodes to
+/// U+0592).
 pub(crate) fn has_rtl_word(chars: impl IntoIterator<Item = char>) -> bool {
     let broken = |c: char| is_strong_ltr_char(c) || c.is_control() || c == '\u{FFFD}';
     let line_end = |c: char| matches!(c, '\r' | '\n' | '\t');
@@ -129,7 +130,7 @@ pub(crate) fn has_rtl_word(chars: impl IntoIterator<Item = char>) -> bool {
         if open && !is_broken {
             return true;
         }
-        open = is_rtl_char(c) && !before_broken;
+        open = is_rtl_char(c) && c.is_alphabetic() && !before_broken;
         before_broken = is_broken;
     }
     open
@@ -267,6 +268,7 @@ mod tests {
         assert!(has("المجموع\r\n"));
         assert!(!has("\u{1cf}\u{2db}\u{1a7}\u{3}\u{6cb}\u{3}\u{c0}\u{1b5}"));
         assert!(!has("\u{1ff}\u{629}\u{3}"));
+        assert!(!has("(C) \u{592} H"));
         assert!(!has("Total due 75.00"));
     }
 
