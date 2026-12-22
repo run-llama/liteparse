@@ -63,7 +63,7 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
             target
-          key: ${{ runner.os }}-cargo-wasm-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-wasm-release-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       - name: Install wasm-pack
         run: cargo install wasm-pack --locked

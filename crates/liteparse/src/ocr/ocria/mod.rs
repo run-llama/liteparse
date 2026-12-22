@@ -769,6 +769,15 @@ impl OcriaEngine {
                 }
             }
         }
+        // a glyph the detector boxed again inside its own line reads twice
+        let texts: Vec<&str> = reads.iter().map(|r| r.0.as_str()).collect();
+        let echo = page::nested_echoes(&boxes, &texts);
+        if echo.iter().any(|&e| e) {
+            let mut k = 0;
+            boxes.retain(|_| (!echo[k], k += 1).0);
+            let mut k = 0;
+            reads.retain(|_| (!echo[k], k += 1).0);
+        }
         let n_lines = boxes.len();
         // a cell's symbol in a row of text: no letter or digit, and still no junk
         let mut symbol: Vec<bool> = boxes

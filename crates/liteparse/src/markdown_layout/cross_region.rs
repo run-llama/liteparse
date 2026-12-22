@@ -58,6 +58,12 @@ const CR_PROSE_LEAF_MIN_CHARS: f32 = 16.0;
 /// "8.33 ± 0.24Å") however long its cells run. Prose, address and name-card leaves stay
 /// under 0.2; a contact card's "Email:" line keeps it prose despite the phone numbers.
 const CR_CODE_LEAF_MIN_DIGIT_FRAC: f32 = 0.3;
+/// A long-text leaf beside this many value columns whose rows share its baselines is a
+/// table's description column ("Update of the price calculation"), not prose.
+const CR_LABEL_LEAF_MIN_VALUE_COLS: usize = 2;
+/// A value column: this fraction or more of its lines are mostly digits (the rest leaves
+/// room for its header cell) and sit on a baseline of the description column.
+const CR_VALUE_COL_MIN_FRAC: f32 = 0.8;
 /// A prose side is dominated by single-cell lines: when this fraction or more
 /// of a side's lines split into ≥2 cells, it's a sliced table half (row
 /// fragments with internal column gaps), not flowing text.
@@ -210,6 +216,26 @@ fn is_code_leaf(lines: &[&ProjectedLine]) -> bool {
         }
     }
     digits as f32 >= CR_CODE_LEAF_MIN_DIGIT_FRAC * alnum as f32
+}
+
+/// A column of short values ("88,74", "2,528") whose rows line up with the lines of `labels`.
+fn is_value_column_of(values: &[ProjectedLine], labels: &[ProjectedLine]) -> bool {
+    if values.len() < CR_MIN_ALIGNED_ROWS {
+        return false;
+    }
+    let center = |l: &ProjectedLine| l.bbox.y + l.bbox.height * 0.5;
+    let is_value = |l: &ProjectedLine| {
+        let text = l.text.trim();
+        let digits = text.chars().filter(char::is_ascii_digit).count();
+        let alnum = text.chars().filter(|c| c.is_alphanumeric()).count();
+        digits > 0 && digits * 2 >= alnum && (text.chars().count() as f32) < CR_PROSE_LEAF_MIN_CHARS
+    };
+    let aligned = |v: &ProjectedLine| {
+        let tol = CR_ROW_TOL_FACTOR * v.bbox.height.max(1.0);
+        labels.iter().any(|l| (center(l) - center(v)).abs() <= tol)
+    };
+    let hits = values.iter().filter(|v| is_value(v) && aligned(v)).count();
+    hits as f32 >= CR_VALUE_COL_MIN_FRAC * values.len() as f32
 }
 
 fn side_looks_like_prose(side: &[&ProjectedLine], side_x0: f32, side_x1: f32) -> bool {
@@ -768,20 +794,52 @@ pub(super) fn find_cross_region_table_merge(lines: &[ProjectedLine]) -> Option<C
             // A side made of several leaves (two columns left of a third) is judged leaf by
             // leaf as well: lumped together its lines fill only part of the side's width. A
             // leaf holding one table column fills its own width too, so a prose leaf must also
-            // run to sentence-length lines of words, not codes.
+            // run to sentence-length lines of words, not codes, and not be the description
+            // column of the value columns beside it.
+            // Values belong to the nearest long-text column: a body column beside a table can
+            // share its baselines, but the table's own labels stand between them.
+            let median_chars = |k: usize| {
+                median(
+                    lines[leaves[k].start..leaves[k].end]
+                        .iter()
+                        .map(|l| l.text.trim().chars().count() as f32)
+                        .collect(),
+                )
+            };
+            let describes_value_columns = |k: usize| {
+                let own = &lines[leaves[k].start..leaves[k].end];
+                let center = |o: usize| (leaves[o].x0 + leaves[o].x1) * 0.5;
+                let text_between = |o: usize| {
+                    let (lo, hi) = (center(k).min(center(o)), center(k).max(center(o)));
+                    set_leaves.iter().any(|&m| {
+                        m != k
+                            && m != o
+                            && center(m) > lo
+                            && center(m) < hi
+                            && leaves[m].y0 < leaves[o].y1
+                            && leaves[m].y1 > leaves[o].y0
+                            && median_chars(m) >= CR_PROSE_LEAF_MIN_CHARS
+                    })
+                };
+                let value_cols = set_leaves
+                    .iter()
+                    .filter(|&&o| {
+                        o != k
+                            && is_value_column_of(&lines[leaves[o].start..leaves[o].end], own)
+                            && !text_between(o)
+                    })
+                    .count();
+                value_cols >= CR_LABEL_LEAF_MIN_VALUE_COLS
+            };
             let leaf_is_prose = || {
                 set_leaves.len() > 2
                     && set_leaves.iter().any(|&k| {
                         let leaf = &leaves[k];
                         let ls: Vec<&ProjectedLine> = lines[leaf.start..leaf.end].iter().collect();
-                        let chars = median(
-                            ls.iter()
-                                .map(|l| l.text.trim().chars().count() as f32)
-                                .collect(),
-                        );
-                        chars >= CR_PROSE_LEAF_MIN_CHARS
+                        median_chars(k) >= CR_PROSE_LEAF_MIN_CHARS
                             && !is_code_leaf(&ls)
                             && side_looks_like_prose(&ls, leaf.x0, leaf.x1)
+                            && !describes_value_columns(k)
                     })
             };
             if side_looks_like_prose(&left_lines, lx0, lx1)
@@ -1275,6 +1333,78 @@ mod tests {
         assert!(m.merged[0].text.contains("17"));
         assert!(m.merged[0].text.contains("CHUJP 347u8,4 O845AP"));
         assert!(m.merged[0].text.contains("13120,09"));
+    }
+
+    /// One leaf per column, as the XY-cut leaves a borderless table.
+    fn column_leaves(columns: &[(f32, [&str; 5])]) -> Vec<ProjectedLine> {
+        let mut lines = Vec::new();
+        for (column, (x, body)) in columns.iter().enumerate() {
+            for (row, text) in body.iter().enumerate() {
+                lines.push(at_region(
+                    line_with_spans(&[(text, *x)], 100.0 + row as f32 * 12.0, 8.0),
+                    &[column as u16, 0],
+                ));
+            }
+        }
+        lines
+    }
+
+    const DESCRIPTIONS: [&str; 5] = [
+        "Description of the work",
+        "Update of the price list",
+        "Setup of the approval flow",
+        "Review of delivery notices",
+        "Changes to stock overview",
+    ];
+
+    /// An invoice's description column is words, but its rows carry a quantity and an amount:
+    /// it must not veto the row merge (#830).
+    #[test]
+    fn description_column_beside_value_columns_does_not_read_as_prose() {
+        let lines = column_leaves(&[
+            (40.0, DESCRIPTIONS),
+            (190.0, ["Person", "EVE", "ANN", "ANN", "BOB"]),
+            (270.0, ["Quantity", "2,528", "9,174", "3,526", "6,289"]),
+            (350.0, ["Amount", "542,61", "851,79", "477,36", "339,41"]),
+        ]);
+        let m = find_cross_region_table_merge(&lines).expect("descriptions should not veto");
+        let row = &m.merged[1].text;
+        assert!(row.contains("Update of the price list"));
+        assert!(row.contains("2,528") && row.contains("542,61"));
+    }
+
+    /// A body column whose lines share a table's baselines is not its description column: the
+    /// table's own labels stand between it and the values.
+    #[test]
+    fn prose_beside_a_labelled_table_still_vetoes() {
+        let lines = column_leaves(&[
+            (
+                40.0,
+                [
+                    "not have a material impact",
+                    "on our tax rate for 2024.",
+                    "We expect more guidance to",
+                    "be issued by the OECD and",
+                    "various jurisdictions soon",
+                ],
+            ),
+            (190.0, DESCRIPTIONS),
+            (320.0, ["2024", "9,426", "10,554", "19,980", "14,923"]),
+            (380.0, ["2023", "8,571", "9,469", "18,040", "11,555"]),
+        ]);
+        assert!(find_cross_region_table_merge(&lines).is_none());
+    }
+
+    /// A single column of figures is no evidence of a table: the prose veto stands.
+    #[test]
+    fn prose_beside_one_value_column_still_vetoes() {
+        let lines = column_leaves(&[
+            (40.0, DESCRIPTIONS),
+            (190.0, ["Person", "EVE", "ANN", "ANN", "BOB"]),
+            (270.0, ["Region", "north", "south", "east", "west"]),
+            (350.0, ["Amount", "542,61", "851,79", "477,36", "339,41"]),
+        ]);
+        assert!(find_cross_region_table_merge(&lines).is_none());
     }
 
     #[test]
