@@ -120,7 +120,7 @@ jobs:
             ~/Library/Caches/pdfium-rs
             ${{ runner.os == 'Windows' && format('{0}\pdfium-rs', env.LOCALAPPDATA) || '' }}
             target
-          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-node-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-node-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       - name: Install dependencies
         working-directory: packages/node
@@ -158,28 +158,10 @@ jobs:
             node:20-alpine \
             /work/scripts/build-musl-node.sh
 
-      - name: Copy pdfium dylib (Unix)
-        if: runner.os != 'Windows'
+      - name: Copy pdfium dylib
         working-directory: packages/node
-        run: bash scripts/copy-pdfium.sh .
-
-      - name: Copy pdfium dylib (Windows)
-        if: runner.os == 'Windows'
-        working-directory: packages/node
-        shell: pwsh
-        run: |
-          $cacheBase = "$env:LOCALAPPDATA\pdfium-rs"
-          if (-not (Test-Path $cacheBase)) {
-            $cacheBase = "$env:USERPROFILE\.cache\pdfium-rs"
-          }
-          $dll = Get-ChildItem -Path $cacheBase -Recurse -Filter "pdfium.dll" | Select-Object -First 1
-          if ($dll) {
-            Copy-Item $dll.FullName -Destination ".\pdfium.dll"
-            Write-Host "Copied $($dll.FullName) -> .\pdfium.dll"
-          } else {
-            Write-Error "Could not find pdfium.dll in cache"
-            exit 1
-          }
+        shell: bash
+        run: bash scripts/copy-pdfium.sh . ${{ matrix.target }}
 
       - name: Build TypeScript
         working-directory: packages/node
@@ -300,7 +282,7 @@ jobs:
             ~/.cache/pdfium-rs
             ~/Library/Caches/pdfium-rs
             target
-          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-cli-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-cli-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       - name: Build
         if: ${{ !matrix.use-glibc-container }}
