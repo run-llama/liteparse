@@ -1367,6 +1367,69 @@ fn squeeze_cols(cells: &mut Vec<GridCell>, head: &[usize], n_cols: &mut usize, h
     }
 }
 
+/// An accounting format prints a zero as a dash padded in from the cell's right edge, clear of
+/// the right-aligned values above and below, so a column's dashes can come out as a column of
+/// their own beside its values (issue #753). A column whose body holds only dashes folds into a
+/// neighbour holding numbers when no body row fills both, the two sit within 1.5 line heights,
+/// and the dashes have no header cell of their own.
+fn fold_dash_cols(cells: &mut Vec<GridCell>, head: &[usize], n_cols: &mut usize, hh: f64) {
+    let is_dash = |t: &str| matches!(t.trim(), "-" | "–" | "—");
+    let body = |cells: &[GridCell], q: usize| -> Vec<usize> {
+        (0..cells.len())
+            .filter(|&k| {
+                let c = &cells[k];
+                c.c0 == q
+                    && c.c1 == q
+                    && c.r0 == c.r1
+                    && !head.contains(&c.r0)
+                    && !c.text.trim().is_empty()
+            })
+            .collect()
+    };
+    let mut q = 0;
+    while *n_cols >= 3 && q < *n_cols {
+        let dashes = body(cells, q);
+        let own_head = cells
+            .iter()
+            .any(|c| c.c0 == q && c.c1 == q && head.contains(&c.r0) && !c.text.trim().is_empty());
+        if dashes.is_empty() || own_head || !dashes.iter().all(|&k| is_dash(&cells[k].text)) {
+            q += 1;
+            continue;
+        }
+        let mut best: Option<(f64, usize)> = None;
+        for t in [q.wrapping_sub(1), q + 1] {
+            if t >= *n_cols {
+                continue;
+            }
+            let vals = body(cells, t);
+            if !vals.iter().any(|&k| is_number(&cells[k].text))
+                || vals
+                    .iter()
+                    .any(|&k| dashes.iter().any(|&d| cells[d].r0 == cells[k].r0))
+            {
+                continue;
+            }
+            let mut gap = f64::INFINITY;
+            for &d in &dashes {
+                for &v in &vals {
+                    let (a, b) = (cells[d].bx, cells[v].bx);
+                    gap = gap.min((a[0] - b[2]).max(b[0] - a[2]).max(0.0));
+                }
+            }
+            if gap < 1.5 * hh && best.is_none_or(|(g, _)| gap < g) {
+                best = Some((gap, t));
+            }
+        }
+        match best {
+            Some((_, t)) => {
+                fold_col(cells, q, t);
+                *n_cols -= 1;
+            }
+            None => q += 1,
+        }
+    }
+}
+
 fn fold_col(cells: &mut Vec<GridCell>, k: usize, t: usize) {
     let movers: Vec<usize> = (0..cells.len())
         .filter(|&i| cells[i].c0 == k && cells[i].c1 == k)
@@ -1663,6 +1726,7 @@ pub fn decode_grid(units: &[DUnit], idx: &[usize], l: &Logits, opt: &DecodeOptio
     if opt.squeeze {
         let hh = median_h(units, idx.iter().copied());
         squeeze_cols(&mut placed, &head_rows, &mut n_cols, hh);
+        fold_dash_cols(&mut placed, &head_rows, &mut n_cols, hh);
     }
     let mut head_rows = head_rows;
     let mut n_rows = n_rows0;
@@ -2301,6 +2365,54 @@ mod tests {
             .collect();
         g.merge_unruled_rows(&rules);
         assert_eq!(g.n_rows, 5);
+    }
+
+    #[test]
+    fn dash_column_folds_into_its_values() {
+        // issue #753: accounting zeros ("-") padded in from the right edge, clear of the counts
+        let cell = |r: usize, c0: usize, c1: usize, t: &str, x0: f64, x1: f64| GridCell {
+            r0: r,
+            c0,
+            r1: r,
+            c1,
+            text: t.into(),
+            bx: [x0, 10.0 * r as f64, x1, 10.0 * r as f64 + 4.0],
+        };
+        let mut cells = vec![
+            cell(0, 0, 0, "Dato", 0.0, 40.0),
+            cell(0, 1, 2, "Numero di asseverazioni", 695.0, 726.0),
+            cell(0, 3, 3, "Totale", 730.0, 778.0),
+            cell(1, 0, 0, "Dato Nazionale", 0.0, 40.0),
+            cell(1, 2, 2, "5", 723.4, 725.7),
+            cell(1, 3, 3, "€ 1.056.066,97", 750.0, 786.0),
+            cell(2, 0, 0, "Abruzzo", 0.0, 40.0),
+            cell(2, 1, 1, "-", 718.6, 719.9),
+            cell(2, 3, 3, "€ 0,00", 767.0, 781.0),
+            cell(3, 0, 0, "Calabria", 0.0, 40.0),
+            cell(3, 2, 2, "1", 723.6, 725.0),
+            cell(3, 3, 3, "€ 516.784,76", 752.0, 781.0),
+        ];
+        let mut n_cols = 4;
+        fold_dash_cols(&mut cells, &[0], &mut n_cols, 4.0);
+        assert_eq!(n_cols, 3);
+        let col1: Vec<&str> = cells
+            .iter()
+            .filter(|c| c.c0 == 1 && c.c1 == 1 && c.r0 > 0)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(col1, ["5", "-", "1"]);
+        // a dash column with a header of its own is a column
+        let mut cells2 = cells.clone();
+        cells2.push(cell(0, 4, 4, "Note", 800.0, 820.0));
+        cells2.push(cell(1, 4, 4, "-", 805.0, 806.0));
+        cells2.push(cell(2, 4, 4, "-", 805.0, 806.0));
+        let mut n = 5;
+        cells2
+            .iter_mut()
+            .filter(|c| c.c0 == 1 && c.c1 == 2)
+            .for_each(|c| c.c1 = 1);
+        fold_dash_cols(&mut cells2, &[0], &mut n, 4.0);
+        assert_eq!(n, 5);
     }
 
     /// The exhaustive average linkage `avg_link` replaced (rescans every live pair per merge):
