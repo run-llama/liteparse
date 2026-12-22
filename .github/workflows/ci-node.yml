@@ -143,7 +143,7 @@ jobs:
             ~/.cache/pdfium-rs
             ~/Library/Caches/pdfium-rs
             target
-          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-node-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-node-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source and keeps
       # the result outside target/, so the cargo cache above never covers it and every build
@@ -223,28 +223,10 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo/registry" "$HOME/.cargo/git" \
             "$HOME/.cache/pdfium-rs" "$HOME/.tesseract-rs-musl" "$GITHUB_WORKSPACE"
 
-      - name: Copy pdfium dylib (Unix)
-        if: runner.os != 'Windows'
+      - name: Copy pdfium dylib
         working-directory: packages/node
-        run: bash scripts/copy-pdfium.sh .
-
-      - name: Copy pdfium dylib (Windows)
-        if: runner.os == 'Windows'
-        working-directory: packages/node
-        shell: pwsh
-        run: |
-          $cacheBase = "$env:LOCALAPPDATA\pdfium-rs"
-          if (-not (Test-Path $cacheBase)) {
-            $cacheBase = "$env:USERPROFILE\.cache\pdfium-rs"
-          }
-          $dll = Get-ChildItem -Path $cacheBase -Recurse -Filter "pdfium.dll" | Select-Object -First 1
-          if ($dll) {
-            Copy-Item $dll.FullName -Destination ".\pdfium.dll"
-            Write-Host "Copied $($dll.FullName) -> .\pdfium.dll"
-          } else {
-            Write-Error "Could not find pdfium.dll in cache"
-            exit 1
-          }
+        shell: bash
+        run: bash scripts/copy-pdfium.sh . ${{ matrix.target }}
 
       - name: Build TypeScript
         working-directory: packages/node

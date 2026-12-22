@@ -45,7 +45,7 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
             target
-          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
       # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source outside
       # target/, so the cargo cache never covered it. Shared with build-and-test (ubuntu-latest)
       # and e2e-output.yml: same image, same build.
@@ -95,7 +95,7 @@ jobs:
             ~/Library/Caches/pdfium-rs
             ${{ runner.os == 'Windows' && format('{0}\pdfium-rs', env.LOCALAPPDATA) || '' }}
             target
-          key: ${{ matrix.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-cargo-build-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source and keeps
       # the result outside target/, so the cargo cache above never covers it and every job

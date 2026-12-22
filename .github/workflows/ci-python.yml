@@ -144,7 +144,7 @@ jobs:
             target
           # matrix.os, not runner.os: x86_64-apple-darwin now builds on Apple silicon, and its
           # target/ (build scripts compiled for the host) must not be shared with an Intel runner.
-          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-python-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.target }}-cargo-python-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source and keeps
       # the result outside target/, so the cargo cache above never covers it and every build

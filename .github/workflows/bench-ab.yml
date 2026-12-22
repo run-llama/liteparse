@@ -144,7 +144,7 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
             target
-          key: ${{ runner.os }}-cargo-bench-ab-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-bench-ab-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
           restore-keys: ${{ runner.os }}-cargo-bench-ab-
 
       - name: Read tesseract-rs version
@@ -167,9 +167,12 @@ jobs:
         run: |
           cargo build --release -p liteparse --bin lit
           # lit loads PDFium at run time and looks next to its own executable
-          # (the build's copy in target/release/deps isn't always made; the download cache always has it)
-          lib=$(find target/release ~/.cache/pdfium-rs -name libpdfium.so -print -quit)
-          test -n "$lib"
+          # (the build's copy in target/release/deps isn't always made; the download cache always has it).
+          # Only this side's pinned release: the restored cache can hold others.
+          tag=$(sed -n -E 's/^const PDFIUM_RELEASE_TAG: &str = "([^"]+)";.*/\1/p' crates/pdfium-sys/build.rs)
+          test -n "$tag"
+          lib=~/.cache/pdfium-rs/${tag//\//_}/pdfium-linux-x64/lib/libpdfium.so
+          test -f "$lib"
           mkdir -p dist && cp target/release/lit "$lib" dist/
           dist/lit --version
 

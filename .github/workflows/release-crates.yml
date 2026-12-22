@@ -54,7 +54,7 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
             target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       - name: Publish to crates.io
         run: |
@@ -143,7 +143,7 @@ jobs:
             ~/Library/Caches/pdfium-rs
             ${{ runner.os == 'Windows' && format('{0}\pdfium-rs', env.LOCALAPPDATA) || '' }}
             target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-release-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       - name: Build
         if: ${{ !matrix.use-glibc-container }}
@@ -169,26 +169,15 @@ jobs:
           mkdir -p staging/${{ matrix.artifact }}
           cp target/${{ matrix.target }}/release/lit staging/${{ matrix.artifact }}/lit
           chmod +x staging/${{ matrix.artifact }}/lit
-          bash packages/node/scripts/copy-pdfium.sh staging/${{ matrix.artifact }}
+          bash packages/node/scripts/copy-pdfium.sh staging/${{ matrix.artifact }} ${{ matrix.target }}
 
       - name: Stage binary and pdfium (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
         run: |
-          New-Item -ItemType Directory -Force -Path "staging/${{ matrix.artifact }}" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/lit.exe" -Destination "staging/${{ matrix.artifact }}/lit.exe"
-          $cacheBase = "$env:LOCALAPPDATA\pdfium-rs"
-          if (-not (Test-Path $cacheBase)) {
-            $cacheBase = "$env:USERPROFILE\.cache\pdfium-rs"
-          }
-          $dll = Get-ChildItem -Path $cacheBase -Recurse -Filter "pdfium.dll" | Select-Object -First 1
-          if ($dll) {
-            Copy-Item $dll.FullName -Destination "staging/${{ matrix.artifact }}/pdfium.dll"
-            Write-Host "Copied $($dll.FullName) -> staging/${{ matrix.artifact }}/pdfium.dll"
-          } else {
-            Write-Error "Could not find pdfium.dll in cache"
-            exit 1
-          }
+          mkdir -p staging/${{ matrix.artifact }}
+          cp target/${{ matrix.target }}/release/lit.exe staging/${{ matrix.artifact }}/lit.exe
+          bash packages/node/scripts/copy-pdfium.sh staging/${{ matrix.artifact }} ${{ matrix.target }}
 
       - name: Package tarball
         shell: bash

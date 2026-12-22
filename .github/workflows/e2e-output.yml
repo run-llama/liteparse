@@ -43,7 +43,7 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
             target
-          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source outside
       # target/, so the cargo cache never covered it. Shared with ci.yml (same image, same build).
@@ -143,7 +143,7 @@ jobs:
             ~/.cargo/git
             ~/.cache/pdfium-rs
             target
-          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('**/Cargo.lock', 'crates/pdfium-sys/build.rs') }}
 
       # tesseract-rs's build script compiles leptonica + tesseract from C/C++ source outside
       # target/, so the cargo cache never covered it. Shared with ci.yml (same image, same build).
