@@ -418,26 +418,37 @@ pub fn classify_page_with_filters(
     } else {
         line_page_boxes(page, lines)
     };
-    for t in &page.model_tables {
-        let b = &t.bbox;
-        let (x0, y0, x1, y1) = (
-            b.x - 1.0,
-            b.y - 1.0,
-            b.x + b.width + 1.0,
-            b.y + b.height + 1.0,
-        );
-        let inside: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                // page coordinates: the model's boxes are in page space, while a projected line's
-                // box can be in the projection's reflowed space (regions re-stacked: a Federal
-                // Register page's lines sat ~780 pt below their text) - its spans keep the page's
-                let o = &pboxes[*i];
-                let (cx, cy) = (o.x + o.width / 2.0, o.y + o.height / 2.0);
-                x0 <= cx && cx <= x1 && y0 <= cy && cy <= y1
+    let sboxes: Vec<Vec<Rect>> = lines
+        .iter()
+        .zip(&pboxes)
+        .map(|(l, pb)| span_page_boxes(page, l, pb))
+        .collect();
+    // Boxes of neighbouring model tables can overlap (side by side, or stacked), and a projected
+    // line can run across two of them. A span is therefore claimed once, over all tables, and
+    // what no table claims is emitted once, after the last of them.
+    let owners = if page.model_tables.len() > 1 {
+        span_table_owners(&page.model_tables, lines, &pboxes, &sboxes)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let contested: std::collections::HashSet<usize> = owners.keys().map(|&(i, _)| i).collect();
+    let mut claims: Vec<TableClaim> = Vec::new();
+    let mut claimed: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for (ti, t) in page.model_tables.iter().enumerate() {
+        // page coordinates: the model's boxes are in page space, while a projected line's
+        // box can be in the projection's reflowed space (regions re-stacked: a Federal
+        // Register page's lines sat ~780 pt below their text)
+        let centred: Vec<usize> = (0..lines.len())
+            .filter(|&i| {
+                let o = &pboxes[i];
+                in_table_box(&t.bbox, o.x + o.width / 2.0, o.y + o.height / 2.0)
             })
-            .map(|(i, _)| i)
+            .collect();
+        let inside: Vec<usize> = (0..lines.len())
+            .filter(|&i| {
+                centred.binary_search(&i).is_ok()
+                    || (0..lines[i].spans.len()).any(|k| owners.get(&(i, k)) == Some(&ti))
+            })
             .collect();
         if inside.is_empty() {
             continue;
@@ -446,9 +457,11 @@ pub fn classify_page_with_filters(
         let mut grid = t.grid.clone();
         // (text item, centre) of each span the table covers, to link to its cell
         let mut covered: Vec<(usize, f32, f32)> = Vec::new();
-        for i in super::table_fix::absorb_header_band(&mut grid, lines, &pboxes, &model_edits) {
+        let band = super::table_fix::absorb_header_band(&mut grid, lines, &pboxes, &model_edits);
+        for &i in &band {
             model_edits.insert(i, None);
             let l = &lines[i];
+            claimed.extend((0..l.spans.len()).map(|k| (i, k)));
             if l.span_item_indices.len() == l.spans.len() {
                 for (sp, &item) in l.spans.iter().zip(&l.span_item_indices) {
                     if !sp.text.trim().is_empty() {
@@ -457,80 +470,91 @@ pub fn classify_page_with_filters(
                 }
             }
         }
-        let t = &crate::table_model::ModelTable {
-            bbox: t.bbox.clone(),
+        // Grid text is matched back to the lines span by span, as multisets (see `match_keys`):
+        // covered spans are the table's, any span whose text the model left outside the table
+        // survives as a (reduced) line, so nothing is silently dropped or emitted twice.
+        let by_word = inside.iter().any(|i| contested.contains(i));
+        let mut pool: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for key in grid.cells.iter().flat_map(|c| match_keys(&c.text, by_word)) {
+            *pool.entry(key).or_default() += 1;
+        }
+        let mut claim = TableClaim {
+            table: ti,
             grid,
+            centred,
+            inside,
+            band: !band.is_empty(),
+            by_word,
+            pool,
+            covered,
+            lines: std::collections::BTreeSet::new(),
         };
-        // Grid text is matched back to the lines span by span, as multisets of `text_char`s (cell
-        // and span word boundaries differ, and combining marks split "words"): covered spans are
-        // the table's, any span whose text the model left outside the table survives as a
-        // (reduced) line, so nothing is silently dropped and nothing is emitted twice.
-        let mut pool: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
-        for c in &t.grid.cells {
-            for ch in c.text.chars().filter(|&ch| text_char(ch)) {
-                *pool.entry(ch).or_default() += 1;
+        // text that overlaps another table's is matched to the cell it lies in first
+        if claim.by_word {
+            for i in claim.inside.clone() {
+                claim.take(i, &lines[i], &sboxes[i], &mut claimed, true, |k| {
+                    owners.get(&(i, k)).is_none_or(|&o| o == ti)
+                });
             }
         }
-        let mut edits: Vec<(usize, Option<ProjectedLine>)> = Vec::new();
-        for &i in &inside {
-            let line = &lines[i];
-            let aligned = line.span_item_indices.len() == line.spans.len();
-            let mut rest: Vec<usize> = Vec::new();
-            for (k, sp) in line.spans.iter().enumerate() {
-                let mut need: std::collections::HashMap<char, usize> =
-                    std::collections::HashMap::new();
-                // dot leaders ("RIDING WEAR······10.1") are not cell text: the table drops them
-                for ch in strip_leader_runs(&sp.text)
-                    .chars()
-                    .filter(|&ch| text_char(ch))
-                {
-                    *need.entry(ch).or_default() += 1;
-                }
-                if need
-                    .iter()
-                    .all(|(ch, &n)| pool.get(ch).is_some_and(|&have| have >= n))
-                {
-                    for (ch, n) in need {
-                        *pool.get_mut(&ch).unwrap() -= n;
-                    }
-                    if aligned && !sp.text.trim().is_empty() {
-                        let (cx, cy) = (sp.x + sp.width / 2.0, sp.y + sp.height / 2.0);
-                        covered.push((line.span_item_indices[k], cx, cy));
-                    }
-                } else {
-                    rest.push(k);
-                }
-            }
-            if rest.len() == line.spans.len() {
-                continue;
-            }
-            edits.push((i, residual_line(line, &rest)));
+        // a span nearest to another table's cells waits for that table
+        for i in claim.inside.clone() {
+            claim.take(i, &lines[i], &sboxes[i], &mut claimed, false, |k| {
+                owners.get(&(i, k)).is_none_or(|&o| o == ti)
+            });
         }
-        if edits.is_empty() {
+        for &i in &claim.lines {
+            model_edits.insert(i, None);
+        }
+        claims.push(claim);
+    }
+    // A span its nearest table doesn't hold can still be in the grid of another one around it.
+    for claim in claims.iter_mut().filter(|c| c.by_word) {
+        for i in claim.centred.clone() {
+            claim.take(i, &lines[i], &sboxes[i], &mut claimed, false, |_| true);
+        }
+    }
+    // Leftover text of a line is emitted with the last table that claimed part of it.
+    let last_claim: std::collections::HashMap<usize, usize> = claims
+        .iter()
+        .flat_map(|c| c.lines.iter().map(|&i| (i, c.table)))
+        .collect();
+    for claim in claims {
+        if claim.lines.is_empty() && !claim.band {
             continue;
         }
-        let (mut rows, header_rows) = t.grid.to_span_rows();
-        link_cells_to_items(&mut rows, &covered);
+        let (mut rows, header_rows) = claim.grid.to_span_rows();
+        link_cells_to_items(&mut rows, &claim.covered);
         // placed in the flow at its first line's (projected) position, which equals b.y unless
         // the projection moved the region
-        let flow_y = inside
+        let first = if claim.centred.is_empty() {
+            &claim.inside
+        } else {
+            &claim.centred
+        };
+        let flow_y = first
             .iter()
             .map(|&i| lines[i].bbox.y)
-            .fold(f32::INFINITY, f32::min)
-            .min(if inside.is_empty() {
-                b.y
-            } else {
-                f32::INFINITY
-            });
+            .fold(f32::INFINITY, f32::min);
         model_tables.push((
             flow_y,
-            PositionedBlock::new(Block::MergedTable { rows, header_rows }, Some(b.clone())),
+            PositionedBlock::new(
+                Block::MergedTable { rows, header_rows },
+                Some(page.model_tables[claim.table].bbox.clone()),
+            ),
         ));
         // Leftover text inside the table's box is emitted in place as plain paragraphs: handed
         // back to the region pipeline it can be re-detected as a table spanning (and swallowing)
         // the model's own.
-        for (i, rest) in edits {
-            if let Some(l) = rest {
+        for &i in &claim.lines {
+            model_edits.insert(i, None);
+            if last_claim.get(&i) != Some(&claim.table) {
+                continue;
+            }
+            let rest: Vec<usize> = (0..lines[i].spans.len())
+                .filter(|&k| !claimed.contains(&(i, k)))
+                .collect();
+            if let Some(l) = residual_line(&lines[i], &rest) {
                 let y = l.bbox.y;
                 let text = super::inline::escape_inline(&l.text);
                 let block = Block::Paragraph {
@@ -542,7 +566,6 @@ pub fn classify_page_with_filters(
                 pb.text_item_indices = l.span_item_indices.clone();
                 model_tables.push((y, pb));
             }
-            model_edits.insert(i, None);
         }
     }
     let model_owned: Option<Vec<ProjectedLine>> = if model_edits.is_empty() {
@@ -2960,6 +2983,179 @@ mod tests {
         assert!(body < follow, "reading order lost: {md:?}");
     }
 
+    /// A model table of single-slot cells `(row, col, text, x)`, 12 pt rows from `y`.
+    fn model_table(
+        bbox: [f32; 4],
+        cells: &[(usize, usize, &str, f32, f32)],
+    ) -> crate::table_model::ModelTable {
+        use crate::table_model::decode::{Grid, GridCell};
+        let grid = Grid {
+            cells: cells
+                .iter()
+                .map(|&(r, c, t, x, y)| GridCell {
+                    r0: r,
+                    c0: c,
+                    r1: r,
+                    c1: c,
+                    text: t.into(),
+                    bx: [x, y, x + 5.0 * t.len() as f32, y + 10.0].map(f64::from),
+                })
+                .collect(),
+            head_rows: vec![],
+            n_rows: cells.iter().map(|c| c.0 + 1).max().unwrap(),
+            n_cols: cells.iter().map(|c| c.1 + 1).max().unwrap(),
+        };
+        crate::table_model::ModelTable {
+            bbox: Rect {
+                x: bbox[0],
+                y: bbox[1],
+                width: bbox[2] - bbox[0],
+                height: bbox[3] - bbox[1],
+            },
+            grid,
+        }
+    }
+
+    #[test]
+    fn a_line_across_two_side_by_side_model_tables_is_emitted_once() {
+        // Both boxes hold the lines' centre; each grid holds half of each line.
+        let mut p = page(vec![
+            line_with_spans(
+                &[
+                    ("Method", 50.0),
+                    ("Built", 200.0),
+                    ("Quality", 300.0),
+                    ("Extra", 380.0),
+                ],
+                100.0,
+                10.0,
+            ),
+            line_with_spans(
+                &[("Kind", 50.0), ("Detached", 200.0), ("Condition", 300.0)],
+                112.0,
+                10.0,
+            ),
+        ]);
+        p.model_tables = vec![
+            model_table(
+                [50.0, 100.0, 290.0, 122.0],
+                &[(0, 0, "Method", 50.0, 100.0), (1, 0, "Kind", 50.0, 112.0)],
+            ),
+            model_table(
+                [180.0, 100.0, 410.0, 122.0],
+                &[
+                    (0, 0, "Built", 200.0, 100.0),
+                    (0, 1, "Quality", 300.0, 100.0),
+                    (1, 0, "Detached", 200.0, 112.0),
+                    (1, 1, "Condition", 300.0, 112.0),
+                ],
+            ),
+        ];
+        let md = render_blocks(&classify_page(&p, &[]));
+        for w in [
+            "Method",
+            "Built",
+            "Quality",
+            "Kind",
+            "Detached",
+            "Condition",
+            "Extra",
+        ] {
+            assert_eq!(md.matches(w).count(), 1, "{w} in: {md}");
+        }
+    }
+
+    #[test]
+    fn a_line_in_two_stacked_model_tables_goes_to_the_one_with_its_cell() {
+        // The boxes overlap on "Notes 12", the upper table's last row. The lower table has the
+        // letters for it too, and must keep them for its own text.
+        let mut p = page(vec![
+            line_with_spans(&[("Total", 50.0), ("99", 200.0)], 100.0, 10.0),
+            line_with_spans(&[("Notes", 50.0), ("12", 200.0)], 112.0, 10.0),
+            line_with_spans(&[("Stones", 50.0), ("21", 200.0)], 124.0, 10.0),
+        ]);
+        let upper = model_table(
+            [50.0, 100.0, 220.0, 122.0],
+            &[
+                (0, 0, "Total", 50.0, 100.0),
+                (0, 1, "99", 200.0, 100.0),
+                (1, 0, "Notes", 50.0, 112.0),
+                (1, 1, "12", 200.0, 112.0),
+            ],
+        );
+        let lower = model_table(
+            [50.0, 114.0, 220.0, 134.0],
+            &[(0, 0, "Stones", 50.0, 124.0), (0, 1, "21", 200.0, 124.0)],
+        );
+        for tables in [vec![upper.clone(), lower.clone()], vec![lower, upper]] {
+            p.model_tables = tables;
+            let md = render_blocks(&classify_page(&p, &[]));
+            for w in ["Total", "99", "Notes", "12", "Stones", "21"] {
+                assert_eq!(md.matches(w).count(), 1, "{w} in: {md}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_model_tables_never_swallow_a_number_neither_holds() {
+        // Both grids read "1225"; "5221" is in neither, and must survive although the second
+        // grid's spare characters spell it.
+        let mut p = page(vec![
+            line_with_spans(
+                &[("1225", 50.0), ("5221", 120.0), ("Star", 200.0)],
+                100.0,
+                10.0,
+            ),
+            line_with_spans(&[("88", 50.0), ("Moon", 200.0)], 112.0, 10.0),
+        ]);
+        p.model_tables = vec![
+            model_table(
+                [50.0, 100.0, 222.0, 122.0],
+                &[(0, 0, "1225", 50.0, 100.0), (1, 0, "88", 50.0, 112.0)],
+            ),
+            model_table(
+                [50.0, 100.0, 222.0, 122.0],
+                &[
+                    (0, 0, "1225", 50.0, 100.0),
+                    (0, 1, "Star", 200.0, 100.0),
+                    (1, 1, "Moon", 200.0, 112.0),
+                ],
+            ),
+        ];
+        let md = render_blocks(&classify_page(&p, &[]));
+        assert_eq!(md.matches("5221").count(), 1, "{md}");
+        for w in ["88", "Star", "Moon"] {
+            assert_eq!(md.matches(w).count(), 1, "{w} in: {md}");
+        }
+    }
+
+    #[test]
+    fn a_line_centred_between_two_model_tables_is_split_over_both() {
+        // the line's centre is in the gutter, and the text splits a number the grid reads whole
+        let mut p = page(vec![
+            line_with_spans(&[("840.79", 50.0), ("6 11.21", 300.0)], 100.0, 10.0),
+            line_with_spans(&[("841.05", 50.0), ("608.34", 300.0)], 112.0, 10.0),
+        ]);
+        p.model_tables = vec![
+            model_table(
+                [50.0, 100.0, 90.0, 122.0],
+                &[(0, 0, "840.79", 50.0, 100.0), (1, 0, "841.05", 50.0, 112.0)],
+            ),
+            model_table(
+                [298.0, 100.0, 345.0, 122.0],
+                &[
+                    (0, 0, "611.21", 300.0, 100.0),
+                    (1, 0, "608.34", 300.0, 112.0),
+                ],
+            ),
+        ];
+        let md = render_blocks(&classify_page(&p, &[]));
+        for w in ["840.79", "841.05", "611.21", "608.34"] {
+            assert_eq!(md.matches(w).count(), 1, "{w} in: {md}");
+        }
+        assert!(!md.contains("6 11.21"), "{md}");
+    }
+
     #[test]
     fn residual_line_keeps_item_indices_aligned_with_spans() {
         let mut l = line("a b c", 50.0, 50.0, 10.0, 10.0);
@@ -3227,6 +3423,155 @@ fn vetoed_columns_reordered(
     Some(out)
 }
 
+/// Whether a page point lies in a model table's box (1 pt of slack).
+fn in_table_box(b: &Rect, x: f32, y: f32) -> bool {
+    b.x - 1.0 <= x && x <= b.x + b.width + 1.0 && b.y - 1.0 <= y && y <= b.y + b.height + 1.0
+}
+
+/// The model table each `(line, span)` belongs to, for the lines more than one table reaches: of
+/// the tables whose box holds the span's centre, the one with the nearest filled cell (the first
+/// on a tie). Only lines centred in some table count, or mostly inside tables (one across two side
+/// by side can have its centre between them): a line that merely reaches into one is not table text.
+fn span_table_owners(
+    tables: &[crate::table_model::ModelTable],
+    lines: &[ProjectedLine],
+    pboxes: &[Rect],
+    sboxes: &[Vec<Rect>],
+) -> std::collections::HashMap<(usize, usize), usize> {
+    let cell_dist = |t: &crate::table_model::ModelTable, x: f32, y: f32| {
+        t.grid
+            .cells
+            .iter()
+            .filter(|c| !c.text.trim().is_empty())
+            .map(|c| {
+                let [x0, y0, x1, y1] = c.bx.map(|v| v as f32);
+                let dx = (x0 - x).max(x - x1).max(0.0);
+                let dy = (y0 - y).max(y - y1).max(0.0);
+                dx * dx + dy * dy
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let mut owners = std::collections::HashMap::new();
+    for (i, (line, o)) in lines.iter().zip(pboxes).enumerate() {
+        let (lx, ly) = (o.x + o.width / 2.0, o.y + o.height / 2.0);
+        let mut reach: std::collections::BTreeSet<usize> = (0..tables.len())
+            .filter(|&ti| in_table_box(&tables[ti].bbox, lx, ly))
+            .collect();
+        let centred = !reach.is_empty();
+        let mut own: Vec<((usize, usize), usize)> = Vec::new();
+        for (k, sp) in line.spans.iter().enumerate() {
+            if sp.text.trim().is_empty() {
+                continue;
+            }
+            let b = &sboxes[i][k];
+            let (x, y) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+            let owner = tables
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| in_table_box(&t.bbox, x, y))
+                .map(|(ti, t)| (ti, cell_dist(t, x, y)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((ti, _)) = owner {
+                reach.insert(ti);
+                own.push(((i, k), ti));
+            }
+        }
+        let filled = line.spans.iter().filter(|s| !s.text.trim().is_empty());
+        if reach.len() > 1 && (centred || 2 * own.len() > filled.count()) {
+            owners.extend(own);
+        }
+    }
+    owners
+}
+
+/// A model table being matched back to the page's lines.
+struct TableClaim {
+    /// Index in `ParsedPage::model_tables`.
+    table: usize,
+    grid: crate::table_model::decode::Grid,
+    /// Lines whose centre is in the table's box.
+    centred: Vec<usize>,
+    /// `centred`, plus lines with a span that belongs to the table.
+    inside: Vec<usize>,
+    /// The grid absorbed a header band.
+    band: bool,
+    /// The table shares a line with another one: match whole words (see `match_keys`).
+    by_word: bool,
+    /// The grid's `match_keys` no span has been matched to yet.
+    pool: std::collections::HashMap<String, usize>,
+    /// (text item, centre) of each span the table covers.
+    covered: Vec<(usize, f32, f32)>,
+    /// Lines the table claimed text of.
+    lines: std::collections::BTreeSet<usize>,
+}
+
+impl TableClaim {
+    /// Whether the cell the span lies in reads its text, however either is split into words.
+    fn cell_reads(&self, sp: &TextItem, b: &Rect) -> bool {
+        let squash = |t: &str| t.chars().filter(|&ch| text_char(ch)).collect::<String>();
+        let text = squash(&strip_leader_runs(&sp.text));
+        let (x, y) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+        self.grid.cells.iter().any(|c| {
+            let [x0, y0, x1, y1] = c.bx.map(|v| v as f32);
+            x0 <= x && x <= x1 && y0 <= y && y <= y1 && squash(&c.text).contains(&text)
+        })
+    }
+
+    /// Claim the unclaimed spans of line `i` that pass `may` and whose text the grid still has;
+    /// with `in_cell`, those the cell they lie in reads.
+    fn take(
+        &mut self,
+        i: usize,
+        line: &ProjectedLine,
+        boxes: &[Rect],
+        claimed: &mut std::collections::HashSet<(usize, usize)>,
+        in_cell: bool,
+        may: impl Fn(usize) -> bool,
+    ) {
+        let aligned = line.span_item_indices.len() == line.spans.len();
+        for (k, sp) in line.spans.iter().enumerate() {
+            if claimed.contains(&(i, k)) || !may(k) {
+                continue;
+            }
+            // dot leaders ("RIDING WEAR······10.1") are not cell text: the table drops them
+            let mut need: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for key in match_keys(&strip_leader_runs(&sp.text), self.by_word) {
+                *need.entry(key).or_default() += 1;
+            }
+            let held = need
+                .iter()
+                .all(|(key, &n)| self.pool.get(key).is_some_and(|&have| have >= n));
+            if in_cell {
+                if !self.cell_reads(sp, &boxes[k]) {
+                    continue;
+                }
+                if !held {
+                    // split differently in the grid ("6 11.2" for "611.2")
+                    need = match_keys(&sp.text.split_whitespace().collect::<String>(), true)
+                        .into_iter()
+                        .map(|key| (key, 1))
+                        .collect();
+                }
+            } else if !held {
+                continue;
+            }
+            for (key, n) in need {
+                if let Some(have) = self.pool.get_mut(&key) {
+                    *have = have.saturating_sub(n);
+                }
+            }
+            claimed.insert((i, k));
+            self.lines.insert(i);
+            if aligned && !sp.text.trim().is_empty() {
+                let b = &boxes[k];
+                let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+                self.covered.push((line.span_item_indices[k], cx, cy));
+            }
+        }
+    }
+}
+
 fn residual_line(line: &ProjectedLine, keep: &[usize]) -> Option<ProjectedLine> {
     let rest: Vec<TextItem> = keep.iter().map(|&k| line.spans[k].clone()).collect();
     if rest.iter().all(|sp| sp.text.trim().is_empty()) {
@@ -3295,6 +3640,22 @@ fn link_cells_to_items(rows: &mut [Vec<SpanCell>], covered: &[(usize, f32, f32)]
 /// drop leader dots and the like, which would leave a covered line looking uncovered.
 fn text_char(ch: char) -> bool {
     ch.is_alphanumeric() || (!ch.is_ascii() && !ch.is_whitespace() && ch != '\u{00AD}')
+}
+
+/// What a model table's text is matched back to its lines by: its `text_char`s, one by one, which
+/// tolerates words the grid splits or joins, or (`by_word`) its words. Characters are not enough
+/// when tables overlap: a grid of digits with some to spare, their spans being another table's,
+/// holds those of many a number it doesn't read, and that number would be lost.
+fn match_keys(text: &str, by_word: bool) -> Vec<String> {
+    let chars = |t: &str| t.chars().filter(|&ch| text_char(ch)).collect::<String>();
+    if by_word {
+        text.split_whitespace()
+            .map(chars)
+            .filter(|w| !w.is_empty())
+            .collect()
+    } else {
+        chars(text).chars().map(String::from).collect()
+    }
 }
 
 /// Which heuristic table detectors run on a page: all of them, or (`Smart`, on pages the learned
@@ -3486,6 +3847,26 @@ pub(crate) fn line_page_boxes(page: &ParsedPage, lines: &[ProjectedLine]) -> Vec
         }
     }
     b
+}
+
+/// The boxes of a projected line's spans in the page space of its own box `pb` (see
+/// [`line_page_boxes`]).
+fn span_page_boxes(page: &ParsedPage, line: &ProjectedLine, pb: &Rect) -> Vec<Rect> {
+    line.spans
+        .iter()
+        .map(|sp| {
+            let b = Rect {
+                x: sp.x,
+                y: sp.y,
+                width: sp.width,
+                height: sp.height,
+            };
+            frame_page_box(&b, &page.projected_item_frames).unwrap_or(Rect {
+                y: b.y + pb.y - line.bbox.y,
+                ..b
+            })
+        })
+        .collect()
 }
 
 /// Each projected line's box in page coordinates. The projection can move text in y (a rotated
