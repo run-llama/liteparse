@@ -121,3 +121,23 @@ def test_close_shuts_down_workers(sample_pdf):
     with pytest.raises(ParseError, match="closed"):
         pooled.parse(sample_pdf)
     pooled.close()  # idempotent
+
+
+def test_interrupted_parse_does_not_leak_into_the_next(sample_pdf, monkeypatch):
+    """An exception raised while waiting on a worker (such as a signal-based
+    time limit) must not leave that parse's reply queued for the next caller."""
+
+    class TimeLimit(Exception):
+        pass
+
+    def interrupted(*args, **kwargs):
+        raise TimeLimit
+
+    expected = LiteParse(**CFG).parse(sample_pdf)
+    with LiteParse(**CFG, pool_size=1) as pooled:
+        pooled.warm_up()
+        monkeypatch.setattr(pooled._pool._workers[0]._responses, "get", interrupted)
+        with pytest.raises(TimeLimit):
+            pooled.parse(_grid_pdf(1))
+        monkeypatch.undo()
+        assert pooled.parse(sample_pdf).text == expected.text

@@ -236,11 +236,14 @@ class WorkerPool:
         if self._closed:
             raise ParseError("parser pool is closed")
         worker = self._idle.get()
-        replace = False
+        # Only a worker that has answered may be reused. Anything that unwinds
+        # the wait (such as a signal-based time limit) leaves this parse's
+        # reply in its pipe, where the next parse would read it as its own.
+        replace = True
         try:
             status, data = worker.request(payload, self._timeout)
+            replace = False
         except _WorkerTimeout:
-            replace = True
             timeout = self._timeout
             raise ParseTimeoutError(
                 f"parse of {source} exceeded {timeout}s; "
@@ -249,12 +252,10 @@ class WorkerPool:
                 timeout=timeout,
             ) from None
         except _WorkerCrashed as e:
-            replace = True
             raise ParseError(
                 f"liteparse worker process died while parsing {source}: {e}"
             ) from None
         except _WorkerInitFailed as e:
-            replace = True
             raise ParseError(f"liteparse worker failed to initialize: {e}") from None
         finally:
             if replace:
