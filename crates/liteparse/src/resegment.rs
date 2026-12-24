@@ -435,11 +435,26 @@ pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
             if first[a] == usize::MAX || first[b] == usize::MAX {
                 continue;
             }
-            let p = blocks[a].prec.get(b).copied().unwrap_or(0.0);
-            let a_first = if p.abs() > ORDER_CONFIDENCE_TAU {
-                p > 0.0
+            // Two blocks stacked vertically in the same column (overlapping
+            // horizontally by at least half the narrower block and disjoint
+            // vertically) always read top-to-bottom in every upright script
+            // (LTR and RTL alike). Enforcing this prevents a confused order
+            // head from inverting a single-column page upside down.
+            let ba = &blocks[a].bbox;
+            let bb = &blocks[b].bbox;
+            let h_overlap = (ba.x + ba.width).min(bb.x + bb.width) - ba.x.max(bb.x);
+            let min_w = ba.width.min(bb.width).max(1.0);
+            let same_col_stacked = h_overlap >= 0.5 * min_w
+                && (ba.y + ba.height <= bb.y + 2.0 || bb.y + bb.height <= ba.y + 2.0);
+            let a_first = if same_col_stacked {
+                ba.y < bb.y
             } else {
-                first[a] < first[b]
+                let p = blocks[a].prec.get(b).copied().unwrap_or(0.0);
+                if p.abs() > ORDER_CONFIDENCE_TAU {
+                    p > 0.0
+                } else {
+                    first[a] < first[b]
+                }
             };
             if a_first {
                 wins[a] += 1;
@@ -635,5 +650,44 @@ mod tests {
         for t in ["Abstract", "a", "pm", "Room", "7F", "COVID-19", "-", "..."] {
             assert!(!numeric_token(t), "{t}");
         }
+    }
+
+    #[test]
+    fn order_head_preserves_top_to_bottom_in_single_column() {
+        // Two blocks stacked vertically in the same column with inverted model
+        // precedence must still read top-to-bottom (prevents upside-down RTL
+        // single-column inversions).
+        let top = ModelBlock {
+            bbox: Rect {
+                x: 50.0,
+                y: 50.0,
+                width: 400.0,
+                height: 100.0,
+            },
+            class: 0,
+            text: "Top".into(),
+            prec: vec![0.0, -4.0],
+        };
+        let bot = ModelBlock {
+            bbox: Rect {
+                x: 50.0,
+                y: 200.0,
+                width: 400.0,
+                height: 100.0,
+            },
+            class: 0,
+            text: "Bot".into(),
+            prec: vec![4.0, 0.0],
+        };
+        let mut p = mk_page(
+            vec![
+                mk_line("Top heading", 60.0, 60.0, vec![0]),
+                mk_line("Bottom paragraph", 60.0, 210.0, vec![0]),
+            ],
+            vec![top, bot],
+        );
+        assert_eq!(reorder_by_model_order(&mut p), 0);
+        let texts: Vec<&str> = p.projected_lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["Top heading", "Bottom paragraph"]);
     }
 }
