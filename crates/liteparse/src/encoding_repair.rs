@@ -132,6 +132,86 @@ fn unshift_greek(text: &str) -> String {
         .collect()
 }
 
+/// Mac OS Roman for bytes 0x80..=0xFF.
+const MACROMAN_HIGH: [char; 128] = [
+    'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è', 'ê', 'ë', 'í',
+    'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü', '†', '°', '¢', '£', '§', '•',
+    '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø', '∞', '±', '≤', '≥', '¥', 'µ', '∂', '∑', '∏',
+    'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø', '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«', '»', '…', '\u{A0}',
+    'À', 'Ã', 'Õ', 'Œ', 'œ', '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ', 'Ÿ', '⁄', '€', '‹', '›',
+    'ﬁ', 'ﬂ', '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô',
+    '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
+];
+
+fn macroman_byte(c: char) -> Option<u8> {
+    MACROMAN_HIGH
+        .iter()
+        .position(|&x| x == c)
+        .map(|i| 0x80 + i as u8)
+}
+
+fn cp1252_char(b: u8) -> char {
+    match b {
+        0x80..=0x9F => CP1252_C1[(b - 0x80) as usize],
+        _ => char::from_u32(b as u32).unwrap_or('\u{FFFD}'),
+    }
+}
+
+/// `text` with every MacRoman high character re-read as Windows-1252.
+fn as_cp1252_from_macroman(text: &str) -> String {
+    text.chars()
+        .map(|c| macroman_byte(c).map_or(c, cp1252_char))
+        .collect()
+}
+
+/// Fewest unmistakable Windows-1252-as-MacRoman artifacts in a font's text for
+/// the encoding to be repaired.
+const MACROMAN_CP1252_MIN: usize = 3;
+
+/// True when `text` is Windows-1252 bytes decoded through MacRoman: bytes
+/// 0xE5..=0xF4 (lowercase accented letters `å..ô` in Win-1252) land on
+/// uppercase accented letters (`Â Ê Á Ë È Í Î Ï Ì Ó Ô Ò Ú Û Ù`) inside
+/// lowercase words (`AndrÈ`, `FranÁois`, `AurËle`, `BenoÓt`, `NÈron`), and
+/// byte 0x92 (`’` in Win-1252) lands on `í` inside apostrophe contractions
+/// (`Líhon.`, `OíBrien`, `OíConnor`).
+fn is_cp1252_as_macroman(text: &str) -> bool {
+    const UPPER_HUMP: &[char] = &[
+        'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô', 'Ò', 'Ú', 'Û', 'Ù',
+    ];
+    let cs: Vec<char> = text.chars().collect();
+    let mut hits = 0usize;
+    for i in 0..cs.len() {
+        let c = cs[i];
+        let prev = i.checked_sub(1).map(|j| cs[j]);
+        let next = cs.get(i + 1).copied();
+        if UPPER_HUMP.contains(&c) {
+            let prev_lower = prev.is_some_and(|p| p.is_ascii_lowercase());
+            let next_lower = next.is_some_and(|n| n.is_ascii_lowercase());
+            // Uppercase accented letter inside or at the end of a lowercase word
+            // (e.g. `AndrÈ`, `NÈron`, `FranÁois`, `AurËle`, `BenoÓt`).
+            if prev_lower || (prev.is_some_and(|p| p.is_ascii_uppercase()) && next_lower) {
+                hits += 1;
+            }
+        } else if c == 'í' {
+            // Win-1252 `’` (0x92) decoded as MacRoman `í`: `OíBrien`, `Líhon.`
+            let prev_is_elision = prev.is_some_and(|p| matches!(p, 'O' | 'L' | 'l' | 'D' | 'd'))
+                && i.checked_sub(2)
+                    .map(|j| cs[j])
+                    .is_none_or(|pp| !pp.is_alphabetic());
+            let next_alpha = next.is_some_and(|n| n.is_ascii_alphabetic());
+            if prev_is_elision && next_alpha {
+                hits += 1;
+            }
+        }
+    }
+    if hits < MACROMAN_CP1252_MIN {
+        return false;
+    }
+    // Verify the font doesn't already contain healthy lowercase Win-1252 `é`/`è`/`ç`
+    // (if it did, it wouldn't be systematically decoded as MacRoman).
+    !text.contains('é') && !text.contains('ç')
+}
+
 /// Restore the text of fonts whose mapping is one of the reversible mistakes above. Returns how
 /// many items were rewritten.
 pub(crate) fn repair_text_items(items: &mut [TextItem]) -> usize {
@@ -147,6 +227,8 @@ pub(crate) fn repair_text_items(items: &mut [TextItem]) -> usize {
             Some(as_cp1251)
         } else if is_greek_shifted(&text) {
             Some(unshift_greek)
+        } else if is_cp1252_as_macroman(&text) {
+            Some(as_cp1252_from_macroman)
         } else {
             None
         };
@@ -164,6 +246,53 @@ pub(crate) fn repair_text_items(items: &mut [TextItem]) -> usize {
             if fixed != it.text {
                 it.text = fixed;
                 n += 1;
+            }
+            for w in &mut it.words {
+                let wf = f(&w.text);
+                if wf != w.text {
+                    w.text = wf;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Apply the same page-level encoding repairs to `table_model` units extracted
+/// directly from PDFium, keeping table-cell text and word boxes in sync with
+/// `repair_text_items` so repaired cells are neither mojibake nor duplicated.
+pub(crate) fn repair_unit_texts(units: &mut [crate::table_model::units::Unit]) -> usize {
+    if units.is_empty() {
+        return 0;
+    }
+    let mut joined = String::new();
+    for u in units.iter() {
+        joined.push_str(&u.text);
+        joined.push('\n');
+    }
+    let fix: Option<fn(&str) -> String> = if is_cp1251_mojibake(&joined) {
+        Some(as_cp1251)
+    } else if is_greek_shifted(&joined) {
+        Some(unshift_greek)
+    } else if is_cp1252_as_macroman(&joined) {
+        Some(as_cp1252_from_macroman)
+    } else {
+        None
+    };
+    let Some(f) = fix else {
+        return 0;
+    };
+    let mut n = 0;
+    for u in units.iter_mut() {
+        let fixed = f(&u.text);
+        if fixed != u.text {
+            u.text = fixed;
+            n += 1;
+        }
+        for (_, _, wt) in &mut u.words {
+            let wf = f(wt);
+            if wf != *wt {
+                *wt = wf;
             }
         }
     }
@@ -244,7 +373,20 @@ mod tests {
             let text = [c; 8].join("\n");
             assert!(!is_cp1251_mojibake(&text), "{c}");
             assert!(!is_greek_shifted(&text), "{c}");
+            assert!(!is_cp1252_as_macroman(&text), "{c}");
         }
+    }
+
+    #[test]
+    fn cp1252_as_macroman_round_trips() {
+        let bad = "Gosselin, AndrÈ\nGreen, The Hon./Líhon. J. Derek\nOíBrien, Patrick\nPichard, FranÁois\nLÈger, AurËle\nSerrÈ, BenoÓt";
+        assert!(is_cp1252_as_macroman(bad));
+        assert_eq!(
+            as_cp1252_from_macroman(bad),
+            "Gosselin, André\nGreen, The Hon./L’hon. J. Derek\nO’Brien, Patrick\nPichard, François\nLéger, Aurèle\nSerré, Benoît"
+        );
+        // Already-repaired French/English text is left alone.
+        assert!(!is_cp1252_as_macroman(&as_cp1252_from_macroman(bad)));
     }
 
     #[test]
@@ -261,5 +403,42 @@ mod tests {
         assert_eq!(repair_text_items(&mut items), 1);
         assert_eq!(items[0].text, "Résumé of the café menu, déjà vu.");
         assert_eq!(items[1].text, RUSSIAN);
+
+        // Word boxes are repaired alongside `item.text` so downstream table/word
+        // consumers never see stale mojibake or fail word-box verification.
+        let mut with_words = vec![TextItem {
+            text: "Gosselin, AndrÈ; OíBrien; FranÁois".to_string(),
+            font_name: Some("TimesNewRoman".to_string()),
+            words: vec![
+                crate::types::WordBox {
+                    text: "Gosselin,".to_string(),
+                    ..Default::default()
+                },
+                crate::types::WordBox {
+                    text: "AndrÈ;".to_string(),
+                    ..Default::default()
+                },
+                crate::types::WordBox {
+                    text: "OíBrien;".to_string(),
+                    ..Default::default()
+                },
+                crate::types::WordBox {
+                    text: "FranÁois".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        assert_eq!(repair_text_items(&mut with_words), 1);
+        assert_eq!(with_words[0].text, "Gosselin, André; O’Brien; François");
+        let word_texts: Vec<&str> = with_words[0]
+            .words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect();
+        assert_eq!(
+            word_texts,
+            vec!["Gosselin,", "André;", "O’Brien;", "François"]
+        );
     }
 }

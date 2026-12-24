@@ -446,6 +446,34 @@ fn validate_via_detectors(merged: &[ProjectedLine]) -> Option<Vec<TableRun>> {
                 if cols < 2 {
                     return false;
                 }
+                // Reject a 4-column repeating `(Label, PageInt, Label, PageInt)`
+                // two-column alphabetical index / TOC that XY-cut already split
+                // down the center gutter: re-merging it reads across columns
+                // instead of column-by-column.
+                if cols == 4 {
+                    let all_rows: Vec<&Vec<Cell>> = header.iter().chain(rows.iter()).collect();
+                    if all_rows.len() >= 5 {
+                        let is_page_int = |s: &str| {
+                            let t = s.trim();
+                            (1..=4).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit())
+                        };
+                        let is_label =
+                            |s: &str| s.chars().filter(|c| c.is_alphabetic()).count() >= 2;
+                        let matching = all_rows
+                            .iter()
+                            .filter(|row| {
+                                row.len() == 4
+                                    && is_label(&row[0].text)
+                                    && is_page_int(&row[1].text)
+                                    && is_label(&row[2].text)
+                                    && is_page_int(&row[3].text)
+                            })
+                            .count();
+                        if matching * 10 >= all_rows.len() * 8 {
+                            return false;
+                        }
+                    }
+                }
                 let (mut cells, mut long) = (0usize, 0usize);
                 for row in rows {
                     for cell in row {

@@ -87,10 +87,11 @@ impl PageInput {
 /// Units and ruling lines of a page. A page without a usable text layer (under 20 characters)
 /// is an OCR page: its units are built from LiteParse's OCR items once projected (`run_page`).
 pub fn page_input(page: &pdfium::Page, with_rules: bool, with_img: bool) -> Option<PageInput> {
-    let (units, wh) = units::pdf_units(page);
+    let (mut units, wh) = units::pdf_units(page);
     if units.len() > MAX_UNITS {
         return None;
     }
+    crate::encoding_repair::repair_unit_texts(&mut units);
     let ocr = units.iter().map(|u| u.text.chars().count()).sum::<usize>() < 20;
     let units = if ocr { Vec::new() } else { units };
     // One render serves the ruling lines and the image branch. Only the render needs PDFium;
