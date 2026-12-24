@@ -4920,6 +4920,11 @@ fn xy_find_column_cut(
         // formula fragment (numbers and table markers aside)
         let mut starts = vec![0usize; n];
         let mut formula_starts = vec![0usize; n];
+        // Per-column content shape for distinguishing 2-column `(Label, PageNum, Label, PageNum)`
+        // indexes/TOCs from 4-column data tables.
+        let mut col_page_num_bands = vec![0usize; n];
+        let mut col_alpha_bands = vec![0usize; n];
+        let mut col_max_x = vec![f32::NEG_INFINITY; n];
         let mut kk = 0;
         while kk < sorted.len() {
             let by = items[sorted[kk]].item.y;
@@ -5009,6 +5014,19 @@ fn xy_find_column_cut(
                         }
                         if all_formula[c] {
                             formula_bands[c] += 1;
+                        }
+                        col_max_x[c] = col_max_x[c].max(hi_x[c]);
+                        if let Some(idx) = first[c] {
+                            let t = items[idx].item.text.trim();
+                            if (1..=4).contains(&t.len())
+                                && t.bytes().all(|b| b.is_ascii_digit())
+                                && spans[c].len() == 1
+                            {
+                                col_page_num_bands[c] += 1;
+                            }
+                            if t.chars().filter(|ch| ch.is_alphabetic()).count() >= 2 {
+                                col_alpha_bands[c] += 1;
+                            }
                         }
                     }
                 }
@@ -5126,6 +5144,25 @@ fn xy_find_column_cut(
                     avg_fill = if wn > 0.0 { wsum / wn } else { f32::INFINITY };
                 }
             }
+        }
+        // A 4-column repeating `(Label, PageNum, Label, PageNum)` layout with a
+        // clear vertical gutter between column 1 and column 2 is a two-column
+        // alphabetical index or table of contents, not a 4-column data table.
+        // Cut down the center gutter so each half reads top-to-bottom.
+        if n == 4
+            && (0..4).all(|c| band_count[c] >= 5)
+            && col_alpha_bands[0] * 10 >= band_count[0] * 8
+            && col_alpha_bands[2] * 10 >= band_count[2] * 8
+            && col_page_num_bands[1] * 10 >= band_count[1] * 8
+            && col_page_num_bands[3] * 10 >= band_count[3] * 8
+            && col_max_x[1].is_finite()
+            && peaks[2].0 - col_max_x[1] >= median_h * 1.2
+        {
+            return Some(CutCandidate {
+                axis: CutAxis::Vertical,
+                position: (col_max_x[1] + peaks[2].0) * 0.5,
+                score: 2.0e9,
+            });
         }
         // The min-floor catches ≥3-col tables whose narrow numeric column is
         // diluted out of the weighted average by wide neighbors. With only 2
@@ -5472,7 +5509,10 @@ fn xy_cut_rec(
     let mut region_tabular = false;
     let column_full = xy_find_column_cut(items, &idxs, &bbox, median_h, &mut region_tabular);
     let effective_tabular = region_tabular || (inherited_tabular && column_full.is_none());
-    let column = if v.is_none() && h.is_none() {
+    let is_index_cut = column_full
+        .as_ref()
+        .is_some_and(|c| (c.score - 2.0e9).abs() < 1.0);
+    let column = if is_index_cut || (v.is_none() && h.is_none()) {
         column_full
     } else {
         None
@@ -5578,7 +5618,8 @@ fn xy_cut_rec(
         // Density V-cuts (white-space valleys) still use centroid: they only
         // fire where a real text-free vertical band exists, so an item that
         // crosses a density cut is genuinely wider than the column.
-        let is_histogram_v_cut = cut.axis == CutAxis::Vertical && (cut.score - 1.0e9).abs() < 1.0;
+        let is_histogram_v_cut = cut.axis == CutAxis::Vertical
+            && ((cut.score - 1.0e9).abs() < 1.0 || (cut.score - 2.0e9).abs() < 1.0);
         if is_histogram_v_cut {
             // Sort by y then x so items on one baseline cluster together.
             let mut sorted_idxs: Vec<usize> = idxs.clone();
@@ -5748,6 +5789,29 @@ fn xy_cut_rec(
             }
         }
 
+        // A 2-column index cut already splits the page into two `(Label, PageNum)`
+        // columns; keep each half as a leaf so its wide name-to-page-number gap is
+        // not sliced vertically into separate name and number lists.
+        if is_index_cut && cut.axis == CutAxis::Vertical && (cut.score - 2.0e9).abs() < 1.0 {
+            return Region {
+                bbox,
+                kind: RegionKind::Split {
+                    axis: CutAxis::Vertical,
+                    children: vec![
+                        Region {
+                            bbox: left_bbox,
+                            kind: RegionKind::Leaf { item_indices: left },
+                        },
+                        Region {
+                            bbox: right_bbox,
+                            kind: RegionKind::Leaf {
+                                item_indices: right,
+                            },
+                        },
+                    ],
+                },
+            };
+        }
         let child_inherited_tabular = effective_tabular && cut.axis == CutAxis::Horizontal;
         let left_region = xy_cut_rec(
             items,

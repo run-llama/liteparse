@@ -2516,14 +2516,13 @@ fn garbled_scope(page: &Page) -> GarbledScope {
         );
     }
     // Literal U+FFFD is never valid text: when a base font emits a cluster of
-    // replacement characters across its subsets, condemn every subset of that
-    // base font so OCR recovers the missing glyphs even when the main body
-    // subset's rate is under 15%.
+    // replacement characters across its subsets (even a small cluster like 4-9
+    // missing letters in a partially broken CMap), condemn every subset of that
+    // base font so OCR recovers the missing glyphs.
+    const FFFD_BASE_MIN: usize = 4;
     let fffd_bases: HashSet<Option<&str>> = per_base_fffd
         .into_iter()
-        .filter(|&(_, (fffd, vis))| {
-            fffd >= UNMAPPED_MIN || (fffd >= 5 && fffd as f32 >= vis as f32 * UNMAPPED_MIN_RATE)
-        })
+        .filter(|&(_, (fffd, _vis))| fffd >= FFFD_BASE_MIN)
         .map(|(base, _)| base)
         .collect();
     if !fffd_bases.is_empty() {
