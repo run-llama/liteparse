@@ -51,6 +51,57 @@ fn runs_on(prev: &ProjectedLine, cur: &ProjectedLine) -> bool {
     ends_open && starts_lower
 }
 
+/// True when `text` ends with a spaced dash (` -`, ` –`, ` —`) introducing a
+/// continuation on the next line (e.g. a bold amount at the end of a clause).
+fn ends_open_dash(text: &str) -> bool {
+    let t = text.trim_end();
+    let mut chars = t.chars().rev();
+    let Some(last) = chars.next() else {
+        return false;
+    };
+    matches!(last, '-' | '\u{2013}' | '\u{2014}')
+        && chars.next().is_some_and(|c| c.is_whitespace())
+}
+
+/// True when `text` begins with a multi-level dotted clause/section number
+/// followed by a capitalized word (e.g. `22.1.1 USA Climbing...`, `1.4.2. Federal...`).
+/// Requiring a capitalized/non-lowercase following token prevents decimal numbers
+/// wrapping mid-sentence (e.g. `ChatGPT-` / `3.5 in November`) from triggering a
+/// false clause break.
+fn starts_with_clause_number(text: &str) -> bool {
+    let t = text.trim_start();
+    let mut parts = t.split_whitespace();
+    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if second.chars().next().is_some_and(|c| c.is_lowercase()) {
+        return false;
+    }
+    let core = first.trim_end_matches('.');
+    let mut segs = core.split('.');
+    let mut count = 0usize;
+    for seg in &mut segs {
+        if seg.is_empty() || seg.len() > 4 || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// True when `text` begins with a bare 1-2 digit step number followed by a
+/// capitalized word (e.g. `1 Place your Villager...`).
+fn starts_with_step_number(text: &str) -> bool {
+    let t = text.trim_start();
+    let mut parts = t.split_whitespace();
+    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    (1..=2).contains(&first.len())
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && second.chars().next().is_some_and(|c| c.is_uppercase())
+}
+
 fn font_size_paragraph_tolerance(prev: &ProjectedLine, cur: &ProjectedLine) -> f32 {
     if prev.font_size_is_estimated || cur.font_size_is_estimated {
         FONT_SIZE_PARAGRAPH_TOLERANCE
@@ -269,13 +320,23 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
             return false;
         }
     }
+    let prev_bottom = prev.bbox.y + prev.bbox.height;
+    let gap = cur.bbox.y - prev_bottom;
+    let line_height = prev.bbox.height.max(cur.bbox.height).max(1.0);
+    let tight_same_region = prev.region_path == cur.region_path && gap <= line_height * 0.6;
+    let bold_runs_on = tight_same_region
+        && (runs_on(prev, cur) || (ends_open_dash(&prev.text) && !ends_sentence_final(&prev.text)));
+
     // Uniform-bold ↔ non-bold transition is a paragraph break. Catches
     // body-size headings that share font size with the surrounding prose but
     // are emitted in a bold variant (e.g. Brill-Bold over Brill-Roman). Both
     // sides must have a uniform style for this to fire; mid-line emphasis
     // (None style) falls through to the gap/indent checks so prose with
-    // mid-paragraph bold spans doesn't get fragmented.
-    if let (Some(p), Some(c)) = (line_uniform_style(prev), line_uniform_style(cur))
+    // mid-paragraph bold spans doesn't get fragmented. Exempt tight
+    // mid-sentence continuations (e.g. a bold step lead-in wrapping onto a
+    // lowercase regular line, or an open-dash clause ending in a bold value).
+    if !bold_runs_on
+        && let (Some(p), Some(c)) = (line_uniform_style(prev), line_uniform_style(cur))
         && p.bold != c.bold
     {
         return false;
@@ -285,7 +346,7 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
     // a non-all-bold line is a paragraph break. Catches a bold section heading
     // hugging the body paragraph below it.
     let current_all_bold = line_all_bold(cur);
-    if line_all_bold(prev) != current_all_bold {
+    if !bold_runs_on && line_all_bold(prev) != current_all_bold {
         return false;
     }
     if prev.region_path != cur.region_path {
@@ -310,6 +371,15 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
             .is_some_and(|c| c.is_lowercase());
         return ends_open && starts_lower;
     }
+    // A new multi-level numbered clause (e.g. `22.1.2 Each ...`) starts its
+    // own paragraph after a completed sentence or an outdent from a hanging
+    // continuation line (never splitting a hyphenated token like `ChatGPT-` / `3.5`).
+    if !ends_open_hyphen(&prev.text)
+        && starts_with_clause_number(&cur.text)
+        && (ends_sentence_final(&prev.text) || cur.indent_x + INDENT_TOLERANCE < prev.indent_x)
+    {
+        return false;
+    }
     if !allow_hanging_indent
         && (prev.indent_x - cur.indent_x).abs() > INDENT_TOLERANCE
         && cur.anchor == Anchor::Left
@@ -317,14 +387,19 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
         // Indent change on a left-aligned block usually means a new paragraph
         // (block-quote, list, indented passage, etc.). Allow first-line indent
         // by checking only when the *next* line shifts right relative to prev.
-        if cur.indent_x > prev.indent_x + INDENT_TOLERANCE {
+        // Exempt hanging-indent continuations of open clauses/steps (e.g.
+        // `22.1.1 ... Collegiate` wrapping to indented `Qualification Series`).
+        let hanging_continuation = tight_same_region
+            && !ends_sentence_final(&prev.text)
+            && !prev.text.trim_end().ends_with(':')
+            && (runs_on(prev, cur)
+                || starts_with_clause_number(&prev.text)
+                || starts_with_step_number(&prev.text));
+        if cur.indent_x > prev.indent_x + INDENT_TOLERANCE && !hanging_continuation {
             return false;
         }
     }
     // Vertical gap check.
-    let prev_bottom = prev.bbox.y + prev.bbox.height;
-    let gap = cur.bbox.y - prev_bottom;
-    let line_height = prev.bbox.height.max(cur.bbox.height).max(1.0);
     // A spaced, bold lead-in after a completed sentence begins a new definition.
     // Allow a small tolerance for platform-specific PDF font box measurements.
     if !allow_hanging_indent
@@ -460,5 +535,48 @@ mod tests {
         let mut s = String::from("Vitamin-");
         dehyphenate_join(&mut s, "A", "A");
         assert_eq!(s, "Vitamin-A");
+    }
+
+    #[test]
+    fn bold_mid_sentence_and_hanging_clause_continue_paragraph() {
+        // Bold step lead-in wrapping mid-sentence onto a hanging lowercase line.
+        let l1 = styled_line(
+            &[("1 Place your Villager on a tile that has at least one", 28.0, Some("CeraPro-Bold"))],
+            50.0,
+            11.0,
+        );
+        let l2 = styled_line(&[("free segment.", 37.0, Some("CeraPro-Regular"))], 62.0, 11.0);
+        assert!(continues_paragraph(&l1, &l2));
+
+        // Open-dash clause ending in a bold amount on the next line.
+        let dash = styled_line(&[("13. Invoice - AC/DC Revival -", 70.0, Some("Times-Roman"))], 100.0, 12.0);
+        let amt = styled_line(&[("400 €.", 70.0, Some("Times-Bold"))], 114.0, 12.0);
+        assert!(continues_paragraph(&dash, &amt));
+
+        // Real bold heading above a capitalized body sentence still breaks.
+        let h = styled_line(&[("Introduction", 50.0, Some("Arial-Bold"))], 50.0, 12.0);
+        let b = styled_line(&[("The quick brown fox.", 50.0, Some("Arial"))], 64.0, 12.0);
+        assert!(!continues_paragraph(&h, &b));
+
+        // Multi-level numbered clause with hanging indent joins its wrap, and
+        // breaks before the next numbered clause.
+        let c1 = styled_line(
+            &[("22.1.1 USA Climbing shall organize the Collegiate", 63.0, Some("Arial"))],
+            100.0,
+            11.0,
+        );
+        let c1_wrap = styled_line(&[("Qualification Series competitions.", 99.0, Some("Arial"))], 111.5, 11.0);
+        let c2 = styled_line(
+            &[("22.1.2 Each Division should arrange events.", 63.0, Some("Arial"))],
+            126.0,
+            11.0,
+        );
+        assert!(continues_paragraph(&c1, &c1_wrap));
+        assert!(!continues_paragraph(&c1_wrap, &c2));
+
+        // Decimal version number wrapping after an open hyphen must not break.
+        let hyp = styled_line(&[("Since OpenAI launched ChatGPT-", 70.0, Some("Times"))], 100.0, 10.0);
+        let dec = styled_line(&[("3.5 in November 2022.", 50.0, Some("Times"))], 112.0, 10.0);
+        assert!(continues_paragraph(&hyp, &dec));
     }
 }

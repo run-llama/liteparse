@@ -4164,7 +4164,11 @@ impl<'a> GlyphDecoder<'a> {
     /// and the current unicode is suspicious (control/PUA/sentinel/map-error)
     /// or the font's unicode mapping is untrusted altogether.
     fn decode(&mut self, cv: &CharView<'_, '_>, unicode: u32) -> Option<&str> {
-        let cheap_suspicious = matches!(unicode, 0 | 0xFFFE | 0xFFFF)
+        // Include U+00A4 (¤): legacy ISO-8859-1/15 PDFs routinely write <00A4>
+        // in ToUnicode for a glyph whose font program actually names it "Euro"
+        // (U+20AC). Checking the glyph name / embedded cmap resolves "Euro" ->
+        // "€" deterministically while leaving genuine "currency" glyphs as "¤".
+        let cheap_suspicious = matches!(unicode, 0 | 0x00A4 | 0xFFFE | 0xFFFF)
             || (unicode < 0x20 && !matches!(unicode, 0x09 | 0x0A | 0x0D))
             || (0xE000..=0xF8FF).contains(&unicode);
 

@@ -708,7 +708,7 @@ pub fn extract_blocks(
         .filter(|e| e.page_index == target_index)
         .cloned()
         .collect();
-    let chrome_indices = if options.keep_headers_footers {
+    let mut chrome_indices = if options.keep_headers_footers {
         HashSet::new()
     } else {
         // Running chrome on this page alone: the single-page heuristics plus the layout model's
@@ -717,6 +717,10 @@ pub fn extract_blocks(
         c.extend(markdown_layout::model_furniture_lines(page));
         c
     };
+    chrome_indices.extend(markdown_layout::detect_margin_line_numbers(
+        page,
+        signals.body_size,
+    ));
     let mut blocks = markdown_layout::classify_page_with_filters(
         page,
         &signals.heading_map,
