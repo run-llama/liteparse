@@ -516,6 +516,160 @@ pub fn detect_single_page_chrome(
         out.insert(idx);
     }
 
+    out.extend(detect_margin_line_numbers(page, body_size));
+
+    out
+}
+
+/// Detect academic/legal margin line numbers (e.g. `5, 10, 15, 20, ...` or
+/// `1, 2, 3, ...`) set in a small font in a vertical column strictly outside
+/// the body text column, returning their `projected_lines` indices so they do
+/// not split paragraphs or inject stray numbers into prose.
+pub fn detect_margin_line_numbers(
+    page: &ParsedPage,
+    body_size: f32,
+) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    // Use the median bbox height of body-length lines so PDFs whose Tf font
+    // size is 1.0 (scaled via text matrix) still get an accurate height ref.
+    let mut body_heights: Vec<f32> = page
+        .projected_lines
+        .iter()
+        .filter(|l| l.text.trim().len() >= 10 && l.bbox.height > 0.0)
+        .map(|l| l.bbox.height)
+        .collect();
+    let ref_size = if !body_heights.is_empty() {
+        body_heights.sort_by(f32::total_cmp);
+        body_heights[body_heights.len() / 2]
+    } else if body_size > 0.0 {
+        body_size
+    } else {
+        return out;
+    };
+    let max_h = ref_size * 0.80;
+    // Collect small standalone positive integer lines (including any already
+    // marked by the top/bottom band detector so a run starting near the top
+    // of the page like `5, 10, 15, 20` is not truncated to `15, 20`).
+    let mut cands: Vec<(usize, u32, f32, f32, f32)> = Vec::new(); // (idx, val, x0, x1, y_mid)
+    for (idx, line) in page.projected_lines.iter().enumerate() {
+        if super::classify::is_rotated_line(line) {
+            continue;
+        }
+        if line.bbox.height > max_h || line.bbox.height <= 0.0 {
+            continue;
+        }
+        let t = line.text.trim();
+        if t.is_empty() || t.len() > 3 || !t.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(val) = t.parse::<u32>() else {
+            continue;
+        };
+        if val == 0 {
+            continue;
+        }
+        cands.push((
+            idx,
+            val,
+            line.bbox.x,
+            line.bbox.x + line.bbox.width,
+            line.bbox.y + line.bbox.height * 0.5,
+        ));
+    }
+    if cands.len() < 3 {
+        return out;
+    }
+
+    // Group candidates that share either a right edge (right-aligned left margin)
+    // or a left edge (left-aligned right margin) within 4pt.
+    let mut used = vec![false; cands.len()];
+    for i in 0..cands.len() {
+        if used[i] {
+            continue;
+        }
+        let (_, _, x0_ref, x1_ref, _) = cands[i];
+        let mut group: Vec<usize> = (0..cands.len())
+            .filter(|&j| {
+                !used[j]
+                    && ((cands[j].3 - x1_ref).abs() <= 4.0 || (cands[j].2 - x0_ref).abs() <= 4.0)
+            })
+            .collect();
+        if group.len() < 3 {
+            continue;
+        }
+        group.sort_by(|&a, &b| cands[a].4.total_cmp(&cands[b].4));
+
+        // Split the vertical column into maximal strictly-increasing runs
+        // (line numbering can reset per column or half-page, e.g. 5..25, 5..25).
+        let mut run_start = 0usize;
+        while run_start < group.len() {
+            let mut run_end = run_start + 1;
+            while run_end < group.len() && cands[group[run_end]].1 > cands[group[run_end - 1]].1 {
+                run_end += 1;
+            }
+            let run = &group[run_start..run_end];
+            run_start = run_end;
+            if run.len() < 3 {
+                continue;
+            }
+
+            let vals: Vec<u32> = run.iter().map(|&g| cands[g].1).collect();
+            let step_ok = [5u32, 10].iter().any(|&step| {
+                let mut exact = 0usize;
+                for w in vals.windows(2) {
+                    let d = w[1] - w[0];
+                    if d % step != 0 || d > step * 4 {
+                        return false;
+                    }
+                    if d == step {
+                        exact += 1;
+                    }
+                }
+                exact >= 2
+            });
+            if !step_ok {
+                continue;
+            }
+
+            // Verify that the column sits strictly outside adjacent body text on
+            // the left or right (not inside a table or prose).
+            let mut left_of_body = 0usize;
+            let mut right_of_body = 0usize;
+            for &g in run {
+                let (idx, _, x0, x1, y_mid) = cands[g];
+                let mut has_right_neighbor = false;
+                let mut has_left_neighbor = false;
+                for (j, other) in page.projected_lines.iter().enumerate() {
+                    if j == idx || other.bbox.height <= max_h {
+                        continue;
+                    }
+                    let oy_mid = other.bbox.y + other.bbox.height * 0.5;
+                    if (oy_mid - y_mid).abs() > ref_size * 1.5 {
+                        continue;
+                    }
+                    let ox0 = other.bbox.x;
+                    let ox1 = other.bbox.x + other.bbox.width;
+                    if ox0 >= x1 - 1.0 {
+                        has_right_neighbor = true;
+                    }
+                    if ox1 <= x0 + 1.0 {
+                        has_left_neighbor = true;
+                    }
+                }
+                if has_right_neighbor && !has_left_neighbor {
+                    left_of_body += 1;
+                } else if has_left_neighbor && !has_right_neighbor {
+                    right_of_body += 1;
+                }
+            }
+            if left_of_body * 2 >= run.len() || right_of_body * 2 >= run.len() {
+                for &g in run {
+                    used[g] = true;
+                    out.insert(cands[g].0);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -855,5 +1009,42 @@ mod tests {
         let strip = detect_single_page_chrome(&p, 10.0);
         assert!(strip.contains(&0) && strip.contains(&1), "{:?}", strip);
         assert!(!strip.contains(&2));
+    }
+
+    #[test]
+    fn detects_left_margin_line_numbers_including_resets() {
+        let mut lines = Vec::new();
+        // Two runs of 5, 10, 15, 20 in small font in the left margin beside body lines.
+        let mut y = 50.0;
+        for _run in 0..2 {
+            for step in [5, 10, 15, 20] {
+                let s = step.to_string();
+                let w = if step < 10 { 3.0 } else { 6.0 };
+                let x = 113.0 - w;
+                let mut l = line(&s, x, y + 4.0, 5.0, 5.0);
+                l.bbox.width = w;
+                lines.push(l);
+                let mut body = line(
+                    "CARINA consists of a collection of hydrographic cruises",
+                    122.0,
+                    y,
+                    10.7,
+                    10.7,
+                );
+                body.bbox.width = 350.0;
+                lines.push(body);
+                y += 55.0;
+            }
+        }
+        let p = page(lines);
+        let strip = detect_single_page_chrome(&p, 10.7);
+        for i in 0..8 {
+            assert!(
+                strip.contains(&(i * 2)),
+                "margin number {i} should strip: {:?}",
+                strip
+            );
+            assert!(!strip.contains(&(i * 2 + 1)), "body line {i} must stay");
+        }
     }
 }
