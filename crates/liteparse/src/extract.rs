@@ -2432,6 +2432,72 @@ fn is_wingdings_font(name: &str) -> bool {
     })
 }
 
+/// The glyph ZapfDingbats draws at `c`'s code for common bullets, checkmarks,
+/// stars, and arrows. Subset fonts like `AAAAAF+ZapfDingbatsITC` often emit
+/// the ASCII charcode itself (e.g. `'4'` for `✔`, `'l'` for `●`, `'n'` for `■`),
+/// turning every bulleted item into a stray digit or letter.
+fn zapf_dingbats_char(c: char) -> Option<char> {
+    if c == '\u{F020}' {
+        return Some(' ');
+    }
+    let code = match c as u32 {
+        u @ 0xF021..=0xF0FF => u - 0xF000,
+        u @ 0x21..=0xFF => u,
+        _ => return None,
+    };
+    Some(match code {
+        0x33 => '\u{2713}', // ✓
+        0x34 => '\u{2714}', // ✔
+        0x35 => '\u{2715}', // ✕
+        0x36 => '\u{2716}', // ✖
+        0x37 => '\u{2717}', // ✗
+        0x38 => '\u{2718}', // ✘
+        0x48 => '\u{2605}', // ★
+        0x49 => '\u{2729}', // ✩
+        0x6C => '\u{25CF}', // ●
+        0x6D => '\u{274D}', // ❍
+        0x6E => '\u{25A0}', // ■
+        0x6F => '\u{274F}', // ❏
+        0x70 => '\u{2750}', // ❐
+        0x71 => '\u{2751}', // ❑
+        0x72 => '\u{2752}', // ❒
+        0x73 => '\u{25B2}', // ▲
+        0x74 => '\u{25BC}', // ▼
+        0x75 => '\u{25C6}', // ◆
+        0x76 => '\u{2756}', // ❖
+        0x77 => '\u{25D7}', // ◗
+        0xA8 => '\u{2663}', // ♣
+        0xA9 => '\u{2666}', // ♦
+        0xAA => '\u{2665}', // ♥
+        0xAB => '\u{2660}', // ♠
+        0xD4 => '\u{2192}', // →
+        0xD5 => '\u{2194}', // ↔
+        0xD6 => '\u{2195}', // ↕
+        0xD7 => '\u{2798}', // ➘
+        0xD8 => '\u{2799}', // ➙
+        0xD9 => '\u{279A}', // ➚
+        0xDA => '\u{279B}', // ➛
+        0xDB => '\u{279C}', // ➜
+        0xDC => '\u{279D}', // ➝
+        0xDD => '\u{279E}', // ➞
+        0xDE => '\u{279F}', // ➟
+        0xDF => '\u{27A0}', // ➠
+        0xE0 => '\u{27A1}', // ➡
+        0xE2 => '\u{27A2}', // ➢
+        0xE3 => '\u{27A3}', // ➣
+        0xE4 => '\u{27A4}', // ➤
+        _ => return None,
+    })
+}
+
+/// `ZapfDingbats`, `AAAAAF+ZapfDingbatsITC`, `ITC Zapf Dingbats`, `Dingbats`.
+fn is_zapf_dingbats_font(name: &str) -> bool {
+    let base = name.rsplit_once('+').map_or(name, |(_, b)| b);
+    base.as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"dingbats"))
+}
+
 /// Greek fonts often map μ to the MICRO SIGN (U+00B5) that sits in Latin-1; inside Greek words
 /// ("ΔΗΜΟΣ", "μέτρα" read "µέτρα") it is the letter. A micro sign with a Greek letter next to it
 /// is read as μ; elsewhere ("5 µm") it stays.
@@ -2780,7 +2846,18 @@ fn extract_page_text_items_pass(
             {
                 mapped
             }
-            _ => c,
+            _ => match zapf_dingbats_char(c) {
+                Some(mapped)
+                    if obj_meta
+                        .meta_for(&ch, cv.text_object())
+                        .font_name
+                        .as_deref()
+                        .is_some_and(is_zapf_dingbats_font) =>
+                {
+                    mapped
+                }
+                _ => c,
+            },
         };
 
         // Newlines: flush the current segment
