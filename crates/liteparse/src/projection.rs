@@ -6150,7 +6150,23 @@ pub(crate) fn build_projected_lines(
             // diff=6.4pt vs 14.9*0.5=7.45 tolerance — too permissive).
             let height_mismatch = raw_h > Y_BAND_HEIGHT_CAP && raw_h > current_h * 2.0;
             let tol_factor = if height_mismatch { 0.3 } else { 0.5 };
-            let same = (y - current_y).abs() < current_h.min(h) * tol_factor;
+            // Vertically stacked OCR line boxes that overlap horizontally (e.g.
+            // tightly-leaded scans around a drop-cap whose y-delta is under
+            // `h * 0.5`) can never share one visual line; merging them would
+            // sort the lower line ahead of the indented upper line by x.
+            // Scoped to OCR items (`confidence.is_some()`) so tight native PDF
+            // glyphs (superscripts, accents, form fields) stay untouched.
+            let x_collides = current.iter().any(|&ci| {
+                let a = &items[ci].item;
+                let b = &items[idx].item;
+                if a.confidence.is_none() || b.confidence.is_none() || (b.y - a.y).abs() < 1.5 {
+                    return false;
+                }
+                let overlap = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let min_w = a.width.min(b.width);
+                overlap > 4.0 && overlap > min_w * 0.25
+            });
+            let same = !x_collides && (y - current_y).abs() < current_h.min(h) * tol_factor;
             if same {
                 current.push(idx);
                 current_y = current_y.min(y);
@@ -8453,5 +8469,62 @@ mod tests {
         }
         seen.sort_unstable();
         assert_eq!(seen, (0..page.text_items.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tightly_leaded_overlapping_lines_do_not_merge_or_swap_by_x() {
+        // Simulates a drop-cap paragraph on a tightly-leaded scan where line 1
+        // is indented right (x=137) and line 2 is at the left margin (x=113),
+        // only 7.3pt below line 1 while item height is 19.7pt (< h * 0.5).
+        let text_items = vec![
+            TextItem {
+                text: "Maine began to shed some of its".into(),
+                x: 137.4,
+                y: 534.0,
+                width: 138.5,
+                height: 19.7,
+                confidence: Some(0.95),
+                ..Default::default()
+            },
+            TextItem {
+                text: "lightly used branchlines. The Claremont".into(),
+                x: 113.5,
+                y: 541.3,
+                width: 163.3,
+                height: 19.7,
+                confidence: Some(0.95),
+                ..Default::default()
+            },
+        ];
+        let page = Page {
+            page_number: 1,
+            page_label: None,
+            page_width: 1224.0,
+            page_height: 790.0,
+            content_bounds: None,
+            text_items,
+            graphics: Vec::new(),
+            vector_graphics: None,
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+            ocr_deskew: None,
+            auto_upright_turns: 0,
+        };
+        let page = project_pages_to_grid(vec![page]).remove(0);
+        let texts: Vec<&str> = page
+            .projected_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Maine began to shed some of its",
+                "lightly used branchlines. The Claremont",
+            ]
+        );
     }
 }
