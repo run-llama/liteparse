@@ -1024,7 +1024,13 @@ mod tests {
                 let mut l = line(&s, x, y + 4.0, 5.0, 5.0);
                 l.bbox.width = w;
                 lines.push(l);
-                let mut body = line("CARINA consists of a collection of hydrographic cruises", 122.0, y, 10.7, 10.7);
+                let mut body = line(
+                    "CARINA consists of a collection of hydrographic cruises",
+                    122.0,
+                    y,
+                    10.7,
+                    10.7,
+                );
                 body.bbox.width = 350.0;
                 lines.push(body);
                 y += 55.0;
@@ -1033,7 +1039,11 @@ mod tests {
         let p = page(lines);
         let strip = detect_single_page_chrome(&p, 10.7);
         for i in 0..8 {
-            assert!(strip.contains(&(i * 2)), "margin number {i} should strip: {:?}", strip);
+            assert!(
+                strip.contains(&(i * 2)),
+                "margin number {i} should strip: {:?}",
+                strip
+            );
             assert!(!strip.contains(&(i * 2 + 1)), "body line {i} must stay");
         }
     }

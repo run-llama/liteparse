@@ -59,8 +59,7 @@ fn ends_open_dash(text: &str) -> bool {
     let Some(last) = chars.next() else {
         return false;
     };
-    matches!(last, '-' | '\u{2013}' | '\u{2014}')
-        && chars.next().is_some_and(|c| c.is_whitespace())
+    matches!(last, '-' | '\u{2013}' | '\u{2014}') && chars.next().is_some_and(|c| c.is_whitespace())
 }
 
 /// True when `text` begins with a multi-level dotted clause/section number
@@ -541,15 +540,27 @@ mod tests {
     fn bold_mid_sentence_and_hanging_clause_continue_paragraph() {
         // Bold step lead-in wrapping mid-sentence onto a hanging lowercase line.
         let l1 = styled_line(
-            &[("1 Place your Villager on a tile that has at least one", 28.0, Some("CeraPro-Bold"))],
+            &[(
+                "1 Place your Villager on a tile that has at least one",
+                28.0,
+                Some("CeraPro-Bold"),
+            )],
             50.0,
             11.0,
         );
-        let l2 = styled_line(&[("free segment.", 37.0, Some("CeraPro-Regular"))], 62.0, 11.0);
+        let l2 = styled_line(
+            &[("free segment.", 37.0, Some("CeraPro-Regular"))],
+            62.0,
+            11.0,
+        );
         assert!(continues_paragraph(&l1, &l2));
 
         // Open-dash clause ending in a bold amount on the next line.
-        let dash = styled_line(&[("13. Invoice - AC/DC Revival -", 70.0, Some("Times-Roman"))], 100.0, 12.0);
+        let dash = styled_line(
+            &[("13. Invoice - AC/DC Revival -", 70.0, Some("Times-Roman"))],
+            100.0,
+            12.0,
+        );
         let amt = styled_line(&[("400 €.", 70.0, Some("Times-Bold"))], 114.0, 12.0);
         assert!(continues_paragraph(&dash, &amt));
 
@@ -561,13 +572,25 @@ mod tests {
         // Multi-level numbered clause with hanging indent joins its wrap, and
         // breaks before the next numbered clause.
         let c1 = styled_line(
-            &[("22.1.1 USA Climbing shall organize the Collegiate", 63.0, Some("Arial"))],
+            &[(
+                "22.1.1 USA Climbing shall organize the Collegiate",
+                63.0,
+                Some("Arial"),
+            )],
             100.0,
             11.0,
         );
-        let c1_wrap = styled_line(&[("Qualification Series competitions.", 99.0, Some("Arial"))], 111.5, 11.0);
+        let c1_wrap = styled_line(
+            &[("Qualification Series competitions.", 99.0, Some("Arial"))],
+            111.5,
+            11.0,
+        );
         let c2 = styled_line(
-            &[("22.1.2 Each Division should arrange events.", 63.0, Some("Arial"))],
+            &[(
+                "22.1.2 Each Division should arrange events.",
+                63.0,
+                Some("Arial"),
+            )],
             126.0,
             11.0,
         );
@@ -575,8 +598,16 @@ mod tests {
         assert!(!continues_paragraph(&c1_wrap, &c2));
 
         // Decimal version number wrapping after an open hyphen must not break.
-        let hyp = styled_line(&[("Since OpenAI launched ChatGPT-", 70.0, Some("Times"))], 100.0, 10.0);
-        let dec = styled_line(&[("3.5 in November 2022.", 50.0, Some("Times"))], 112.0, 10.0);
+        let hyp = styled_line(
+            &[("Since OpenAI launched ChatGPT-", 70.0, Some("Times"))],
+            100.0,
+            10.0,
+        );
+        let dec = styled_line(
+            &[("3.5 in November 2022.", 50.0, Some("Times"))],
+            112.0,
+            10.0,
+        );
         assert!(continues_paragraph(&hyp, &dec));
     }
 }

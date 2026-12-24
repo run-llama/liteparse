@@ -2522,8 +2522,7 @@ fn garbled_scope(page: &Page) -> GarbledScope {
     let fffd_bases: HashSet<Option<&str>> = per_base_fffd
         .into_iter()
         .filter(|&(_, (fffd, vis))| {
-            fffd >= UNMAPPED_MIN
-                || (fffd >= 5 && fffd as f32 >= vis as f32 * UNMAPPED_MIN_RATE)
+            fffd >= UNMAPPED_MIN || (fffd >= 5 && fffd as f32 >= vis as f32 * UNMAPPED_MIN_RATE)
         })
         .map(|(base, _)| base)
         .collect();
@@ -5121,7 +5120,10 @@ mod tests {
                 assert!(!f.contains(&Some("Helvetica".to_string())));
                 assert!(!f.contains(&Some("UbisoftSans-Bold".to_string())));
             }
-            other => panic!("expected GarbledScope::Fonts, got {:?}", matches!(other, GarbledScope::WholePage)),
+            other => panic!(
+                "expected GarbledScope::Fonts, got {:?}",
+                matches!(other, GarbledScope::WholePage)
+            ),
         }
     }
 }
