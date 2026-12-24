@@ -57,6 +57,10 @@ enum PixelData {
 /// ImageMagick's default behavior when converting images to PDF.
 const DEFAULT_IMAGE_DPI: f32 = 150.0;
 
+/// CSS pixels are defined as 1/96 inch. `resvg` rasterizes SVG onto that
+/// pixel grid, so an SVG page is sized at 96 DPI: 96 CSS px = 72 PDF pt.
+const SVG_CSS_DPI: f32 = 96.0;
+
 /// Read the pixel-density (DPI) metadata embedded in an image, if any.
 ///
 /// This mirrors ImageMagick's behavior of sizing the resulting PDF page in
@@ -358,13 +362,13 @@ fn prepare_image(data: Vec<u8>, is_svg: bool) -> Result<EmbeddedImage, LiteParse
     if is_svg {
         let (rgba, width, height) = rasterize_svg(&data)?;
         let (rgb, alpha) = separate_rgb_and_alpha_from_rgba(&rgba);
-        // SVG has no intrinsic DPI — resvg rasterizes at CSS px which the PDF
-        // spec treats as equivalent to points (1/72").
+        // `resvg` reports the viewport in CSS pixels (96 per inch). PDF points
+        // are 72 per inch, so the page is `pixels * 72 / 96`.
         return Ok(EmbeddedImage {
             width,
             height,
-            dpi_x: DEFAULT_IMAGE_DPI,
-            dpi_y: DEFAULT_IMAGE_DPI,
+            dpi_x: SVG_CSS_DPI,
+            dpi_y: SVG_CSS_DPI,
             payload: ImagePayload::Flate(PixelData::RgbWithAlpha { rgb, alpha }),
         });
     }
@@ -431,8 +435,9 @@ fn prepare_image(data: Vec<u8>, is_svg: bool) -> Result<EmbeddedImage, LiteParse
 }
 
 /// An image (PNG, JPEG, TIFF, WebP, BMP, GIF, ... or SVG when `is_svg`) as a one-page PDF whose page
-/// is the image at its physical size (its DPI metadata, else 150 dpi). PNG data and JPEG bytes are
-/// embedded as they are where PDF can read them; other formats are decoded and stored.
+/// is the image at its physical size (its DPI metadata, else 150 dpi). SVG pages use the CSS pixel
+/// grid (96 dpi). PNG data and JPEG bytes are embedded as they are where PDF can read them; other
+/// formats are decoded and stored.
 pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseError> {
     let EmbeddedImage {
         width,
@@ -878,6 +883,43 @@ mod tests {
         let px_h: u32 = xobj_caps[2].parse().unwrap();
         assert_eq!(px_w, 200, "XObject width must retain full pixel count");
         assert_eq!(px_h, 100, "XObject height must retain full pixel count");
+    }
+
+    fn media_box(pdf: &[u8]) -> (f32, f32) {
+        let s = String::from_utf8_lossy(pdf);
+        let re = regex::Regex::new(r"/MediaBox\s*\[\s*0\s+0\s+([0-9.]+)\s+([0-9.]+)\s*\]").unwrap();
+        let caps = re.captures(&s).expect("MediaBox present");
+        (caps[1].parse().unwrap(), caps[2].parse().unwrap())
+    }
+
+    fn xobject_size(pdf: &[u8]) -> (u32, u32) {
+        let s = String::from_utf8_lossy(pdf);
+        let re = regex::Regex::new(
+            r"/Type\s*/XObject\s*/Subtype\s*/Image\s*/Width\s+(\d+)\s*/Height\s+(\d+)",
+        )
+        .unwrap();
+        let caps = re.captures(&s).expect("XObject present");
+        (caps[1].parse().unwrap(), caps[2].parse().unwrap())
+    }
+
+    /// CSS pixels, points, millimetres, and inches that describe the same
+    /// 1×0.5 inch drawing must produce the same 72×36 pt page. The previous
+    /// 150 DPI fallback turned every one of these into 46.08×23.04 pt.
+    #[test]
+    fn test_svg_page_uses_css_pixel_size() {
+        let cases = [
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48" fill="red"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="72pt" height="36pt"><rect width="100%" height="100%" fill="red"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="25.4mm" height="12.7mm"><rect width="100%" height="100%" fill="red"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="0.5in"><rect width="100%" height="100%" fill="red"/></svg>"#,
+        ];
+        for svg in cases {
+            let pdf = image_to_pdf(svg.as_bytes().to_vec(), true).unwrap();
+            let (w, h) = media_box(&pdf);
+            assert!((w - 72.0).abs() < 0.5, "expected ≈72 pt, got {w} for {svg}");
+            assert!((h - 36.0).abs() < 0.5, "expected ≈36 pt, got {h} for {svg}");
+            assert_eq!(xobject_size(&pdf), (96, 48), "raster stays in CSS pixels");
+        }
     }
 
     #[test]
