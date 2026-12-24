@@ -1735,15 +1735,27 @@ fn merge_ocr_outcomes(
         // Kept native items an OCR line superseded on a partial page (see `partial`).
         let mut superseded = vec![false; native_count];
         let debug_ocr = std::env::var_os("LITEPARSE_DEBUG_OCR").is_some();
-        // A skewed scan: when all of the page's text is OCR, rotate the items upright about the
-        // page centre. Axis-aligned boxes of tilted lines overlap the lines above and below,
-        // and the projection then merges and reorders them. The tilt is recorded on the page
-        // and the output boxes are rotated back after layout (`stages::rotate_back_ocr_deskew`).
-        let deskew = if native_count == 0 {
-            ocr_page_skew(&ocr_results)
-        } else {
-            None
-        };
+        // A skewed scan: when all (or nearly all, >=90%) of the page's text is OCR
+        // (e.g. a full-page scan carrying a stray native page-number stamp or header),
+        // rotate the items upright about the page centre. Axis-aligned boxes of tilted
+        // lines overlap the lines above and below, and the projection then merges and
+        // reorders them. The tilt is recorded on the page and the output boxes are
+        // rotated back after layout (`stages::rotate_back_ocr_deskew`).
+        let native_chars: usize = page
+            .text_items
+            .iter()
+            .map(|it| it.text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        let ocr_chars: usize = ocr_results
+            .iter()
+            .map(|r| r.text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        let deskew =
+            if native_count == 0 || (ocr_results.len() >= 5 && native_chars * 10 <= ocr_chars) {
+                ocr_page_skew(&ocr_results)
+            } else {
+                None
+            };
         page.ocr_deskew = deskew;
         let (cx, cy) = (page.page_width / 2.0, page.page_height / 2.0);
         let upright = |x: f32, y: f32| -> (f32, f32) {
@@ -1752,6 +1764,18 @@ fn merge_ocr_outcomes(
                 None => (x, y),
             }
         };
+        if deskew.is_some() && native_count > 0 {
+            for it in &mut page.text_items {
+                let (mx, my) = upright(it.x + it.width / 2.0, it.y + it.height / 2.0);
+                it.x = mx - it.width / 2.0;
+                it.y = my - it.height / 2.0;
+                for w in &mut it.words {
+                    let (wmx, wmy) = upright(w.x + w.width / 2.0, w.y + w.height / 2.0);
+                    w.x = wmx - w.width / 2.0;
+                    w.y = wmy - w.height / 2.0;
+                }
+            }
+        }
         // An axis-aligned pixel box in page points. Under a deskew the box moves with its
         // centre and keeps its size, so rotating the centre back restores it (parser.rs).
         let to_page = |b: [f32; 4]| -> (f32, f32, f32, f32) {
@@ -5124,5 +5148,70 @@ mod tests {
                 matches!(other, GarbledScope::WholePage)
             ),
         }
+    }
+
+    #[test]
+    fn ocr_dominant_skewed_scan_deskews_with_stray_native_stamp() {
+        let page = Page {
+            page_number: 1,
+            page_width: 612.0,
+            page_height: 792.0,
+            text_items: vec![TextItem {
+                text: "Page 3 of 28".to_string(),
+                x: 495.0,
+                y: 75.0,
+                width: 55.0,
+                height: 12.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let deg: f32 = 3.0;
+        let rad = deg.to_radians();
+        let mut results = Vec::new();
+        for i in 0..6 {
+            let x0 = 200.0_f32;
+            let y0 = 400.0 + i as f32 * 50.0;
+            let len = 800.0_f32;
+            let h = 24.0_f32;
+            let dx = len * rad.cos();
+            let dy = len * rad.sin();
+            let nx = -h * rad.sin();
+            let ny = h * rad.cos();
+            let poly = [
+                [x0, y0],
+                [x0 + dx, y0 + dy],
+                [x0 + dx + nx, y0 + dy + ny],
+                [x0 + nx, y0 + ny],
+            ];
+            let x_min = poly.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let y_min = poly.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let x_max = poly.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            let y_max = poly.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+            results.push(OcrResult {
+                text: format!("Line {i} of a skewed scanned document with plenty of text"),
+                bbox: [x_min, y_min, x_max, y_max],
+                confidence: 0.99,
+                polygon: Some(poly),
+                words: Vec::new(),
+                faint: false,
+                rotation: Some(0.0),
+            });
+        }
+        let mut pages = vec![page];
+        let outcomes = vec![PageOcrOutcome {
+            page_number: 1,
+            dpi: 250.0,
+            has_native_text: true,
+            image_rects: Vec::new(),
+            replace_native: false,
+            results,
+            error: None,
+        }];
+        merge_ocr_results(&mut pages, outcomes, true, false).unwrap();
+        let angle = pages[0]
+            .ocr_deskew
+            .expect("OCR-dominant skewed scan with 1 stray native stamp must deskew");
+        assert!((angle - deg).abs() < 0.2, "got angle {angle}");
     }
 }
