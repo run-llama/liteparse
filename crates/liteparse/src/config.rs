@@ -28,6 +28,41 @@ impl std::str::FromStr for OcrBackend {
     }
 }
 
+/// How page screenshots are returned in `ScreenshotResult::image_bytes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    /// PNG file bytes.
+    #[default]
+    Png,
+    /// Uncompressed pixels, described by `ScreenshotResult::stride` and
+    /// `ScreenshotResult::pixel_format`. Skips the PNG encode.
+    Raw,
+}
+
+impl ScreenshotFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScreenshotFormat::Png => "png",
+            ScreenshotFormat::Raw => "raw",
+        }
+    }
+}
+
+impl std::str::FromStr for ScreenshotFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "png" => Ok(ScreenshotFormat::Png),
+            "raw" => Ok(ScreenshotFormat::Raw),
+            other => Err(format!(
+                "unknown screenshot format {other:?} (expected png or raw)"
+            )),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -81,10 +116,15 @@ pub struct LiteParseConfig {
     pub max_pages: usize,
     /// Specific pages to parse (e.g., "1-5,10,15-20"). None means all pages.
     pub target_pages: Option<String>,
-    /// Render parsed pages to PNG and return them in `ParseResult.screenshots`.
-    /// Default `false`; PNG payloads can be large.
+    /// Render parsed pages and return them in `ParseResult.screenshots`, in
+    /// `screenshot_format`. Default `false`; the payloads can be large.
     #[serde(default)]
     pub extract_screenshots: bool,
+    /// Format of page screenshots, from `extract_screenshots` and
+    /// `LiteParse::screenshot`. Default PNG; `Raw` returns the pixels without
+    /// encoding them (4 bytes per pixel: about 15 MB for an A4 page at 200 DPI).
+    #[serde(default)]
+    pub screenshot_format: ScreenshotFormat,
     /// Continue parsing after a page-level PDFium extraction failure and
     /// report it in `ParseResult.page_errors`. Default `false` preserves the
     /// fail-fast behavior. Document-open and document-level failures remain
@@ -435,6 +475,7 @@ impl Default for LiteParseConfig {
             max_pages: 1000,
             target_pages: None,
             extract_screenshots: false,
+            screenshot_format: ScreenshotFormat::Png,
             continue_on_page_error: false,
             ocr_tiling: false,
             dpi: None,
@@ -597,6 +638,7 @@ mod tests {
         assert_eq!(c.ocr_enabled, builtin_ocr_available());
         assert_eq!(c.max_pages, 1000);
         assert!(!c.extract_screenshots);
+        assert_eq!(c.screenshot_format, ScreenshotFormat::Png);
         assert!(!c.continue_on_page_error);
         assert_eq!(c.dpi, None);
         // the render default follows the OCR backend (explicit here: an installed ocria-nano

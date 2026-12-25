@@ -42,6 +42,7 @@ export interface LiteParseNativeConfig {
   maxPages?: number;
   targetPages?: string;
   extractScreenshots?: boolean;
+  screenshotFormat?: string;
   continueOnPageError?: boolean;
   dpi?: number;
   outputFormat?: string;
@@ -336,6 +337,8 @@ export interface NativeScreenshotResult {
   width: number;
   height: number;
   imageBuffer: Buffer;
+  stride?: number;
+  pixelFormat?: string;
   isSolidFill: boolean;
   rects: NativeScreenshotRect[];
 }

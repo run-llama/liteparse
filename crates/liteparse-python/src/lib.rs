@@ -1085,6 +1085,10 @@ struct PyScreenshotResult {
     height: u32,
     image_buffer: Vec<u8>,
     #[pyo3(get)]
+    stride: Option<u32>,
+    #[pyo3(get)]
+    pixel_format: Option<&'static str>,
+    #[pyo3(get)]
     is_solid_fill: bool,
     #[pyo3(get)]
     rects: Vec<PyScreenshotRect>,
@@ -1126,6 +1130,8 @@ impl PyScreenshotResult {
             width: result.width,
             height: result.height,
             image_buffer: result.image_bytes,
+            stride: result.stride,
+            pixel_format: result.pixel_format.map(|f| f.as_str()),
             is_solid_fill: result.is_solid_fill,
             rects: result
                 .rects
@@ -1321,6 +1327,8 @@ struct PyLiteParseConfig {
     #[pyo3(get)]
     extract_screenshots: bool,
     #[pyo3(get)]
+    screenshot_format: String,
+    #[pyo3(get)]
     continue_on_page_error: bool,
     #[pyo3(get)]
     dpi: f32,
@@ -1421,6 +1429,7 @@ impl PyLiteParseConfig {
             max_pages: cfg.max_pages,
             target_pages: cfg.target_pages.clone(),
             extract_screenshots: cfg.extract_screenshots,
+            screenshot_format: cfg.screenshot_format.as_str().to_string(),
             continue_on_page_error: cfg.continue_on_page_error,
             dpi: cfg.effective_dpi(),
             output_format: match cfg.output_format {
@@ -1576,6 +1585,7 @@ impl LiteParse {
         max_pages = None,
         target_pages = None,
         extract_screenshots = None,
+        screenshot_format = None,
         continue_on_page_error = None,
         dpi = None,
         output_format = None,
@@ -1623,6 +1633,7 @@ impl LiteParse {
         max_pages: Option<usize>,
         target_pages: Option<String>,
         extract_screenshots: Option<bool>,
+        screenshot_format: Option<String>,
         continue_on_page_error: Option<bool>,
         dpi: Option<f32>,
         output_format: Option<String>,
@@ -1691,6 +1702,9 @@ impl LiteParse {
         }
         if let Some(v) = extract_screenshots {
             cfg.extract_screenshots = v;
+        }
+        if let Some(v) = screenshot_format {
+            cfg.screenshot_format = v.parse().map_err(pyo3::exceptions::PyValueError::new_err)?;
         }
         if let Some(v) = continue_on_page_error {
             cfg.continue_on_page_error = v;
@@ -1918,25 +1932,7 @@ impl LiteParse {
 
             Ok(results
                 .into_iter()
-                .map(|r| PyScreenshotResult {
-                    page_num: r.page_num,
-                    width: r.width,
-                    height: r.height,
-                    image_buffer: r.image_bytes,
-                    is_solid_fill: r.is_solid_fill,
-                    rects: r
-                        .rects
-                        .into_iter()
-                        .map(|rect| PyScreenshotRect {
-                            x: rect.x as f64,
-                            y: rect.y as f64,
-                            width: rect.width as f64,
-                            height: rect.height as f64,
-                            color: rect.color,
-                            is_line: rect.is_line,
-                        })
-                        .collect(),
-                })
+                .map(PyScreenshotResult::from_rust)
                 .collect())
         })
     }

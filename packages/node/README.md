@@ -109,7 +109,8 @@ const parser = new LiteParse({
   tessdataPath: undefined,       // Path to tessdata directory (optional)
   maxPages: 1000,                // Max pages to parse
   targetPages: '1-5,10',        // Specific pages (optional)
-  extractScreenshots: false,    // Return parsed pages as PNG buffers
+  extractScreenshots: false,    // Return parsed pages as images
+  screenshotFormat: 'png',      // "png" | "raw" (uncompressed RGBA pixels)
   continueOnPageError: false,   // Skip broken pages and return pageErrors
   dpi: 150,                      // Rendering DPI (default: 250 with OCRia-nano-1.5, else 150)
   outputFormat: 'json',          // "json" | "text" | "markdown"

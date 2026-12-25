@@ -121,6 +121,8 @@ for (const shot of screenshots) {
 const shots = await parser.screenshot("document.pdf", [1, 2, 3]);
 ```
 
+If you need pixels rather than a file (barcode reading, computer vision), set `screenshotFormat: "raw"` to skip the PNG encode. `shot.imageBuffer` then holds uncompressed `shot.pixelFormat` (`"rgba8"`) pixels, `shot.stride` bytes per row. This takes 4 bytes per pixel, about 15 MB for an A4 page at 200 DPI.
+
 ### Environment variables
 
 | Variable | Description |
@@ -206,6 +208,18 @@ for s in screenshots:
     print(f"Page {s.page_num}: {s.width}x{s.height}")
     # s.image_bytes contains PNG data
 ```
+
+If you need pixels rather than a file (barcode reading, computer vision), set `screenshot_format="raw"` to skip the PNG encode. `image_bytes` then holds uncompressed `pixel_format` (`"rgba8"`) pixels, `stride` bytes per row:
+
+```python
+import numpy as np
+
+parser = LiteParse(screenshot_format="raw", dpi=200)
+for s in parser.screenshot("document.pdf"):
+    pixels = np.frombuffer(s.image_bytes, np.uint8).reshape(s.height, s.width, 4)
+```
+
+This takes 4 bytes per pixel, about 15 MB for an A4 page at 200 DPI.
 
 ### Environment variables
 

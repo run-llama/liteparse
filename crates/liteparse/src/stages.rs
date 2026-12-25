@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CropBox, ImageMode, PageOrientationCorrection};
+use crate::config::{CropBox, ImageMode, PageOrientationCorrection, ScreenshotFormat};
 use crate::error::LiteParseError;
 use crate::extract;
 use crate::markdown_layout;
@@ -1018,6 +1018,8 @@ pub struct ScreenshotOptions {
     pub render_form_fields: bool,
     /// Skip pages that fail to render instead of failing the call.
     pub continue_on_page_error: bool,
+    /// PNG or uncompressed pixels.
+    pub format: ScreenshotFormat,
 }
 
 /// Whether [`screenshots`] must run on a freshly opened document rather
@@ -1033,8 +1035,8 @@ pub fn screenshots_need_pristine_document(
     extracted.flattened_form_widgets && options.render_form_fields
 }
 
-/// Render pages to PNG. `page_numbers` is 1-based; `None` renders every
-/// page.
+/// Render pages to `options.format`. `page_numbers` is 1-based; `None`
+/// renders every page.
 pub fn screenshots(
     document: &Document,
     page_numbers: Option<&[u32]>,
@@ -1047,13 +1049,16 @@ pub fn screenshots(
         options.detect_rects,
         options.render_form_fields,
         options.continue_on_page_error,
+        options.format,
     )?
     .into_iter()
     .map(|page| ScreenshotResult {
         page_num: page.page_num,
         width: page.width,
         height: page.height,
-        image_bytes: page.png_bytes,
+        image_bytes: page.image_bytes,
+        stride: page.stride,
+        pixel_format: page.pixel_format,
         is_solid_fill: page.is_solid_fill,
         rects: page.rects,
     })

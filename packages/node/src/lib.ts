@@ -65,8 +65,10 @@ export interface LiteParseConfig {
   ocrBackend?: "tesseract" | "ocria-nano";
   maxPages: number;
   targetPages?: string;
-  /** Render parsed pages to PNG and return them in `ParseResult.screenshots`. */
+  /** Render parsed pages and return them in `ParseResult.screenshots`. */
   extractScreenshots: boolean;
+  /** Format of page screenshots, here and in `screenshot()`: "png" (default) or "raw" for uncompressed pixels, described by `ScreenshotResult.stride` and `ScreenshotResult.pixelFormat`. */
+  screenshotFormat: "png" | "raw";
   /** Continue after page-level extraction failures and collect `pageErrors`. */
   continueOnPageError: boolean;
   dpi: number;
@@ -540,7 +542,7 @@ export interface ParseResult {
   text: string;
   /** Populated only when `extractImages` is true. */
   images: ExtractedImage[];
-  /** PNG screenshots of parsed pages when `extractScreenshots` is enabled. */
+  /** Screenshots of parsed pages when `extractScreenshots` is enabled. */
   screenshots: ScreenshotResult[];
   /** Embedded image objects that PDFium could not render or encode. */
   imageErrorCount: number;
@@ -614,7 +616,12 @@ export interface ScreenshotResult {
   pageNum: number;
   width: number;
   height: number;
+  /** PNG file bytes, or uncompressed pixels with `screenshotFormat: "raw"`. */
   imageBuffer: Buffer;
+  /** Bytes per pixel row in `imageBuffer`. Set only for raw screenshots. */
+  stride?: number;
+  /** Pixel layout of `imageBuffer`. Set only for raw screenshots. */
+  pixelFormat?: "rgba8";
   /** True when every pixel has the same color (blank page after render). */
   isSolidFill: boolean;
   /** Solid rectangles/lines detected in the raster (viewport coords). Populated only with `detectScreenshotRects`. */
@@ -742,6 +749,7 @@ export class LiteParse {
       maxPages: userConfig.maxPages,
       targetPages: userConfig.targetPages,
       extractScreenshots: userConfig.extractScreenshots,
+      screenshotFormat: userConfig.screenshotFormat,
       continueOnPageError: userConfig.continueOnPageError,
       dpi: userConfig.dpi,
       outputFormat: userConfig.outputFormat,
@@ -810,6 +818,8 @@ export class LiteParse {
       maxPages: resolved.maxPages ?? 1000,
       targetPages: resolved.targetPages ?? undefined,
       extractScreenshots: resolved.extractScreenshots ?? false,
+      screenshotFormat:
+        (resolved.screenshotFormat as LiteParseConfig["screenshotFormat"]) ?? "png",
       continueOnPageError: resolved.continueOnPageError ?? false,
       dpi: resolved.dpi ?? 150,
       outputFormat: (resolved.outputFormat as OutputFormat) ?? "json",
@@ -978,14 +988,7 @@ export class LiteParse {
       nativeInput,
       pageNumbers ?? null,
     );
-    return results.map((r) => ({
-      pageNum: r.pageNum,
-      width: r.width,
-      height: r.height,
-      imageBuffer: r.imageBuffer,
-      isSolidFill: r.isSolidFill,
-      rects: r.rects,
-    }));
+    return results.map(toScreenshot);
   }
 
   getConfig(): LiteParseConfig {
@@ -1129,6 +1132,8 @@ function toScreenshot(result: NativeScreenshotResult): ScreenshotResult {
     width: result.width,
     height: result.height,
     imageBuffer: result.imageBuffer,
+    stride: result.stride,
+    pixelFormat: result.pixelFormat as ScreenshotResult["pixelFormat"],
     isSolidFill: result.isSolidFill,
     rects: result.rects,
   };

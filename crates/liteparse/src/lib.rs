@@ -14,7 +14,7 @@ pub use error::LiteParseError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use font_db_resolver::FontDbResolver;
 pub use glyph_resolver::{GLYPH_RESOLVER_FONT_SIZE, GlyphResolver};
-pub use parser::{LiteParse, ParseBatch, ParseResult, ParseSession, ScreenshotResult};
+pub use parser::{LiteParse, ParseBatch, ParseResult, ParseSession, PixelFormat, ScreenshotResult};
 pub use raw_text::{
     GlyphBoxes, RawTextItem, append_raw_widget_text_items, extract_raw_text_items,
     extract_raw_text_items_with_glyph_widths,
