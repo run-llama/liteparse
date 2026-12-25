@@ -40,10 +40,15 @@ export interface JsLiteParseConfig {
   /** Specific pages to parse (e.g., "1-5,10,15-20"). */
   targetPages?: string
   /**
-   * Render parsed pages to PNG and return them in `ParseResult.screenshots`.
-   * Default false; PNG payloads can be large.
+   * Render parsed pages and return them in `ParseResult.screenshots`.
+   * Default false; the payloads can be large.
    */
   extractScreenshots?: boolean
+  /**
+   * Format of page screenshots: "png" (default) or "raw" (uncompressed
+   * pixels).
+   */
+  screenshotFormat?: string
   /**
    * Continue after page-level extraction failures and return them in
    * `ParseResult.pageErrors`. Default false.
@@ -571,7 +576,12 @@ export interface JsScreenshotResult {
   pageNum: number
   width: number
   height: number
+  /** PNG file bytes, or uncompressed pixels with `screenshotFormat: "raw"`. */
   imageBuffer: Buffer
+  /** Bytes per pixel row in `imageBuffer`. Set only for raw screenshots. */
+  stride?: number
+  /** Pixel layout of `imageBuffer` ("rgba8"). Set only for raw screenshots. */
+  pixelFormat?: string
   /** True when every pixel has the same color (blank page after render). */
   isSolidFill: boolean
   /**
@@ -698,7 +708,8 @@ export declare class LiteParse {
    */
   isComplex(input: string | Buffer): Promise<Array<JsPageComplexityStats>>
   /**
-   * Take screenshots of document pages. Returns PNG image buffers.
+   * Take screenshots of document pages. Returns image buffers in
+   * the configured `screenshotFormat` (PNG by default).
    *
    * Non-PDF files are automatically converted to PDF before rendering when
    * LibreOffice/ImageMagick are available.
