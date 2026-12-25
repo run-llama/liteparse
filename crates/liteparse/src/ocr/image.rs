@@ -107,6 +107,27 @@ impl OcrImage {
         })
     }
 
+    /// Turn the image by `quarter_turns` clockwise. No turn keeps it as it is,
+    /// encoded bytes included.
+    pub(crate) fn turned(self, quarter_turns: u8) -> Result<Self, LiteParseError> {
+        let turn = match quarter_turns % 4 {
+            0 => return Ok(self),
+            1 => image::imageops::rotate90,
+            2 => image::imageops::rotate180,
+            _ => image::imageops::rotate270,
+        };
+        let (width, height) = self.dimensions();
+        let pixels = image::RgbImage::from_raw(width, height, self.into_pixels(false)?)
+            .ok_or("OCR image size does not match its pixels")?;
+        let turned = turn(&pixels);
+        Ok(Self::Pixels {
+            width: turned.width(),
+            height: turned.height(),
+            data: turned.into_raw(),
+            grayscale: false,
+        })
+    }
+
     pub fn pixels(&self, grayscale: bool) -> Result<Cow<'_, [u8]>, LiteParseError> {
         match self {
             Self::Pixels {

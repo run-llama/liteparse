@@ -301,11 +301,57 @@ fn detect_native_page_rotation(page: &pdfium::Page) -> u8 {
         return 0;
     }
     let (q, &top) = chars.iter().enumerate().max_by_key(|&(_, c)| *c).unwrap();
-    if q != 0 && (top as f32) >= (total as f32) * 0.7 {
+    if q != 0 && (top as f32) >= (total as f32) * 0.7 && !is_stamped_scan(page, &text_page) {
         ((4 - q) % 4) as u8
     } else {
         0
     }
+}
+
+/// A scan whose only native text is a stamp (a Bates number, a court filing line): a raster
+/// covers the page and every glyph sits in its outer tenth. The stamp's direction says
+/// nothing about the scan's.
+fn is_stamped_scan(page: &Page, text_page: &TextPage) -> bool {
+    let Some(view_box) = page.view_box() else {
+        return false;
+    };
+    let in_margin = |v: f64, from: f32, to: f32| {
+        let share = (v as f32 - from) / (to - from);
+        !(0.1..=0.9).contains(&share)
+    };
+    let only_stamps = (0..text_page.char_count())
+        .filter_map(|i| text_page.char_at_unchecked(i).origin())
+        .all(|(x, y)| {
+            in_margin(x, view_box.left, view_box.right)
+                || in_margin(y, view_box.bottom, view_box.top)
+        });
+    let (page_width, page_height) = page.viewport_size(&view_box);
+    only_stamps
+        && page
+            .image_bounds(IMAGE_MIN_SIZE_PT, f32::INFINITY)
+            .iter()
+            .chain(&page.form_image_bounds(IMAGE_MIN_SIZE_PT))
+            .any(|b| covers_page(b.width, b.height, page_width, page_height))
+}
+
+/// Load a page, turned upright when its native text runs another way (see
+/// [`detect_native_page_rotation`]). Also returns the CW quarter turns made.
+///
+/// Like an orientation correction, the turn lives in the open document only: a
+/// later load of the page from the same document is upright already, while a
+/// reopened document has to be turned again.
+pub(crate) fn load_page_upright<'doc, 'lib>(
+    document: &'doc Document<'lib>,
+    page_index: i32,
+) -> Result<(Page<'doc, 'lib>, u8), LiteParseError> {
+    let page = document.page(page_index)?;
+    let turns = detect_native_page_rotation(&page);
+    if turns == 0 {
+        return Ok((page, 0));
+    }
+    page.set_rotation((page.rotation() + turns as i32).rem_euclid(4));
+    drop(page);
+    Ok((document.page(page_index)?, turns))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,14 +368,7 @@ fn extract_single_page(
     let mut images = Vec::new();
     let mut image_error_count = 0u32;
     let mut flattened_form_widgets = false;
-    let mut page = document.page(page_index)?;
-    let auto_upright_turns = detect_native_page_rotation(&page);
-    if auto_upright_turns != 0 {
-        let new_rot = (page.rotation() + auto_upright_turns as i32).rem_euclid(4);
-        page.set_rotation(new_rot);
-        drop(page);
-        page = document.page(page_index)?;
-    }
+    let (page, auto_upright_turns) = load_page_upright(document, page_index)?;
     let raw_page_width = page.width();
     let raw_page_height = page.height();
     let view_box = page.view_box().unwrap_or(RectF {
