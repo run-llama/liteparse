@@ -527,9 +527,10 @@ impl LiteParse {
             }
             #[cfg(feature = "tesseract")]
             {
-                Ok(Some(std::sync::Arc::new(TesseractOcrEngine::new(
-                    self.config.tessdata_path.clone(),
-                ))))
+                Ok(Some(std::sync::Arc::new(
+                    TesseractOcrEngine::new(self.config.tessdata_path.clone())
+                        .with_quiet(self.config.quiet),
+                )))
             }
             #[cfg(not(feature = "tesseract"))]
             {
