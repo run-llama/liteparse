@@ -517,7 +517,7 @@ fn extract_single_page(
         }
     }
 
-    Ok(PageExtraction {
+    let mut extraction = PageExtraction {
         page: LitePage {
             ocr_deskew: None,
             auto_upright_turns,
@@ -541,7 +541,57 @@ fn extract_single_page(
         images,
         image_error_count,
         flattened_form_widgets,
-    })
+    };
+    if auto_upright_turns != 0 {
+        turn_outputs_back(&mut extraction);
+    }
+    Ok(extraction)
+}
+
+/// Move the boxes of a page read upright that layout does not use back onto
+/// the page as displayed. Text, graphics and image refs stay upright for
+/// layout, and `stages::rotate_back_ocr_deskew` moves the boxes made from them.
+fn turn_outputs_back(extraction: &mut PageExtraction) {
+    let page = &mut extraction.page;
+    let turns = page.auto_upright_turns;
+    let upright = (page.page_width, page.page_height);
+    let back = |bbox| crate::stages::turned_back(turns, upright, bbox);
+    let rect = |r: &mut Rect| {
+        (r.x, r.y, r.width, r.height) = back((r.x, r.y, r.width, r.height));
+    };
+    let annotation = |a: &mut DocumentAnnotation| {
+        a.rect
+            .iter_mut()
+            .chain(&mut a.quadpoint_rects)
+            .for_each(rect);
+    };
+
+    page.content_bounds.iter_mut().for_each(rect);
+    if let Some(vectors) = &mut page.vector_graphics {
+        for shape in &mut vectors.shapes {
+            rect(&mut shape.bbox);
+        }
+        for line in &mut vectors.lines {
+            let (x, y, w, h) = back((line.x1, line.y1, line.x2 - line.x1, line.y2 - line.y1));
+            (line.x1, line.y1, line.x2, line.y2) = (x, y, x + w, y + h);
+        }
+    }
+    page.annotations.iter_mut().flatten().for_each(annotation);
+    for field in page.form_fields.iter_mut().flatten() {
+        field.rect.iter_mut().for_each(rect);
+    }
+    let mut elements: Vec<&mut StructureTreeElement> = page
+        .structure_tree
+        .iter_mut()
+        .flat_map(|tree| &mut tree.roots)
+        .collect();
+    while let Some(element) = elements.pop() {
+        element.annotations.iter_mut().for_each(annotation);
+        elements.extend(&mut element.children);
+    }
+    for image in &mut extraction.images {
+        rect(&mut image.bbox);
+    }
 }
 
 fn resolve_page_result<T>(

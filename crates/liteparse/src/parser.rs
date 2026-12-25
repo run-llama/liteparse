@@ -900,7 +900,8 @@ impl LiteParse {
                 extract_time += t_group.elapsed();
                 let pages = &extracted.pages[first_page..];
                 // Reopening the input costs a full parse, so it is confined to the
-                // one consumer that genuinely needs live widget annotations: the
+                // screenshots that genuinely need it: those of a page extraction
+                // turned upright, which show it as displayed, and those of the
                 // opt-in form renderer, which initializes the form environment to
                 // run document actions and paint computed field appearances that
                 // have no appearance stream to flatten.
@@ -916,7 +917,7 @@ impl LiteParse {
                 let pristine_document = needs_pristine_document
                     .then(|| self.open_document(&lib, document_input, password))
                     .transpose()?;
-                let analysis_document = pristine_document.as_ref().unwrap_or(&document);
+                let screenshot_document = pristine_document.as_ref().unwrap_or(&document);
                 // With OCR on, the table inputs' page renders (nearly all of their cost) are made
                 // inside the OCR loop instead, overlapping recognition, from the document each round
                 // reopens. A reopened document renders the same only when extraction flattened
@@ -930,7 +931,7 @@ impl LiteParse {
                     && extracted.pages.iter().all(|p| p.auto_upright_turns == 0);
                 if self.config.include_complexity {
                     for page in pages {
-                        match stages::page_complexity(analysis_document, page) {
+                        match stages::page_complexity(&document, page) {
                             Ok(stats) => complexity.push(stats),
                             // The page's text is already extracted; a tolerant
                             // parse keeps it and just leaves `complexity` unset
@@ -949,7 +950,7 @@ impl LiteParse {
                         .map(|page| page.page_number as u32)
                         .collect::<Vec<_>>();
                     screenshots.extend(stages::screenshots(
-                        analysis_document,
+                        screenshot_document,
                         Some(&page_numbers),
                         &screenshot_options,
                     )?);
@@ -959,7 +960,7 @@ impl LiteParse {
                 let t_tin = web_time::Instant::now();
                 if let Some(net) = table_net {
                     table_inputs.extend(stages::layout_inputs(
-                        analysis_document,
+                        &document,
                         pages,
                         net,
                         !defer_table_inputs,

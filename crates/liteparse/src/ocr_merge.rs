@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use crate::error::LiteParseError;
 use crate::ocr::{OcrEngine, OcrImage, OcrOptions, OcrResult};
-use crate::types::{CutAxis, Page, ParsedPage, Rect, Region, RegionKind, TextItem, WordBox};
+use crate::types::{
+    CutAxis, GraphicPrimitive, Page, ParsedPage, Rect, Region, RegionKind, TextItem, WordBox,
+};
 #[cfg(target_arch = "wasm32")]
 use futures_util::{
     FutureExt,
@@ -2014,7 +2016,7 @@ const ROTATED_SCAN_MIN_SHARE: f32 = 0.7;
 /// layout work on the page as written. The rotation handler in projection is built for a few
 /// rotated labels on an upright page (pin labels, margin stamps), not a whole rotated page, which
 /// came out reversed (180) or shredded into fake tables (90 / 270). Item boxes, and for quarter
-/// turns the page size, are then in the upright frame.
+/// turns the page size, are then in the upright frame, as are the image and graphics boxes.
 fn upright_rotated_scan(page: &mut Page) {
     let mut chars = [0usize; 4];
     for it in &page.text_items {
@@ -2038,6 +2040,22 @@ fn upright_rotated_scan(page: &mut Page) {
         it.rotation = 0.0;
         for wb in &mut it.words {
             (wb.x, wb.y, wb.width, wb.height) = turn((wb.x, wb.y, wb.width, wb.height));
+        }
+    }
+    // Layout reads the pictures and drawings beside the text, so they turn with it.
+    for image in &mut page.image_refs {
+        let r = &mut image.bbox;
+        (r.x, r.y, r.width, r.height) = turn((r.x, r.y, r.width, r.height));
+    }
+    for graphic in &mut page.graphics {
+        match graphic {
+            GraphicPrimitive::Stroke { x1, y1, x2, y2, .. } => {
+                (*x1, *y1, ..) = turn((*x1, *y1, 0.0, 0.0));
+                (*x2, *y2, ..) = turn((*x2, *y2, 0.0, 0.0));
+            }
+            GraphicPrimitive::Rect { bbox: r, .. } => {
+                (r.x, r.y, r.width, r.height) = turn((r.x, r.y, r.width, r.height));
+            }
         }
     }
     if q != 2 {
