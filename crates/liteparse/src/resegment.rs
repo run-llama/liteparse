@@ -37,6 +37,38 @@ fn numeric_token(t: &str) -> bool {
         })
 }
 
+/// A single-symbol list bullet or marker ("•", "▪", "-", "*", or PUA Wingdings/Symbol glyphs like
+/// `\u{F0B7}`). Narrow blocks holding only these beside body text are list markers, not a column.
+fn bullet_marker_token(t: &str) -> bool {
+    let mut chars = t.chars();
+    let Some(c) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    matches!(
+        c,
+        '\u{2022}'
+            | '\u{2023}'
+            | '\u{2043}'
+            | '\u{2219}'
+            | '\u{25AA}'..='\u{25CF}'
+            | '\u{25E6}'
+            | '\u{2713}'..='\u{2718}'
+            | '\u{27A2}'..='\u{27A4}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '-'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '*'
+            | '+'
+            | '>'
+            | '\u{00BB}'
+            | '\u{00B7}'
+    )
+}
+
 fn union(a: &Rect, b: &Rect) -> Rect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (x1, y1) = (
@@ -101,7 +133,7 @@ pub(crate) fn resegment_by_model_blocks(page: &mut ParsedPage) -> usize {
             if let Some(k) = a {
                 for w in sp.text.split_whitespace() {
                     words[*k].0 += 1;
-                    words[*k].1 += numeric_token(w) as usize;
+                    words[*k].1 += (numeric_token(w) || bullet_marker_token(w)) as usize;
                 }
             }
         }
@@ -555,7 +587,7 @@ pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{numeric_token, reorder_by_model_order};
+    use super::{bullet_marker_token, numeric_token, reorder_by_model_order};
     use crate::markdown_layout::test_helpers::{line as th_line, page as th_page};
     use crate::table_model::ModelBlock;
     use crate::types::{ParsedPage, ProjectedLine, Rect};
@@ -745,5 +777,18 @@ mod tests {
             vec![hdr, wrap],
         );
         assert_eq!(reorder_by_model_order(&mut p2), 0);
+    }
+
+    #[test]
+    fn bullet_markers_are_marginal() {
+        for tok in ["\u{f0b7}", "•", "▪", "-", "*", "»"] {
+            assert!(bullet_marker_token(tok), "expected bullet marker: {tok:?}");
+        }
+        for tok in ["A", "1.", "word", "--", "•x"] {
+            assert!(
+                !bullet_marker_token(tok),
+                "expected non-bullet token: {tok:?}"
+            );
+        }
     }
 }
