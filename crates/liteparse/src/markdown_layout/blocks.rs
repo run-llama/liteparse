@@ -797,6 +797,203 @@ pub fn splice_soft_hyphens(blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock>
     out
 }
 
+/// Unwrap multi-column sequentially numbered lists (answer keys, quizzes,
+/// multi-column exercises) that table detection absorbed into a table grid.
+///
+/// A table qualifies only when every row is either:
+/// - a single-cell section-title row (e.g. `Matching`, `Chapter 4`), or
+/// - part of a multi-column segment whose non-empty cells all start with an
+///   ordered-list marker (`1. …`, `1) …`) and form a strictly consecutive `+1`
+///   sequence in **column-major** order (col 0 top-to-bottom, then col 1
+///   top-to-bottom, …), with at least 2 populated columns, at least 3 items,
+///   and at least one column containing 2+ rows.
+///
+/// Real data tables are excluded because they have non-numbered header or
+/// value columns.
+pub fn unwrap_numbered_list_tables(blocks: Vec<PositionedBlock>) -> Vec<PositionedBlock> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for pb in blocks {
+        if let Some(unwrapped) = try_unwrap_numbered_list_table(&pb) {
+            out.extend(unwrapped);
+        } else {
+            out.push(pb);
+        }
+    }
+    out
+}
+
+struct FlatCell<'a> {
+    text: &'a str,
+    bbox: Option<Rect>,
+    items: &'a [usize],
+}
+
+fn parse_ordered_cell(text: &str) -> Option<(u32, String, String)> {
+    let s = text.trim();
+    let digit_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 || digit_end > 3 {
+        return None;
+    }
+    let rest = &s[digit_end..];
+    let sep = rest.chars().next()?;
+    if sep != '.' && sep != ')' {
+        return None;
+    }
+    let after_sep = &rest[sep.len_utf8()..];
+    // Require whitespace after `.` or `)` so decimals (`1.5`) never match.
+    if !after_sep.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let body = after_sep.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let num: u32 = s[..digit_end].parse().ok()?;
+    let marker = format!("{}{}", &s[..digit_end], sep);
+    Some((num, marker, body.to_string()))
+}
+
+fn try_unwrap_numbered_list_table(pb: &PositionedBlock) -> Option<Vec<PositionedBlock>> {
+    let rows: Vec<Vec<FlatCell<'_>>> = match &pb.block {
+        Block::Table { header, rows } => header
+            .iter()
+            .chain(rows.iter())
+            .map(|r| {
+                r.iter()
+                    .map(|c| FlatCell {
+                        text: c.text.as_str(),
+                        bbox: c.bbox.clone(),
+                        items: c.text_item_indices.as_slice(),
+                    })
+                    .collect()
+            })
+            .collect(),
+        Block::MergedTable { rows, .. } => {
+            if rows.iter().flatten().any(|c| c.rowspan > 1) {
+                return None;
+            }
+            rows.iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|c| FlatCell {
+                            text: c.text.as_str(),
+                            bbox: c.bbox.clone(),
+                            items: c.text_item_indices.as_slice(),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+        _ => return None,
+    };
+
+    if rows.len() < 2 {
+        return None;
+    }
+
+    let is_title_row = |row: &[FlatCell<'_>]| -> bool {
+        let mut non_empty = row.iter().filter(|c| !c.text.trim().is_empty());
+        match (non_empty.next(), non_empty.next()) {
+            (Some(only), None) => parse_ordered_cell(only.text).is_none(),
+            _ => false,
+        }
+    };
+
+    let mut out: Vec<PositionedBlock> = Vec::new();
+    let mut seg_count = 0usize;
+    let mut prev_last_num: Option<u32> = None;
+    let mut i = 0usize;
+
+    while i < rows.len() {
+        let row = &rows[i];
+        if row.iter().all(|c| c.text.trim().is_empty()) {
+            i += 1;
+            continue;
+        }
+        if is_title_row(row) {
+            let cell = row.iter().find(|c| !c.text.trim().is_empty())?;
+            out.push(PositionedBlock::sourced(
+                Block::Paragraph {
+                    text: cell.text.trim().to_string(),
+                    bold: false,
+                    italic: false,
+                },
+                cell.bbox.clone().or_else(|| pb.bbox.clone()),
+                cell.items.to_vec(),
+            ));
+            i += 1;
+            continue;
+        }
+
+        // Collect a contiguous segment of non-title, non-empty rows.
+        let start = i;
+        while i < rows.len()
+            && !rows[i].iter().all(|c| c.text.trim().is_empty())
+            && !is_title_row(&rows[i])
+        {
+            i += 1;
+        }
+        let seg = &rows[start..i];
+        let ncols = seg.iter().map(|r| r.len()).max().unwrap_or(0);
+        if ncols < 2 {
+            return None;
+        }
+
+        let mut col_items: Vec<(u32, String, String, Option<Rect>, Vec<usize>)> = Vec::new();
+        let mut populated_cols = 0usize;
+        let mut max_col_len = 0usize;
+
+        for c in 0..ncols {
+            let mut this_col = 0usize;
+            for r in seg {
+                let Some(cell) = r.get(c) else { continue };
+                if cell.text.trim().is_empty() {
+                    continue;
+                }
+                let (num, marker, body) = parse_ordered_cell(cell.text)?;
+                col_items.push((num, marker, body, cell.bbox.clone(), cell.items.to_vec()));
+                this_col += 1;
+            }
+            if this_col > 0 {
+                populated_cols += 1;
+                max_col_len = max_col_len.max(this_col);
+            }
+        }
+
+        if populated_cols < 2 || max_col_len < 2 || col_items.len() < 3 {
+            return None;
+        }
+
+        let first_num = col_items[0].0;
+        let valid_start = first_num == 1 || prev_last_num.is_some_and(|p| first_num == p + 1);
+        if !valid_start {
+            return None;
+        }
+        if !col_items.windows(2).all(|w| w[1].0 == w[0].0 + 1) {
+            return None;
+        }
+
+        prev_last_num = col_items.last().map(|x| x.0);
+        seg_count += 1;
+        for (_, marker, body, bbox, items) in col_items {
+            out.push(PositionedBlock::sourced(
+                Block::ListItem {
+                    ordered: true,
+                    marker,
+                    level: 0,
+                    text: body,
+                    bold: false,
+                    italic: false,
+                },
+                bbox.or_else(|| pb.bbox.clone()),
+                items,
+            ));
+        }
+    }
+
+    (seg_count > 0).then_some(out)
+}
+
 /// Render a GFM pipe table. `head` is the header row (already chosen by the
 /// caller); `body` the remaining rows. No-ops when there are no columns.
 fn render_pipe_table(head: Option<&[Cell]>, body: &[Vec<Cell>], out: &mut String) {
@@ -1586,5 +1783,40 @@ mod tests {
         let s = render(blocks);
         // No blank `|   |   |` header: the first row becomes the header.
         assert_eq!(s, "| h1 | h2 |\n|---|---|\n| 1 | 2 |");
+    }
+
+    #[test]
+    fn unwrap_numbered_list_tables_reads_column_major_answer_key() {
+        let tbl = PositionedBlock::unlocated(Block::Table {
+            header: Some(vec!["Matching".into(), "".into()]),
+            rows: vec![
+                vec!["1. c".into(), "4. b".into()],
+                vec!["2. d".into(), "5. f".into()],
+                vec!["3. a".into(), "6. e".into()],
+                vec!["Fact Check".into(), "".into()],
+                vec!["1. True".into(), "3. True".into()],
+                vec!["2. False".into(), "".into()],
+            ],
+        });
+        let out = unwrap_numbered_list_tables(vec![tbl]);
+        let rendered = render_blocks(&out);
+        assert_eq!(
+            rendered,
+            "Matching\n\n1. c\n2. d\n3. a\n4. b\n5. f\n6. e\n\nFact Check\n\n1. True\n2. False\n3. True"
+        );
+    }
+
+    #[test]
+    fn unwrap_numbered_list_tables_leaves_real_data_table_alone() {
+        let tbl = PositionedBlock::unlocated(Block::Table {
+            header: Some(vec!["Item".into(), "Value".into()]),
+            rows: vec![
+                vec!["1. Alpha".into(), "4.5".into()],
+                vec!["2. Beta".into(), "6.0".into()],
+            ],
+        });
+        let out = unwrap_numbered_list_tables(vec![tbl]);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].block, Block::Table { .. }));
     }
 }

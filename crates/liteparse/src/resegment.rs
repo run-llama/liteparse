@@ -429,6 +429,29 @@ pub(crate) fn reorder_by_model_order(page: &mut ParsedPage) -> usize {
             first[b] = first[b].min(k);
         }
     }
+    // On a strictly single-column page (no two active blocks sit side-by-side
+    // in distinct horizontal columns), top-to-bottom `y` order is already exact.
+    // Skip model reordering so a noisy `prec` head cannot hoist a narrow wrap
+    // line above a centered heading or invert a single-column RTL page.
+    let has_side_by_side = (0..nbk).any(|a| {
+        if first[a] == usize::MAX {
+            return false;
+        }
+        let ba = &blocks[a].bbox;
+        ((a + 1)..nbk).any(|b| {
+            if first[b] == usize::MAX {
+                return false;
+            }
+            let bb = &blocks[b].bbox;
+            let v_overlap = (ba.y + ba.height).min(bb.y + bb.height) - ba.y.max(bb.y);
+            let min_h = ba.height.min(bb.height).max(1.0);
+            let h_disjoint = ba.x + ba.width <= bb.x + 4.0 || bb.x + bb.width <= ba.x + 4.0;
+            v_overlap >= 0.2 * min_h && h_disjoint
+        })
+    });
+    if !has_side_by_side {
+        return 0;
+    }
     let mut wins = vec![0i32; nbk];
     for a in 0..nbk {
         for b in (a + 1)..nbk {
@@ -689,5 +712,38 @@ mod tests {
         assert_eq!(reorder_by_model_order(&mut p), 0);
         let texts: Vec<&str> = p.projected_lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, vec!["Top heading", "Bottom paragraph"]);
+
+        // Centered header + short left-aligned wrap line (no horizontal overlap,
+        // no vertical overlap): still single-column, must not hoist wrap line.
+        let hdr = ModelBlock {
+            bbox: Rect {
+                x: 300.0,
+                y: 30.0,
+                width: 240.0,
+                height: 12.0,
+            },
+            class: 0,
+            text: "Header".into(),
+            prec: vec![0.0, -4.0],
+        };
+        let wrap = ModelBlock {
+            bbox: Rect {
+                x: 100.0,
+                y: 85.0,
+                width: 180.0,
+                height: 12.0,
+            },
+            class: 0,
+            text: "who acquire access.".into(),
+            prec: vec![4.0, 0.0],
+        };
+        let mut p2 = mk_page(
+            vec![
+                mk_line("Header", 305.0, 32.0, vec![0]),
+                mk_line("who acquire access.", 105.0, 86.0, vec![0]),
+            ],
+            vec![hdr, wrap],
+        );
+        assert_eq!(reorder_by_model_order(&mut p2), 0);
     }
 }

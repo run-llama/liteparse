@@ -23,6 +23,7 @@ mod tables;
 pub use blocks::{
     Block, Cell, PositionedBlock, SpanCell, rejoin_paragraphs_around_figures, render_blocks,
     render_plain_lines, splice_soft_hyphens, split_repeated_header_tables,
+    unwrap_numbered_list_tables,
 };
 pub use classify::classify_page_with_filters;
 pub(crate) use classify::line_page_boxes;
