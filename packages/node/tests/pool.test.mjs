@@ -248,3 +248,18 @@ test("pooled parses run concurrently", { skip: !existsSync(SAMPLE_PDF) }, async 
     pooled.close();
   }
 });
+
+test("a parse error keeps its worker and its message", async () => {
+  const bad = Buffer.from("%PDF-1.4 not actually a pdf");
+  const expected = await new LiteParse(CFG).parse(bad).then(() => assert.fail(), (e) => e.message);
+  const pooled = new LiteParse({ ...CFG, poolSize: 1 });
+  try {
+    await pooled.warmUp();
+    const [worker] = pooled._pool.workers;
+    await assert.rejects(pooled.parse(bad), { message: expected });
+    assert.deepEqual([...pooled._pool.workers], [worker]);
+    assert.equal((await pooled.parse(onePagePdf())).pages.length, 1);
+  } finally {
+    pooled.close();
+  }
+});
