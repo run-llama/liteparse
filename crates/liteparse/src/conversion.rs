@@ -460,6 +460,13 @@ pub async fn convert_image_to_pdf(
     Ok(pdf_path)
 }
 
+/// True when the PDF header is in the first KB, where PDF readers look for it.
+fn has_pdf_header(data: &[u8]) -> bool {
+    data[..data.len().min(1024)]
+        .windows(5)
+        .any(|w| w == b"%PDF-")
+}
+
 pub fn guess_extension_from_data(data: &[u8]) -> Option<String> {
     // `file-format` inspects ZIP-based containers via their central directory
     // (requires the `reader` feature), so DOCX/XLSX/PPTX/ODF resolve to their
@@ -467,6 +474,13 @@ pub fn guess_extension_from_data(data: &[u8]) -> Option<String> {
     // or file size. Unrecognized input falls back to the generic binary format,
     // which we surface as `None` to match the prior contract.
     let fmt = FileFormat::from_bytes(data);
+    // `file-format` wants `%PDF-` at byte 0; PDF readers, PDFium included, accept it anywhere in
+    // the first KB. Only for data nothing else claimed: a ZIP can hold a stored PDF that early.
+    if matches!(fmt, FileFormat::ArbitraryBinaryData | FileFormat::PlainText)
+        && has_pdf_header(data)
+    {
+        return Some("pdf".to_string());
+    }
     if fmt == FileFormat::ArbitraryBinaryData {
         return None;
     }
@@ -619,6 +633,30 @@ mod tests {
             guess_extension_from_data(&png_header).as_deref(),
             Some("png")
         );
+    }
+
+    #[test]
+    fn test_guess_extension_from_data_pdf_after_leading_bytes() {
+        for lead in [
+            &b"\n"[..],
+            b"\xef\xbb\xbf",
+            b"Content-Type: application/pdf\r\n\r\n",
+            &[0; 16],
+        ] {
+            for body in [
+                &b"%PDF-1.4\n%%EOF\n"[..],
+                b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n\x00%%EOF\n",
+            ] {
+                let data = [lead, body].concat();
+                assert_eq!(
+                    guess_extension_from_data(&data).as_deref(),
+                    Some("pdf"),
+                    "{lead:?}"
+                );
+            }
+        }
+        let far = [&[b'x'; 1024][..], b"%PDF-1.4\n"].concat();
+        assert_ne!(guess_extension_from_data(&far).as_deref(), Some("pdf"));
     }
 
     #[test]
