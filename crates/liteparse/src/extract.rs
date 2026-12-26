@@ -6129,6 +6129,100 @@ impl SegmentBuilder {
         }
     }
 
+    /// Mirror back the brackets of a right-to-left segment that Chrome / Skia wrote as their
+    /// mirrored glyphs (#810): the text layer holds ")" where the reading order has "(", and
+    /// the other way round, so "(با تخفیف)" comes back as ")با تخفیف(". Such a pair is told
+    /// apart from a correct one by its order: a closer that opens before any opener of its
+    /// kind, closed later by an opener, is a mirrored pair. Brackets inside a left-to-right
+    /// stretch (Latin letters or digits) keep their order, and so do nested pairs.
+    fn unmirror_rtl_brackets(&mut self) {
+        const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('（', '）')];
+        let chars: Vec<(usize, char)> = self.text.char_indices().collect();
+        let is_ltr =
+            |c: char| c.is_alphanumeric() && !is_rtl_char(c) && !crate::bidi::is_arabic_digit(c);
+        let mut swap: Vec<usize> = Vec::new();
+        for (k, &(_, c)) in chars.iter().enumerate() {
+            let Some(&(open, close)) = PAIRS.iter().find(|&&(o, cl)| c == o || c == cl) else {
+                continue;
+            };
+            if c != close {
+                continue;
+            }
+            // a mirrored closer, if an opener of its kind follows before a real closer
+            let mut depth = 0usize;
+            for (m, &(_, d)) in chars.iter().enumerate().skip(k + 1) {
+                if d == close {
+                    depth += 1;
+                } else if d == open {
+                    if depth == 0 {
+                        let inner = &chars[k + 1..m];
+                        let rtl_inside = inner.iter().any(|&(_, x)| is_rtl_char(x));
+                        let ltr_inside = inner.iter().any(|&(_, x)| is_ltr(x));
+                        if rtl_inside && !ltr_inside {
+                            swap.push(k);
+                            swap.push(m);
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+        if swap.is_empty() {
+            return;
+        }
+        let mirror = |c: char| {
+            PAIRS
+                .iter()
+                .find_map(|&(o, cl)| {
+                    if c == o {
+                        Some(cl)
+                    } else if c == cl {
+                        Some(o)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(c)
+        };
+        let mut swapped: Vec<char> = chars
+            .iter()
+            .enumerate()
+            .map(|(k, &(_, c))| if swap.contains(&k) { mirror(c) } else { c })
+            .collect();
+        // The space before a mirrored opening bracket was put on its left, which is inside the
+        // brackets in reading order ("کتاب) با"): move it back in front of the bracket.
+        let mut k = 0;
+        while k + 1 < swapped.len() {
+            let opener = swap.contains(&k) && PAIRS.iter().any(|&(o, _)| swapped[k] == o);
+            if opener && swapped[k + 1] == ' ' && (k == 0 || swapped[k - 1] != ' ') {
+                swapped.swap(k, k + 1);
+                k += 2;
+            } else {
+                k += 1;
+            }
+        }
+        // word boxes carry the same text, split at spaces
+        let text: String = swapped.iter().collect();
+        if !self.words.is_empty() {
+            let pieces: Vec<&str> = text.split(' ').filter(|p| !p.is_empty()).collect();
+            let filled: Vec<usize> = (0..self.words.len())
+                .filter(|&w| !self.words[w].text.is_empty())
+                .collect();
+            if pieces.len() == filled.len()
+                && filled
+                    .iter()
+                    .zip(&pieces)
+                    .all(|(&w, p)| self.words[w].text.chars().count() == p.chars().count())
+            {
+                for (&w, p) in filled.iter().zip(&pieces) {
+                    self.words[w].text = p.to_string();
+                }
+            }
+        }
+        self.text = text;
+    }
+
     /// A right-to-left combining mark (Arabic harakat, Hebrew points) that PDFium hands over
     /// after the rest of its word ("يقصدُ" for "يُقصد"): insert it after the letter of the
     /// current word that its box sits over. Returns false when the mark already follows its
@@ -6244,6 +6338,9 @@ impl SegmentBuilder {
         self.break_word();
         if self.extract_text_metadata {
             self.char_codes.append(&mut self.pending_space_char_codes);
+        }
+        if self.dir_rtl == Some(true) {
+            self.unmirror_rtl_brackets();
         }
         // Visual-order RTL PDFs emit Hebrew/Arabic glyphs left-to-right (increasing x)
         // within a word/run. Logical RTL always advances right-to-left (decreasing x).
