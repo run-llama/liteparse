@@ -123,6 +123,69 @@
         }
       }
 
+      status.textContent = "testing document outline";
+      const fetchFixture = async (name) => {
+        const response = await fetch(`/integration_tests_data/${name}`);
+        if (!response.ok) throw new Error(`Failed to fetch ${name}: ${response.status}`);
+        return new Uint8Array(await response.arrayBuffer());
+      };
+      const outlineBytes = await fetchFixture("outline.pdf");
+      const expectedOutline = JSON.stringify([
+        [1, "Chapter 1", 0],
+        [2, "Section 1.1", 0],
+        [1, "Chapter 2", 1],
+      ]);
+      const outlineShape = (outline) =>
+        JSON.stringify(outline.map(({ level, title, pageIndex }) => [level, title, pageIndex]));
+      const outlineParser = new LiteParse({ ocrEnabled: false, quiet: true });
+      try {
+        const outlineResult = await outlineParser.parse(outlineBytes);
+        check(
+          outlineShape(outlineResult.outline) === expectedOutline,
+          `Unexpected outline: ${JSON.stringify(outlineResult.outline)}`,
+        );
+        check(
+          outlineResult.outline.every((entry) => entry.yPdf == null || typeof entry.yPdf === "number"),
+          "Outline yPdf is neither absent nor a number",
+        );
+
+        // Every batch carries the whole document's outline.
+        const session = await outlineParser.openBatchSession(outlineBytes, 1);
+        try {
+          let batchCount = 0;
+          for (let batch = await session.nextBatch(); batch; batch = await session.nextBatch()) {
+            batchCount += 1;
+            check(
+              outlineShape(batch.result.outline) === expectedOutline,
+              `Batch ${batchCount} lost the document outline`,
+            );
+          }
+          check(batchCount === 2, `Expected two outline batches, received ${batchCount}`);
+        } finally {
+          session.free();
+        }
+
+        const noOutlineResult = await outlineParser.parse(await fetchFixture("no_outline.pdf"));
+        check(
+          Array.isArray(noOutlineResult.outline) && noOutlineResult.outline.length === 0,
+          "Expected an empty outline for a PDF without bookmarks",
+        );
+      } finally {
+        outlineParser.free();
+      }
+      // The outline describes the whole document even when pages are selected.
+      const outlineFirstPageParser = new LiteParse({ ocrEnabled: false, quiet: true, targetPages: "1" });
+      try {
+        const selectedOutlineResult = await outlineFirstPageParser.parse(outlineBytes);
+        check(selectedOutlineResult.pages.length === 1, "Expected one selected outline page");
+        check(
+          outlineShape(selectedOutlineResult.outline) === expectedOutline,
+          "Selecting pages changed the document outline",
+        );
+      } finally {
+        outlineFirstPageParser.free();
+      }
+
       status.textContent = "creating parser";
       const parser = new LiteParse({ ocrEnabled: false, outputFormat: "text", quiet: true });
 
