@@ -1189,8 +1189,10 @@ pub fn render_pages_for_ocr(
 /// Infer resolution from the full-page image and PDF viewport. The longer
 /// page axis minimizes relative raster rounding error; the other axis must
 /// agree within one pixel. Embedded image DPI metadata is not used.
+/// The caller's image shows the page as the PDF displays it, so it gets the
+/// same turn as a page that extraction turned upright.
 fn load_ocr_page_image(path: &str, page: &Page) -> Result<(OcrImage, f32), LiteParseError> {
-    let image = OcrImage::from_file(path)?;
+    let image = OcrImage::from_file(path)?.turned(page.auto_upright_turns)?;
     let (width, height) = image.dimensions();
     let pixels_per_point = if page.page_width >= page.page_height {
         width as f32 / page.page_width
@@ -1267,6 +1269,13 @@ pub(crate) fn render_pages_for_ocr_capped(
         }
         let page_render = (|| -> Result<Option<OcrRaster>, LiteParseError> {
             let page_index = (page.page_number - 1) as i32;
+            // The text items of a page that extraction turned upright are in the
+            // upright frame. A freshly reopened document has lost the turn, so make
+            // it again: the raster, the native-text mask and the OCR boxes must all
+            // share that frame.
+            if page.auto_upright_turns != 0 {
+                crate::extract::load_page_upright(document, page_index)?;
+            }
             // Text extraction may have flattened THIS page's widget
             // annotations into page content. When the caller hands us a
             // freshly reopened document, re-apply the flatten on exactly the
