@@ -13,6 +13,7 @@ use pdfium::{
     SegmentKind, TextPage,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// Dedup spatial-grid cell size bounds (pt). The cell tracks the typical item
 /// footprint so a cell holds O(1) non-overlapping items.
@@ -2685,6 +2686,187 @@ fn extract_page_text_items(
 
 type SpaceCal = std::collections::HashMap<String, Vec<f32>>;
 
+fn spacing_accent(c: u32) -> Option<char> {
+    Some(match char::from_u32(c)? {
+        '`' => '\u{0300}',
+        '´' => '\u{0301}',
+        'ˆ' | '^' => '\u{0302}',
+        '˜' | '~' => '\u{0303}',
+        '¯' => '\u{0304}',
+        '˘' => '\u{0306}',
+        '˙' => '\u{0307}',
+        '¨' => '\u{0308}',
+        '˚' => '\u{030A}',
+        '˝' => '\u{030B}',
+        'ˇ' => '\u{030C}',
+        '¸' => '\u{0327}',
+        _ => return None,
+    })
+}
+
+pub(crate) struct AccentOverlay {
+    index: i32,
+    pub(crate) letter: char,
+}
+
+// PDFium can emit an overprinted accent anywhere in its line. Read its text at
+// the base's index and retain the base's advance for segmentation.
+pub(crate) fn accent_overlays(
+    page: &Page,
+    text: &TextPage,
+    candidates: Option<Vec<(i32, char)>>,
+    visible: impl Fn(i32) -> bool,
+) -> (HashMap<i32, AccentOverlay>, HashSet<i32>) {
+    if page.rotation() != 0 || page.viewer_direction_is_r2l() {
+        return Default::default();
+    }
+    let candidates = match candidates {
+        Some(candidates) => candidates,
+        None => {
+            let mut candidates = Vec::new();
+            for (i, ch) in text.chars().enumerate() {
+                let u = ch.unicode();
+                if char::from_u32(u).is_some_and(is_rtl_char)
+                    || (is_actual_text_rtl(u) && ch.char_code() == 0 && !ch.is_generated())
+                {
+                    return Default::default();
+                }
+                if let Some(mark) = spacing_accent(u) {
+                    candidates.push((i as i32, mark));
+                }
+            }
+            candidates
+        }
+    };
+    if candidates.is_empty() {
+        return Default::default();
+    }
+    let count = text.char_count();
+    let font_of = |c: &pdfium::TextChar<'_>| {
+        c.text_object()
+            .and_then(|obj| unsafe { Font::from_text_object(obj) })
+            .map(|font| font.handle())
+    };
+    let mut overlays = HashMap::new();
+    for (i, mark) in candidates {
+        let accent = text.char_at_unchecked(i);
+        if !visible(i)
+            || accent.char_code() == 0
+            || accent.has_unicode_map_error()
+            || accent.angle().abs() > 0.01
+        {
+            continue;
+        }
+        let Some((_, y)) = accent.origin() else {
+            continue;
+        };
+        let Some(ink) = accent.char_box() else {
+            continue;
+        };
+        let Some(accent_box) = accent.loose_char_box() else {
+            continue;
+        };
+        let font = font_of(&accent);
+        if font.is_none() {
+            continue;
+        }
+        let accent_height = accent_box.top - accent_box.bottom;
+        let x = ((ink.left + ink.right) * 0.5) as f32;
+        let mut matches = (i.saturating_sub(256).max(0)..i.saturating_add(257).min(count))
+            .filter_map(|j| {
+                let base = text.char_at_unchecked(j);
+                let c = char::from_u32(base.unicode())?;
+                if !c.is_ascii_alphabetic() && c != 'ı' {
+                    return None;
+                }
+                let letter =
+                    unicode_normalization::char::compose(if c == 'ı' { 'i' } else { c }, mark)?;
+                let b = base.loose_char_box()?;
+                let em = b.top - b.bottom;
+                if !(b.left < x && x < b.right && em > 0.0)
+                    || !(0.8 * em..=1.2 * em).contains(&accent_height)
+                {
+                    return None;
+                }
+                let (_, baseline) = base.origin()?;
+                let baseline_limit = if c.is_ascii_uppercase() { 0.30 } else { 0.16 };
+                let base_ink = base.char_box()?;
+                let gap = if mark == '\u{0327}' {
+                    base_ink.bottom - ink.top
+                } else {
+                    ink.bottom - base_ink.top
+                };
+                let word = || {
+                    (j - 3..=j.saturating_add(3))
+                        .filter(|&k| k != j)
+                        .filter_map(|k| text.char_at(k))
+                        .any(|neighbor| {
+                            char::from_u32(neighbor.unicode())
+                                .is_some_and(|c| c.is_alphabetic() && !is_rtl_char(c))
+                                && neighbor.loose_char_box().is_some_and(|n| {
+                                    (n.right - b.left).abs().min((n.left - b.right).abs())
+                                        < 0.1 * em
+                                })
+                                && neighbor.origin().is_some_and(|(_, ny)| {
+                                    (ny - baseline).abs() < 0.1 * f64::from(em)
+                                })
+                                && font_of(&neighbor) == font
+                        })
+                };
+                ((baseline - y).abs() <= baseline_limit * f64::from(em)
+                    && (-0.06..=0.24).contains(&(gap / f64::from(em)))
+                    && base.angle().abs() <= 0.01
+                    && base.char_code() != 0
+                    && !base.has_unicode_map_error()
+                    && base.text_render_mode() == accent.text_render_mode()
+                    && visible(j)
+                    && font_of(&base) == font
+                    && (!matches!(mark, '\u{0302}'..='\u{0304}' | '\u{0307}') || word()))
+                .then_some((j, AccentOverlay { index: i, letter }))
+            });
+        if let Some((j, overlay)) = matches.next()
+            && matches.next().is_none()
+        {
+            overlays
+                .entry(j)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(overlay));
+        }
+    }
+    let overlays: HashMap<_, _> = overlays
+        .into_iter()
+        .filter_map(|(j, overlay)| Some((j, overlay?)))
+        .collect();
+    let marks: HashSet<_> = overlays.values().map(|accent| accent.index).collect();
+    let mut skip = HashSet::new();
+    // Spaces synthesized around overlays can split a word even after moving the accent.
+    let synthetic = |i| {
+        text.char_at(i)
+            .is_some_and(|c| c.unicode() == u32::from(' ') && c.is_generated())
+    };
+    for &i in &marks {
+        let between = |j| marks.contains(&j) || synthetic(j);
+        let left = (0..i).rev().find(|&j| !between(j));
+        let right = (i + 1..count).find(|&j| !between(j));
+        if let Some((l, r)) = left.zip(right) {
+            let (lch, rch) = (text.char_at_unchecked(l), text.char_at_unchecked(r));
+            if let (Some(a), Some(b), Some((_, ay)), Some((_, by))) = (
+                lch.loose_char_box(),
+                rch.loose_char_box(),
+                lch.origin(),
+                rch.origin(),
+            ) {
+                let em = a.top - a.bottom;
+                if (b.left - a.right).abs() < 0.1 * em && (ay - by).abs() < 0.1 * f64::from(em) {
+                    skip.extend(l + 1..r);
+                }
+            }
+        }
+    }
+    skip.extend(marks);
+    (overlays, skip)
+}
+
 #[allow(clippy::type_complexity)]
 fn extract_page_text_items_pass(
     (page, text_page, view_box, glyph_resolver, output_options, math_chars): (
@@ -2733,8 +2915,9 @@ fn extract_page_text_items_pass(
     // With the fork's batch API both prescans fold into one chunked pass;
     // otherwise they each walk the page with per-char FFI calls.
     let mut char_chunks = CharInfoChunks::new(text_page);
+    let mut accent_candidates = Vec::new();
     let (skip_invisible, garbage_fonts, rtl_actual_text, rtl_text) = match char_chunks.as_mut() {
-        Some(chunks) => prescan_page_batched(chunks, char_count),
+        Some(chunks) => prescan_page_batched(chunks, char_count, &mut accent_candidates),
         None => (
             should_skip_invisible(text_page, char_count),
             detect_garbage_unicode_fonts(text_page, char_count),
@@ -2754,6 +2937,21 @@ fn extract_page_text_items_pass(
 
     let clips = crate::text_clip::TextClip::new(page, text_page, keep_clipped_text);
     let page_rotation = page.rotation();
+    let (overlays, skip_overlays) = if !rtl_text && !rtl_actual_text && !viewer_r2l {
+        accent_overlays(
+            page,
+            text_page,
+            char_chunks.is_some().then_some(accent_candidates),
+            |i| {
+                !clips.hides(i)
+                    && !math_chars.contains(&i)
+                    && (!skip_invisible
+                        || text_page.char_at_unchecked(i).text_render_mode() != Some(3))
+            },
+        )
+    } else {
+        Default::default()
+    };
     let vp_xform = page.viewport_transform(view_box);
     let mut items: Vec<TextItem> = Vec::new();
     let mut seg = SegmentBuilder::new(emit_word_boxes, extract_text_metadata);
@@ -2799,7 +2997,7 @@ fn extract_page_text_items_pass(
             ch: &ch,
             rec: char_chunks.as_mut().and_then(|chunks| chunks.record(i)),
         };
-        if tracking_spaces.contains(&i) {
+        if tracking_spaces.contains(&i) || skip_overlays.contains(&i) {
             continue;
         }
         if clips.hides(i) || math_chars.contains(&i) {
@@ -2948,6 +3146,8 @@ fn extract_page_text_items_pass(
                 _ => c,
             },
         };
+        let overlay = overlays.get(&i);
+        let c = overlay.map_or(c, |accent| accent.letter);
 
         // Newlines: flush the current segment
         if c == '\n' || c == '\r' {
@@ -2988,7 +3188,18 @@ fn extract_page_text_items_pass(
             }
             continue;
         };
-        let vp_loose = vp_xform.transform_bounds(&loose_box);
+        let mut vp_loose = vp_xform.transform_bounds(&loose_box);
+        if let Some(accent) = overlay.and_then(|a| text_page.char_at_unchecked(a.index).char_box())
+        {
+            let ink = vp_xform.transform_bounds(&RectF {
+                left: accent.left as f32,
+                right: accent.right as f32,
+                top: accent.top as f32,
+                bottom: accent.bottom as f32,
+            });
+            vp_loose.top = vp_loose.top.min(ink.top);
+            vp_loose.bottom = vp_loose.bottom.max(ink.bottom);
+        }
 
         // Skip zero-height characters (phantom dots from dot leader decorations)
         if vp_loose.bottom - vp_loose.top < 0.5 {
@@ -3424,6 +3635,12 @@ fn extract_page_text_items_pass(
                 &meta,
             );
             seg.append_ligature_tail(ligature_tail);
+        }
+        if let Some(accent) = overlay
+            && extract_text_metadata
+        {
+            seg.char_codes
+                .push(text_page.char_at_unchecked(accent.index).char_code());
         }
     }
 
@@ -5191,6 +5408,7 @@ fn is_actual_text_rtl(unicode: u32) -> bool {
 fn prescan_page_batched(
     chunks: &mut CharInfoChunks<'_, '_, '_>,
     char_count: i32,
+    accent_candidates: &mut Vec<(i32, char)>,
 ) -> (bool, std::collections::HashSet<usize>, bool, bool) {
     let mut rtl_actual_text = false;
     let mut rtl_text = false;
@@ -5206,6 +5424,11 @@ fn prescan_page_batched(
         };
         let unicode = rec.unicode;
         let generated = rec.char_type == CHAR_TYPE_GENERATED;
+        if rec.char_type == 0
+            && let Some(mark) = spacing_accent(unicode)
+        {
+            accent_candidates.push((i, mark));
+        }
         rtl_text |= char::from_u32(unicode).is_some_and(is_rtl_char);
         rtl_actual_text |= rec.char_type == CHAR_TYPE_ACTUAL_TEXT && is_actual_text_rtl(unicode);
 
