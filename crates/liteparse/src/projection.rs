@@ -568,6 +568,46 @@ fn clean_projected_items(items: &mut Vec<ProjectedTextItem>, page_width: f32, pa
     });
 }
 
+// Tesseract bounds the ink, so 一 or 。 can be far shorter than the line.
+// Before sorting, use an adjacent word in OCR order to recover the row band.
+// Read only orig_* to avoid propagating an adjustment to the next word.
+fn align_short_cjk_ocr_boxes(items: &mut [ProjectedTextItem], median_height: f32) {
+    // Rotation handling may already have reordered and shifted whole blocks.
+    if items.iter().any(|p| p.rotated || p.item.y != p.orig_y) {
+        return;
+    }
+    for i in 0..items.len() {
+        let word = &items[i];
+        if word.item.confidence.is_none()
+            || word.orig_height >= median_height
+            || !(is_mostly_cjk(&word.item.text) || matches!(word.item.text.trim(), "、" | "。"))
+        {
+            continue;
+        }
+        let center = word.orig_y + 0.5 * word.orig_height;
+        let band = [i.saturating_sub(1), i + 1]
+            .into_iter()
+            .filter_map(|j| items.get(j))
+            .find(|other| {
+                let gap = (other.orig_x - word.orig_x - word.orig_width)
+                    .max(word.orig_x - other.orig_x - other.orig_width);
+                // Use a full-height neighbour in the same row and allow
+                // one point of overlap between adjacent word boxes.
+                other.item.confidence.is_some()
+                    && other.orig_height >= median_height
+                    && other.orig_height <= median_height * 1.8
+                    && (-1.0..=median_height).contains(&gap)
+                    && (other.orig_y..=other.orig_y + other.orig_height).contains(&center)
+                    && is_mostly_cjk(&other.item.text)
+            })
+            .map(|other| (other.orig_y, other.orig_height.round()));
+        if let Some((y, height)) = band {
+            items[i].item.y = y;
+            items[i].item.height = height;
+        }
+    }
+}
+
 fn form_lines(
     items: &mut Vec<ProjectedTextItem>,
     median_width: f32,
@@ -658,6 +698,8 @@ fn form_lines(
             }
         }
     }
+
+    align_short_cjk_ocr_boxes(items, median_height);
 
     // Sort by y then x. Snap y to a grid so items on the same visual line
     // get identical keys — this keeps the comparator transitive (total order).
@@ -8191,6 +8233,67 @@ mod tests {
             .map(|p| p.text.as_str())
             .collect();
         assert!(pieces.contains("doi.org/10.1234/example"));
+    }
+
+    #[test]
+    fn short_ocr_boxes_do_not_break_a_japanese_line() {
+        // Tesseract boxes bound the ink: 一 is only one point tall.
+        // Neighbouring word boxes can overlap a little at the edges.
+        let mut items = vec![
+            item_at("第", 40.0, 98.0, 10.0, 10.0),
+            item_at("一", 50.0, 102.0, 10.0, 1.0),
+            item_at("回", 59.0, 98.0, 10.0, 10.0),
+            item_at("次", 40.0, 114.0, 10.0, 10.0),
+        ];
+        for item in &mut items {
+            item.item.confidence = Some(0.95);
+            item.item.font_size = Some(item.item.height);
+        }
+        let lines = form_lines(&mut items, 10.0, 10.0, 500.0, 800.0, false);
+        assert_eq!(lines.len(), 2);
+        let text: String = lines[0].iter().map(|i| i.item.text.as_str()).collect();
+        assert_eq!(text.replace(' ', ""), "第一回");
+    }
+
+    #[test]
+    fn cjk_ocr_alignment_only_uses_horizontal_neighbours_and_keeps_original_bounds() {
+        let aligned = |x, y, confidence| {
+            let mut mark = item_at("。", 30.0, 105.0, 3.0, 3.0);
+            mark.item.confidence = Some(0.9);
+            let mut next = item_at("次", x, y, 10.0, 10.0);
+            next.item.confidence = confidence;
+            let mut items = [mark, next];
+            align_short_cjk_ocr_boxes(&mut items, 10.0);
+            assert_eq!((items[0].orig_y, items[0].orig_height), (105.0, 3.0));
+            (items[0].item.y, items[0].item.height)
+        };
+        assert_eq!(aligned(39.0, 100.0, Some(0.9)), (100.0, 10.0));
+        assert_eq!(aligned(39.0, 100.0, None), (105.0, 3.0)); // native
+        assert_eq!(aligned(90.0, 100.0, Some(0.9)), (105.0, 3.0)); // distant
+        assert_eq!(aligned(39.0, 110.0, Some(0.9)), (105.0, 3.0)); // next row
+    }
+
+    #[test]
+    fn short_ocr_boxes_keep_the_offset_of_a_restacked_block() {
+        let mut sidebar = item_at("Title", 6.0, 20.0, 8.0, 600.0);
+        sidebar.orig_rotation = 90.0;
+        sidebar.item.rotation = 90.0;
+        let mut items = vec![
+            sidebar,
+            item_at("第", 40.0, 98.0, 10.0, 10.0),
+            item_at("一", 50.0, 102.0, 10.0, 1.0),
+        ];
+        for item in &mut items {
+            item.item.confidence = Some(0.95);
+        }
+        handle_rotation_reading_order(&mut items, 800.0);
+        let shifted = items.iter().find(|p| p.item.text == "一").unwrap().item.y;
+        assert!(shifted > 102.0);
+        align_short_cjk_ocr_boxes(&mut items, 10.0);
+        assert_eq!(
+            items.iter().find(|p| p.item.text == "一").unwrap().item.y,
+            shifted
+        );
     }
 
     #[test]
