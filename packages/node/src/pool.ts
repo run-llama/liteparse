@@ -28,6 +28,8 @@ export class ParseTimeoutError extends Error {
 
 class WorkerTimeout extends Error {}
 class WorkerCrashed extends Error {}
+/** The worker answered with a parse error; it is healthy and can be reused. */
+class ParseFailed extends Error {}
 
 type WorkerResponse =
   | { type: "ready" }
@@ -111,7 +113,7 @@ class WorkerHandle {
         this.pending = null;
         this.idle();
         if (msg.type === "ok") resolve(reviveBuffers(msg.result));
-        else reject(new WorkerCrashed(msg.message));
+        else reject(new ParseFailed(msg.message));
       }
     });
     const onGone = (cause: string) => {
@@ -282,6 +284,10 @@ export class WorkerPool {
       this.release(worker);
       return result;
     } catch (e) {
+      if (e instanceof ParseFailed) {
+        this.release(worker);
+        throw new Error(e.message);
+      }
       this.retire(worker);
       if (e instanceof WorkerTimeout) {
         throw new ParseTimeoutError(
