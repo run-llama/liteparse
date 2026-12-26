@@ -2683,7 +2683,7 @@ fn extract_page_text_items(
     Ok(items)
 }
 
-type SpaceCal = std::collections::HashMap<String, Vec<f32>>;
+type SpaceCal = std::collections::HashMap<String, FontSpaceCal>;
 
 #[allow(clippy::type_complexity)]
 fn extract_page_text_items_pass(
@@ -2726,6 +2726,9 @@ fn extract_page_text_items_pass(
     let mut font_space_cal: SpaceCal = seed_cal.unwrap_or_default();
     // a font whose printed spaces are tighter than its space metric (see the threshold below)
     let mut tight_spacing = false;
+    // Pass-1 missing-space candidates whose split decision could flip once calibration settles:
+    // (font_key, loose_gap, em_vp, space_w, recovered_in_pass_1).
+    let mut space_checks: Vec<(String, f32, f32, f32, bool)> = Vec::new();
 
     // Pre-scan: check if ALL text on this page is invisible (render mode 3)
     // — some scanned PDFs have an invisible OCR text layer as the only text,
@@ -3311,11 +3314,11 @@ fn extract_page_text_items_pass(
                         if prev_alnum && c.is_ascii_alphanumeric() {
                             let em_vp = (vp_loose.bottom - vp_loose.top).abs();
                             let loose_gap = seg.loose_gap_to(&vp_strict, c);
-                            if em_vp > 0.0 && loose_gap > 0.0 {
-                                let s = font_space_cal.entry(fk.clone()).or_default();
-                                if !seeded && s.len() < 512 {
-                                    s.push(loose_gap / em_vp);
-                                }
+                            if !seeded && em_vp > 0.0 && loose_gap > 0.0 {
+                                font_space_cal
+                                    .entry(fk.clone())
+                                    .or_default()
+                                    .push(loose_gap / em_vp);
                             }
                         }
                     }
@@ -3357,30 +3360,20 @@ fn extract_page_text_items_pass(
                     .font_name
                     .as_ref()
                     .and_then(|fk| font_space_cal.get(fk))
-                    .filter(|s| s.len() >= MIN_SPACE_CAL_SAMPLES)
-                    .and_then(|s| median_f32(s))
+                    .and_then(FontSpaceCal::median)
                     .map(|ratio| 0.7 * ratio * em_vp);
-                let thresh = if space_w > 0.0 {
-                    // Tight setting squeezes word spaces below the font's space advance
-                    // (2.3pt gaps against a 4.2pt space fused "believeIamjust"); the spaces
-                    // the page does print say how wide its word spaces really are. Floor at
-                    // max(0.35 * space_w, 0.12 * em_vp) so condensed/overlapping spaces in
-                    // another part of the page never collapse `thresh` into intra-word kerning.
-                    let floor = (0.35 * space_w).max(0.12 * em_vp);
-                    match calibrated {
-                        Some(cal) if cal < 0.7 * space_w && cal >= floor => {
-                            tight_spacing = true;
-                            cal
-                        }
-                        _ => 0.7 * space_w,
-                    }
-                } else {
-                    // No space-glyph metric: fall back to a fixed em fraction when we lack
-                    // enough samples for the font.
-                    calibrated
-                        .map(|cal| cal.max(0.12 * em_vp))
-                        .unwrap_or(0.35 * em_vp)
-                };
+                let (thresh, is_tight) = space_recovery_threshold(space_w, em_vp, calibrated);
+                if is_tight {
+                    tight_spacing = true;
+                }
+                let recovered_space = both_alnum && thresh > 0.0 && loose_gap > thresh;
+                if !seeded
+                    && both_alnum
+                    && (recovered_space || (em_vp > 0.0 && loose_gap > 0.12 * em_vp))
+                    && let Some(fk) = seg.font_name.as_ref()
+                {
+                    space_checks.push((fk.clone(), loose_gap, em_vp, space_w, recovered_space));
+                }
                 // A space the PDF draws as its own zero-width object (see `DroppedSpaces`):
                 // the glyph after it starts past the previous glyph, so the word break is real
                 // even when the gap is narrower than the threshold above.
@@ -3404,7 +3397,7 @@ fn extract_page_text_items_pass(
                                 )
                         })
                 };
-                if (both_alnum && thresh > 0.0 && loose_gap > thresh) || drawn_space() {
+                if recovered_space || drawn_space() {
                     seg.text.push(' ');
                     seg.break_word();
                 }
@@ -3472,7 +3465,10 @@ fn extract_page_text_items_pass(
         );
     }
 
-    Ok((items, font_space_cal, tight_spacing && !seeded))
+    let need_repass =
+        needs_calibration_repass(tight_spacing, seeded, &space_checks, &font_space_cal);
+
+    Ok((items, font_space_cal, need_repass))
 }
 
 /// Math spans for a page (see [`crate::tex_math`]), or None when the page
@@ -4167,21 +4163,89 @@ pub(crate) fn decompose_scale(m: &pdfium::Matrix) -> (f32, f32) {
     (sx as f32, sy as f32)
 }
 
+/// Missing-space recovery threshold for one character step, and whether tight
+/// per-font calibration overrode the font's declared space width.
+fn space_recovery_threshold(space_w: f32, em_vp: f32, calibrated: Option<f32>) -> (f32, bool) {
+    if space_w > 0.0 {
+        // Tight setting squeezes word spaces below the font's space advance
+        // (2.3pt gaps against a 4.2pt space fused "believeIamjust"); the spaces
+        // the page does print say how wide its word spaces really are. Floor at
+        // max(0.35 * space_w, 0.12 * em_vp) so condensed/overlapping spaces in
+        // another part of the page never collapse `thresh` into intra-word kerning.
+        let floor = (0.35 * space_w).max(0.12 * em_vp);
+        match calibrated {
+            Some(cal) if cal < 0.7 * space_w && cal >= floor => (cal, true),
+            _ => (0.7 * space_w, false),
+        }
+    } else {
+        // No space-glyph metric: fall back to a fixed em fraction when we lack
+        // enough samples for the font.
+        (
+            calibrated
+                .map(|cal| cal.max(0.12 * em_vp))
+                .unwrap_or(0.35 * em_vp),
+            false,
+        )
+    }
+}
+
+/// Returns true only when re-running extraction with final per-font calibration
+/// would flip at least one pass-1 missing-space decision; otherwise pass 2 is
+/// guaranteed to emit the exact same items.
+fn needs_calibration_repass(
+    tight_spacing: bool,
+    seeded: bool,
+    space_checks: &[(String, f32, f32, f32, bool)],
+    font_space_cal: &SpaceCal,
+) -> bool {
+    tight_spacing
+        && !seeded
+        && space_checks
+            .iter()
+            .any(|(fk, loose_gap, em_vp, space_w, recovered_p1)| {
+                let cal = font_space_cal
+                    .get(fk)
+                    .and_then(FontSpaceCal::median)
+                    .map(|ratio| 0.7 * ratio * *em_vp);
+                let (thresh, _) = space_recovery_threshold(*space_w, *em_vp, cal);
+                let recovered_p2 = thresh > 0.0 && *loose_gap > thresh;
+                recovered_p2 != *recovered_p1
+            })
+}
+
 /// Minimum genuine-space samples required before trusting per-font calibration.
 const MIN_SPACE_CAL_SAMPLES: usize = 6;
 
-/// Median of a slice of finite, non-negative f32 values. Returns None if empty.
-fn median_f32(values: &[f32]) -> Option<f32> {
-    if values.is_empty() {
-        return None;
+/// Maximum genuine-space samples retained per font for calibration.
+const MAX_SPACE_CAL_SAMPLES: usize = 512;
+
+/// Per-font empirical space-width samples kept sorted so median lookup is O(1).
+#[derive(Default)]
+struct FontSpaceCal {
+    samples: Vec<f32>,
+}
+
+impl FontSpaceCal {
+    fn push(&mut self, value: f32) {
+        if self.samples.len() >= MAX_SPACE_CAL_SAMPLES {
+            return;
+        }
+        let pos = self
+            .samples
+            .partition_point(|x| x.total_cmp(&value) == std::cmp::Ordering::Less);
+        self.samples.insert(pos, value);
     }
-    let mut v: Vec<f32> = values.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = v.len() / 2;
-    if v.len().is_multiple_of(2) {
-        Some((v[mid - 1] + v[mid]) / 2.0)
-    } else {
-        Some(v[mid])
+
+    fn median(&self) -> Option<f32> {
+        if self.samples.len() < MIN_SPACE_CAL_SAMPLES {
+            return None;
+        }
+        let mid = self.samples.len() / 2;
+        if self.samples.len().is_multiple_of(2) {
+            Some((self.samples[mid - 1] + self.samples[mid]) / 2.0)
+        } else {
+            Some(self.samples[mid])
+        }
     }
 }
 
@@ -8017,5 +8081,116 @@ mod tests {
                 .map(|c| c.id.as_str()),
             Some("p3_1")
         );
+    }
+
+    #[test]
+    fn font_space_cal_matches_sort_median_and_caps_samples() {
+        let mut cal = FontSpaceCal::default();
+        let mut raw = Vec::new();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for step in 0..(MAX_SPACE_CAL_SAMPLES + 64) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // Include duplicates and varied positive ratios.
+            let value = if step % 7 == 0 {
+                0.42
+            } else {
+                0.15 + ((state >> 33) as f32 / (1u64 << 31) as f32) * 0.8
+            };
+            cal.push(value);
+            if raw.len() < MAX_SPACE_CAL_SAMPLES {
+                raw.push(value);
+            }
+            if raw.len() < MIN_SPACE_CAL_SAMPLES {
+                assert_eq!(cal.median(), None);
+            } else {
+                let mut sorted = raw.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let mid = sorted.len() / 2;
+                let expected = if sorted.len().is_multiple_of(2) {
+                    (sorted[mid - 1] + sorted[mid]) / 2.0
+                } else {
+                    sorted[mid]
+                };
+                assert_eq!(
+                    cal.median().map(f32::to_bits),
+                    Some(expected.to_bits()),
+                    "median diverged at step {step}"
+                );
+            }
+        }
+        assert_eq!(cal.samples.len(), MAX_SPACE_CAL_SAMPLES);
+    }
+
+    #[test]
+    fn early_spaces_on_courier_page_do_not_trigger_repass() {
+        let space_line = format!("{}a", "a ".repeat(40));
+        let body_line = format!("{}abc", "abcdefghijklmnopqrstuvwxyz".repeat(3));
+        let mut content = String::new();
+        for i in 0..72 {
+            let line = if i < 12 { &space_line } else { &body_line };
+            let y = 820.0 - i as f32 * 11.0;
+            content.push_str(&format!(
+                "BT /F1 10 Tf 1 0 0 1 12 {y:.1} Tm ({line}) Tj ET\n"
+            ));
+        }
+        let pdf = type1_page_pdf("Courier", &content);
+        let lib = pdfium::Library::init();
+        let doc = lib.load_document_from_bytes(&pdf, None).unwrap();
+        let page = doc.page(0).unwrap();
+        let text_page = page.text().unwrap();
+        let view_box = page.view_box().unwrap();
+        let opts = ExtractionOutputOptions::default();
+        let math_chars = std::collections::HashSet::new();
+        let dropped = std::cell::OnceCell::new();
+        let args = (&page, &text_page, &view_box, None, &opts, &math_chars);
+
+        let (pass1_items, cal, need_repass) =
+            extract_page_text_items_pass(args, &dropped, None).unwrap();
+        assert!(
+            cal.get("Courier").and_then(FontSpaceCal::median).is_some(),
+            "expected Courier calibration samples to be collected"
+        );
+        assert!(
+            !need_repass,
+            "pass 2 should be elided when no missing-space decision can change"
+        );
+
+        let (pass2_items, _, _) = extract_page_text_items_pass(args, &dropped, Some(cal)).unwrap();
+        let pass1_texts: Vec<&str> = pass1_items.iter().map(|i| i.text.as_str()).collect();
+        let pass2_texts: Vec<&str> = pass2_items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(pass1_texts, pass2_texts);
+    }
+
+    #[test]
+    fn calibration_repass_triggers_only_when_decision_flips() {
+        let mut cal = SpaceCal::new();
+        let entry = cal.entry("TightFont".to_string()).or_default();
+        for _ in 0..MIN_SPACE_CAL_SAMPLES {
+            entry.push(0.28); // 0.7 * 0.28 * 10.0 = 1.96 (< 0.7 * 4.2 = 2.94, >= floor 1.47)
+        }
+
+        // Early fused gap (2.3pt vs 4.2pt space metric): pass 1 kept it fused, final
+        // calibration splits it -> pass 2 must run.
+        let early_fused = vec![("TightFont".to_string(), 2.3, 10.0, 4.2, false)];
+        assert!(needs_calibration_repass(true, false, &early_fused, &cal));
+        assert!(!needs_calibration_repass(true, true, &early_fused, &cal));
+        assert!(!needs_calibration_repass(false, false, &early_fused, &cal));
+
+        // Candidate gap narrower than the calibrated threshold (1.5pt <= 1.96pt):
+        // pass 2 would not flip it -> pass 2 is elided.
+        let no_flip = vec![("TightFont".to_string(), 1.5, 10.0, 4.2, false)];
+        assert!(!needs_calibration_repass(true, false, &no_flip, &cal));
+        assert!(!needs_calibration_repass(true, false, &[], &cal));
+
+        // Early split that would un-split after the median settles higher -> pass 2 must run.
+        let early_split_unflips = vec![("TightFont".to_string(), 1.8, 10.0, 4.2, true)];
+        assert!(needs_calibration_repass(
+            true,
+            false,
+            &early_split_unflips,
+            &cal
+        ));
     }
 }
