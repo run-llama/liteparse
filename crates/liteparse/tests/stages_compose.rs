@@ -276,8 +276,8 @@ async fn compose_with(
     .unwrap();
     let ocr_render_options = parser.ocr_render_options(grayscale, &extracted);
     let screenshot_options = parser.screenshot_options(config.continue_on_page_error);
-    // Extraction may have flattened form widgets into the open document;
-    // screenshots that paint form fields need a document it did not touch.
+    // Extraction may have flattened form widgets into the open document or
+    // turned its pages; screenshots then need a document it did not touch.
     let pristine = (config.extract_screenshots
         && stages::screenshots_need_pristine_document(&extracted, &screenshot_options))
     .then(|| {
@@ -289,12 +289,12 @@ async fn compose_with(
         )
         .unwrap()
     });
-    let analysis_document = pristine.as_ref().unwrap_or(&document);
+    let screenshot_document = pristine.as_ref().unwrap_or(&document);
     let complexity: Vec<stages::PageComplexityStats> = if config.include_complexity {
         extracted
             .pages
             .iter()
-            .map(|page| stages::page_complexity(analysis_document, page).unwrap())
+            .map(|page| stages::page_complexity(&document, page).unwrap())
             .collect()
     } else {
         Vec::new()
@@ -305,7 +305,12 @@ async fn compose_with(
             .iter()
             .map(|p| p.page_number as u32)
             .collect();
-        stages::screenshots(analysis_document, Some(&page_numbers), &screenshot_options).unwrap()
+        stages::screenshots(
+            screenshot_document,
+            Some(&page_numbers),
+            &screenshot_options,
+        )
+        .unwrap()
     } else {
         Vec::new()
     };
@@ -316,10 +321,10 @@ async fn compose_with(
     let mut layout_inputs = layout_model
         .map(|model| {
             let mut inputs =
-                stages::layout_inputs(analysis_document, &extracted.pages, model, !layout_image);
+                stages::layout_inputs(&document, &extracted.pages, model, !layout_image);
             if layout_image {
                 for (page_number, input) in inputs.iter_mut() {
-                    let image = page_image(analysis_document, *page_number);
+                    let image = page_image(&document, *page_number);
                     assert!(stages::attach_layout_image(input, &image, model));
                 }
             }

@@ -189,7 +189,9 @@ impl Default for ExtractRequest<'_> {
 /// from a reopened document must re-flatten the same pages to match. The
 /// returned `flattened_form_widgets` / `flattened_page_numbers` say what
 /// happened; [`screenshots_need_pristine_document`] and
-/// `LiteParse::ocr_render_options` turn them into the right follow-up.
+/// `LiteParse::ocr_render_options` turn them into the right follow-up. A page
+/// turned upright (`Page::auto_upright_turns`) stays turned in the open
+/// document too, so its screenshot also needs a fresh one.
 pub fn extract(
     document: &Document,
     request: &ExtractRequest<'_>,
@@ -926,17 +928,15 @@ pub fn rotate_back_ocr_deskew(pages: &mut [ParsedPage]) {
 /// output boxes back onto the original page coordinate frame.
 fn rotate_back_auto_upright(page: &mut ParsedPage, turns: u8) {
     let (wu, hu) = (page.page_width, page.page_height);
-    let back = |x: f32, y: f32, w: f32, h: f32| -> (f32, f32, f32, f32) {
-        match turns {
-            1 => (y, wu - (x + w), h, w),
-            2 => (wu - (x + w), hu - (y + h), w, h),
-            3 => (hu - (y + h), x, h, w),
-            _ => (x, y, w, h),
-        }
-    };
+    let back = |x: f32, y: f32, w: f32, h: f32| turned_back(turns, (wu, hu), (x, y, w, h));
     let rect = |r: &mut Rect| {
         (r.x, r.y, r.width, r.height) = back(r.x, r.y, r.width, r.height);
     };
+    // Layout finds the figures; the rest of `vector_graphics` never left the displayed page.
+    page.figures.iter_mut().for_each(rect);
+    if let Some(vectors) = &mut page.vector_graphics {
+        vectors.figures.iter_mut().for_each(rect);
+    }
     for item in &mut page.text_items {
         (item.x, item.y, item.width, item.height) = back(item.x, item.y, item.width, item.height);
         for w in &mut item.words {
@@ -960,6 +960,21 @@ fn rotate_back_auto_upright(page: &mut ParsedPage, turns: u8) {
     }
     if turns == 1 || turns == 3 {
         (page.page_width, page.page_height) = (hu, wu);
+    }
+}
+
+/// Where the box `(x, y, w, h)` of a page that measures `(wu, hu)` after
+/// `turns` CW quarter-turns lies on the page as it was before them.
+pub(crate) fn turned_back(
+    turns: u8,
+    (wu, hu): (f32, f32),
+    (x, y, w, h): (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    match turns {
+        1 => (y, wu - (x + w), h, w),
+        2 => (wu - (x + w), hu - (y + h), w, h),
+        3 => (hu - (y + h), x, h, w),
+        _ => (x, y, w, h),
     }
 }
 
@@ -1021,7 +1036,9 @@ pub struct ScreenshotOptions {
 }
 
 /// Whether [`screenshots`] must run on a freshly opened document rather
-/// than the one [`extract`] ran on. True when extraction flattened widget
+/// than the one [`extract`] ran on. True when extraction turned a page
+/// upright, since the screenshot shows the page as displayed, like every box
+/// in the output. Also true when extraction flattened widget
 /// annotations into page content *and* the screenshots will paint form
 /// fields through the form environment: on the mutated document the widgets
 /// would be drawn twice. Plain screenshots are unaffected, since flattening
@@ -1030,7 +1047,8 @@ pub fn screenshots_need_pristine_document(
     extracted: &ExtractedPages,
     options: &ScreenshotOptions,
 ) -> bool {
-    extracted.flattened_form_widgets && options.render_form_fields
+    (extracted.flattened_form_widgets && options.render_form_fields)
+        || extracted.pages.iter().any(|p| p.auto_upright_turns != 0)
 }
 
 /// Render pages to PNG. `page_numbers` is 1-based; `None` renders every

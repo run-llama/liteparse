@@ -257,7 +257,9 @@ pub struct Page {
     pub ocr_deskew: Option<f32>,
     /// CW quarter-turns (0..=3) automatically applied to bring a wholly-rotated
     /// page upright for extraction/layout. `stages::rotate_back_ocr_deskew`
-    /// inverse-rotates output boxes back onto the original page frame.
+    /// inverse-rotates output boxes back onto the original page frame. Boxes
+    /// layout does not read (content bounds, vector graphics, annotations, form
+    /// fields, the structure tree, extracted images) are in that frame already.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub auto_upright_turns: u8,
     /// The document's `/PageLabels` entry for this page ("iv", "A-1"), when
