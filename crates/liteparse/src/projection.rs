@@ -568,42 +568,67 @@ fn clean_projected_items(items: &mut Vec<ProjectedTextItem>, page_width: f32, pa
     });
 }
 
-// Tesseract bounds the ink, so 一 or 。 can be far shorter than the line.
-// Before sorting, use an adjacent word in OCR order to recover the row band.
-// Read only orig_* to avoid propagating an adjustment to the next word.
-fn align_short_cjk_ocr_boxes(items: &mut [ProjectedTextItem], median_height: f32) {
+// Tesseract can bound 一 by its stroke, or a word by the ink of several
+// following words. The tiny box lowers the line-height limit and an
+// overlapping word triggers line_collide, splitting a single CJK row.
+fn align_cjk_ocr_runs(items: &mut [ProjectedTextItem], median_height: f32) {
     // Rotation handling may already have reordered and shifted whole blocks.
     if items.iter().any(|p| p.rotated || p.item.y != p.orig_y) {
         return;
     }
-    for i in 0..items.len() {
-        let word = &items[i];
-        if word.item.confidence.is_none()
-            || word.orig_height >= median_height
-            || !(is_mostly_cjk(&word.item.text) || matches!(word.item.text.trim(), "、" | "。"))
-        {
+    let center = |p: &ProjectedTextItem| p.orig_y + 0.5 * p.orig_height;
+    let eligible =
+        |p: &ProjectedTextItem| p.item.confidence.is_some() && p.orig_height <= 1.8 * median_height;
+    let mut start = 0;
+    while start < items.len() {
+        // Follow horizontal neighbours in OCR order. Measure the band from
+        // the first centre so small offsets cannot accumulate across rows.
+        let first = &items[start];
+        let mut end = start + 1;
+        while end < items.len() && eligible(&items[end - 1]) && eligible(&items[end]) {
+            let prev = &items[end - 1];
+            let cur = &items[end];
+            let step = cur.orig_x - prev.orig_x;
+            if step < 0.25 * median_height
+                || step - prev.orig_width > median_height
+                || (center(cur) - center(first)).abs() > 0.5 * median_height
+            {
+                break;
+            }
+            end += 1;
+        }
+        let run = &mut items[start..end];
+        start = end;
+        if run.len() < 2 {
             continue;
         }
-        let center = word.orig_y + 0.5 * word.orig_height;
-        let band = [i.saturating_sub(1), i + 1]
-            .into_iter()
-            .filter_map(|j| items.get(j))
-            .find(|other| {
-                let gap = (other.orig_x - word.orig_x - word.orig_width)
-                    .max(word.orig_x - other.orig_x - other.orig_width);
-                // Use a full-height neighbour in the same row and allow
-                // one point of overlap between adjacent word boxes.
-                other.item.confidence.is_some()
-                    && other.orig_height >= median_height
-                    && other.orig_height <= median_height * 1.8
-                    && (-1.0..=median_height).contains(&gap)
-                    && (other.orig_y..=other.orig_y + other.orig_height).contains(&center)
-                    && is_mostly_cjk(&other.item.text)
-            })
-            .map(|other| (other.orig_y, other.orig_height.round()));
-        if let Some((y, height)) = band {
-            items[i].item.y = y;
-            items[i].item.height = height;
+        // Numbers and punctuation are neutral (e.g. 5 月 25).
+        let words = run
+            .iter()
+            .filter(|p| p.item.text.chars().any(char::is_alphabetic));
+        let cjk = words
+            .clone()
+            .filter(|p| is_mostly_cjk(&p.item.text))
+            .count();
+        if cjk == 0 || cjk * 2 < words.count() {
+            continue;
+        }
+        // Prefer the height closest to the page median over a tall outlier.
+        let error = |p: &ProjectedTextItem| (p.orig_height - median_height).abs();
+        let Some(anchor) = run.iter().min_by(|a, b| error(a).total_cmp(&error(b))) else {
+            continue;
+        };
+        if anchor.orig_height < 0.8 * median_height {
+            continue;
+        }
+        let (y, height) = (anchor.orig_y, anchor.orig_height.round());
+        // Clip overlaps only in the projection. Preserve gaps and orig_*.
+        let mut right = f32::INFINITY;
+        for p in run.iter_mut().rev() {
+            p.item.y = y;
+            p.item.height = height;
+            p.item.width = p.item.width.min(right - p.orig_x);
+            right = p.orig_x;
         }
     }
 }
@@ -699,7 +724,7 @@ fn form_lines(
         }
     }
 
-    align_short_cjk_ocr_boxes(items, median_height);
+    align_cjk_ocr_runs(items, median_height);
 
     // Sort by y then x. Snap y to a grid so items on the same visual line
     // get identical keys — this keeps the comparator transitive (total order).
@@ -8256,6 +8281,44 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_date_boxes_do_not_move_digits_past_the_next_field() {
+        // OCR can give the first word a box reaching into the second.
+        // Without clipping the collision puts the last digit above 月.
+        let mut items = vec![
+            item_at("5", 40.0, 100.0, 19.0, 10.0),
+            item_at("月", 50.0, 99.0, 10.0, 14.0),
+            item_at("25", 60.0, 101.0, 12.0, 9.0),
+            item_at("東京", 160.0, 100.0, 20.0, 10.0),
+        ];
+        for item in &mut items {
+            item.item.confidence = Some(0.95);
+            item.item.font_size = Some(item.item.height);
+        }
+        let lines = form_lines(&mut items, 10.0, 10.0, 500.0, 800.0, false);
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].iter().map(|i| i.item.text.as_str()).collect();
+        assert_eq!(text.replace(' ', ""), "5月25東京");
+    }
+
+    #[test]
+    fn cjk_ocr_runs_cannot_follow_vertical_text_or_drift_to_another_row() {
+        let mut items = vec![
+            item_at("第", 10.0, 90.0, 10.0, 10.0),
+            item_at("一", 20.0, 99.0, 10.0, 1.0),
+            item_at("次", 30.0, 99.0, 10.0, 10.0),
+            item_at("回", 30.0, 110.0, 10.0, 10.0),
+            item_at("。", 30.0, 117.0, 3.0, 3.0),
+        ];
+        for item in &mut items {
+            item.item.confidence = Some(0.95);
+        }
+        align_cjk_ocr_runs(&mut items, 10.0);
+        assert_eq!(items[1].item.y, 90.0);
+        assert_eq!(items[2].item.y, 99.0);
+        assert_eq!(items[4].item.y, 117.0);
+    }
+
+    #[test]
     fn cjk_ocr_alignment_only_uses_horizontal_neighbours_and_keeps_original_bounds() {
         let aligned = |x, y, confidence| {
             let mut mark = item_at("。", 30.0, 105.0, 3.0, 3.0);
@@ -8263,7 +8326,7 @@ mod tests {
             let mut next = item_at("次", x, y, 10.0, 10.0);
             next.item.confidence = confidence;
             let mut items = [mark, next];
-            align_short_cjk_ocr_boxes(&mut items, 10.0);
+            align_cjk_ocr_runs(&mut items, 10.0);
             assert_eq!((items[0].orig_y, items[0].orig_height), (105.0, 3.0));
             (items[0].item.y, items[0].item.height)
         };
@@ -8289,7 +8352,7 @@ mod tests {
         handle_rotation_reading_order(&mut items, 800.0);
         let shifted = items.iter().find(|p| p.item.text == "一").unwrap().item.y;
         assert!(shifted > 102.0);
-        align_short_cjk_ocr_boxes(&mut items, 10.0);
+        align_cjk_ocr_runs(&mut items, 10.0);
         assert_eq!(
             items.iter().find(|p| p.item.text == "一").unwrap().item.y,
             shifted
