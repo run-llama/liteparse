@@ -7,6 +7,10 @@ use super::inline::{
 /// Multiplier on line height used as the paragraph-break threshold.
 const PARAGRAPH_GAP_MULTIPLIER: f32 = 1.5;
 
+/// How much wider than the paragraph's own line spacing a gap must be, as a
+/// multiple of line height, to separate paragraphs after a finished sentence.
+const PARAGRAPH_EXTRA_GAP_RATIO: f32 = 0.35;
+
 /// Tolerance for treating two font sizes as "the same" when grouping
 /// paragraph lines, when at least one side falls back to a bbox-height
 /// estimate. Set above descender-driven jitter (~1pt) but below a
@@ -412,6 +416,41 @@ fn paragraph_flow(prev: &ProjectedLine, cur: &ProjectedLine, allow_hanging_inden
     gap <= line_height * PARAGRAPH_GAP_MULTIPLIER
 }
 
+/// Vertical gap between two consecutive lines of one region, or `None` when
+/// they sit in different regions and the distance says nothing about spacing.
+fn line_gap(prev: &ProjectedLine, cur: &ProjectedLine) -> Option<f32> {
+    (prev.region_path == cur.region_path).then_some(cur.bbox.y - (prev.bbox.y + prev.bbox.height))
+}
+
+/// True when `cur` starts a new paragraph because the gap above it is clearly
+/// wider than the spacing between the lines around it, even though it is under
+/// the absolute limit in `paragraph_flow`. Comparing against the local spacing
+/// keeps evenly double-spaced prose together.
+///
+/// The spacing comes from the running paragraph or, while that has only one
+/// line, from `cur` and the line that continues it. With neither there is
+/// nothing to compare against, so the lines stay together. The previous line
+/// must end a sentence: a tall formula can also widen a gap mid-paragraph.
+pub(super) fn starts_spaced_paragraph(
+    accum: &ParaAccum,
+    cur: &ProjectedLine,
+    next: Option<&ProjectedLine>,
+) -> bool {
+    let prev = &accum.last;
+    if !ends_sentence_final(&prev.text) {
+        return false;
+    }
+    let Some(gap) = line_gap(prev, cur) else {
+        return false;
+    };
+    let usual_gap = accum.line_gap.or_else(|| {
+        next.filter(|n| continues_paragraph(cur, n))
+            .and_then(|n| line_gap(cur, n))
+    });
+    let line_height = prev.bbox.height.max(cur.bbox.height).max(1.0);
+    usual_gap.is_some_and(|usual| gap > usual + line_height * PARAGRAPH_EXTRA_GAP_RATIO)
+}
+
 /// Paragraph accumulator state. We track two parallel representations of the
 /// running paragraph text:
 ///
@@ -431,6 +470,8 @@ pub(super) struct ParaAccum {
     pub(super) inline: String,
     pub(super) last: ProjectedLine,
     pub(super) uniform: Option<(bool, bool)>,
+    /// Widest gap between two lines folded in so far; `None` until there are two.
+    pub(super) line_gap: Option<f32>,
     /// Union of every line folded into this paragraph, so the emitted block
     /// reports the whole band it covers rather than its last line.
     pub(super) bbox: Option<crate::types::Rect>,
@@ -465,6 +506,10 @@ pub(super) fn append_to_paragraph(accum: &mut ParaAccum, next_line: &ProjectedLi
         accum.uniform = next_uniform.map(|s| (s.bold, s.italic));
         accum.last = next_line.clone();
         return;
+    }
+
+    if let Some(gap) = line_gap(&accum.last, next_line) {
+        accum.line_gap = Some(accum.line_gap.map_or(gap, |widest| widest.max(gap)));
     }
 
     // Raw side de-hyphenates against its own boundary. The inline side keys off
