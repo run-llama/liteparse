@@ -7,6 +7,8 @@ sidebar:
 
 By default, LiteParse returns text, geometry, and page metadata. Everything a PDF *can* carry beyond that (embedded images, vector art, annotations, form fields, tagged-structure trees, per-glyph typography) is **opt-in**, behind its own flag.
 
+Native PDF extraction joins an overprinted LaTeX accent to its letter when their positions and font identify a single match. Text, text items, and word boxes then carry the composed character, such as `ü` in `Müller`.
+
 This keeps the default output shape small, stable, and cheap to produce. It also means that if you're looking for data you know is in the file and don't see it in the output, you're probably missing a flag.
 
 > Each option costs parse time and output size. Turn on only what you consume.

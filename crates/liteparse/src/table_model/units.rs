@@ -1039,15 +1039,22 @@ pub fn pdf_units(page: &Page) -> (Vec<Unit>, (f64, f64)) {
     // Some(char) or None for a generated line break
     let mut chars: Vec<Option<Ch>> = Vec::new();
     let char_count = tp.char_count();
+    let (overlays, skip_overlays) = crate::extract::accent_overlays(page, &tp, None, |_| true);
     let mut glyph_order = crate::extract::GlyphOrder::default();
     let mut actual_text = crate::actual_text::ActualTextOrder::default();
     // per entry of `chars`, the text object of the right-to-left /ActualText span it comes from
     let mut span_of: Vec<Option<usize>> = Vec::new();
     for (i, c) in tp.chars().enumerate() {
+        if skip_overlays.contains(&(i as i32)) {
+            continue;
+        }
         // RTL ligature glyphs and /ActualText spans in reading order, as the text layer reads them
         let code = c.char_code();
         let span_unicode = actual_text.unicode(page, &tp, i as i32, code, c.is_generated());
-        let u = span_unicode
+        let u = overlays
+            .get(&(i as i32))
+            .map(|a| u32::from(a.letter))
+            .or(span_unicode)
             .unwrap_or_else(|| glyph_order.unicode(&tp, i as i32, char_count, c.unicode(), code));
         let ch = char::from_u32(u);
         if c.is_generated() && matches!(ch, Some('\r') | Some('\n')) {
