@@ -247,7 +247,7 @@ Notes:
   off (`--no-links`); everything else is the default `lit parse --format markdown`.
 - **OCR modes.** *No OCR* is `--no-ocr`. *Tesseract* is the built-in engine with no setup.
   *PaddleOCR* is the PP-OCRv5 mobile detector and English recognizer served over the
-  [OCR HTTP API](OCR_API_SPEC.md) by [`ocr/rapidocr`](ocr/rapidocr), which runs the PaddleOCR
+  [OCR HTTP API](OCR_API_SPEC.md) by `ocr/rapidocr`, which runs the PaddleOCR
   models on ONNX Runtime — the same models as [`ocr/paddleocr`](ocr/paddleocr), just 20–40× faster
   per page on CPU-only machines.
 - **Competitors** are the free converters we could run locally, each at its latest release on
@@ -263,11 +263,15 @@ Notes:
 ```sh
 ./run_benchmarks.sh --liteparse-only                # all three benches, no OCR
 ./run_benchmarks.sh --liteparse-only --ocr=tesseract
-( cd ocr/rapidocr && uv run server.py ) &           # then:
+( cd ocr/paddleocr && uv run server.py ) &          # wait for the server to start
 ./run_benchmarks.sh --liteparse-only --ocr=paddle
 ./run_benchmarks.sh --competitors-only              # re-run the free competitors only
 ./run_benchmarks.sh                                 # everything
 ```
+
+The PaddleOCR command above uses the bundled [PaddleOCR server](ocr/paddleocr) on port 8829.
+To use the ONNX Runtime setup from the published benchmarks, set `LITEPARSE_PADDLE_OCR_URL`
+to the OCR endpoint of a separately running RapidOCR server instead.
 
 Results and a `SUMMARY.md` land in `bench_results/latest/`.
 
