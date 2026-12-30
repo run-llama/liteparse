@@ -35,6 +35,7 @@ pub mod stages;
 mod tex_math;
 mod text_clip;
 pub mod types;
+mod white_text;
 
 // ── Internal modules (available for binding crates, hidden from docs) ──
 #[cfg(not(target_arch = "wasm32"))]

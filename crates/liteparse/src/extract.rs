@@ -514,6 +514,7 @@ fn extract_single_page(
             &consumed,
         )?;
         items.extend(emitted.into_iter().map(math_item));
+        crate::white_text::drop_unseen_white_text(page, &view_box, &mut items);
         Ok(items)
     };
     // Widgets paint text whether or not the catalog has an /AcroForm: orphan widgets (a form

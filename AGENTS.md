@@ -125,6 +125,7 @@ Key files in `crates/liteparse/src/`:
 - `projection.rs` — Layout reconstruction (most complex)
 - `extract.rs` — Raw text item extraction from PDFium
 - `text_clip.rs` — Shared clip visibility, decided per word (any visible glyph keeps the word; leader runs trim per glyph; `keep_clipped_text` disables it): PDFium clip points already include the object matrix; compose only ancestor form matrices and inherit ancestor clips.
+- `white_text.rs` - Drops white text on the bare page: items filled with plain white whose box, drawn at 72 dpi on colored paper, shows only white letters on paper. White text on a white box and pages with no other text are kept.
 - `ocr_merge.rs` — Merging OCR and native text
 
 ### Adding CLI Options
