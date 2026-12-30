@@ -344,6 +344,54 @@ fn split_at_gaps(g: &[usize], units: &[units::Unit]) -> Vec<Vec<usize>> {
     parts
 }
 
+/// Pick a block's class from its units' class logits using character-weighted
+/// softmax probabilities. Combines `Heading` (1) and `Title` (2) before
+/// comparing against other classes so the two heading classes cannot split the
+/// vote and lose to `Text` (0), matching `split_paragraphs`.
+fn pick_block_class(
+    g: &[usize],
+    units: &[units::Unit],
+    cls: &[f32],
+    c: usize,
+    fallback: usize,
+) -> usize {
+    if g.is_empty() || c == 0 {
+        return fallback;
+    }
+    let mut s = vec![0f32; c];
+    for &i in g {
+        let z = &cls[i * c..(i + 1) * c];
+        let m = z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut e = vec![0f32; c];
+        let mut sum = 0f32;
+        for (k, &v) in z.iter().enumerate() {
+            let ev = (v - m).exp();
+            e[k] = ev;
+            sum += ev;
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            continue;
+        }
+        let w = units[i]
+            .text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .count()
+            .max(1) as f32;
+        for (k, &ev) in e.iter().enumerate() {
+            s[k] += w * (ev / sum);
+        }
+    }
+    let best = (0..c)
+        .max_by(|&a, &b| s[a].total_cmp(&s[b]))
+        .unwrap_or(fallback);
+    if c >= 3 && s[1] + s[2] > s[best] {
+        if s[2] > s[1] { 2 } else { 1 }
+    } else {
+        best
+    }
+}
+
 /// Units grouped into blocks from same_block logits: connected components of positive links,
 /// then average linkage inside each component (average linkage over a whole dense page is
 /// O(n^3); its components are small).
@@ -1248,15 +1296,7 @@ fn run_page_framed(
         let keep: Vec<usize> = (0..n).filter(|&i| !units[i].minor).collect();
         let c = cl.n_cls;
         for g in block_groups(cl, &keep) {
-            let mut sum = vec![0f32; c];
-            for &i in &g {
-                for (k, v) in cl.cls[i * c..(i + 1) * c].iter().enumerate() {
-                    sum[k] += v;
-                }
-            }
-            let class = (0..c)
-                .max_by(|&a, &b| sum[a].total_cmp(&sum[b]))
-                .unwrap_or(0);
+            let class = pick_block_class(&g, &units, &cl.cls, c, 0);
             // Groups split at wide horizontal gaps: running headers and footers are rows of
             // separate items (page number, title, section tabs) that the same_block head joins
             // into one page-wide block, and side-by-side text blocks get joined the same way;
@@ -1267,17 +1307,7 @@ fn run_page_framed(
                 .collect();
             for g in parts {
                 // each part takes its own class
-                let class = {
-                    let mut s = vec![0f32; c];
-                    for &i in &g {
-                        for (k, v) in cl.cls[i * c..(i + 1) * c].iter().enumerate() {
-                            s[k] += v;
-                        }
-                    }
-                    (0..c)
-                        .max_by(|&a, &b| s[a].total_cmp(&s[b]))
-                        .unwrap_or(class)
-                };
+                let class = pick_block_class(&g, &units, &cl.cls, c, class);
                 let boxes: Vec<[f64; 4]> = g.iter().map(|&i| units[i].bx).collect();
                 let text = decode::reading_order(&boxes)
                     .into_iter()
@@ -1723,5 +1753,47 @@ mod load_cache_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_unit(text: &str) -> units::Unit {
+        units::Unit {
+            bx: [0.0, 0.0, 100.0, 12.0],
+            pbox: [0.0, 0.0, 100.0, 12.0],
+            text: text.to_string(),
+            words: Vec::new(),
+            h: 12.0,
+            q: 0,
+            minor: false,
+            bold: Some(false),
+            size: 12.0,
+        }
+    }
+
+    #[test]
+    fn block_class_combines_heading_and_title_votes() {
+        let units = vec![dummy_unit("SECTION OVERVIEW")];
+        // Softmax probs ~ [0.38 Text, 0.32 Heading, 0.30 Title]: Heading + Title (0.62) > Text (0.38)
+        let cls_heading = vec![0.38f32.ln(), 0.32f32.ln(), 0.30f32.ln()];
+        assert_eq!(pick_block_class(&[0], &units, &cls_heading, 3, 0), 1);
+
+        // When Title > Heading inside the combined heading mass, Title (2) wins
+        let cls_title = vec![0.38f32.ln(), 0.29f32.ln(), 0.33f32.ln()];
+        assert_eq!(pick_block_class(&[0], &units, &cls_title, 3, 0), 2);
+
+        // When Text genuinely exceeds Heading + Title, Text (0) still wins
+        let cls_text = vec![0.60f32.ln(), 0.20f32.ln(), 0.20f32.ln()];
+        assert_eq!(pick_block_class(&[0], &units, &cls_text, 3, 0), 0);
+    }
+
+    #[test]
+    fn block_class_uses_char_weighted_softmax_not_raw_logits() {
+        // Unit 0: 20 chars confident Heading; Unit 1: 1 char with huge raw Text logit.
+        // Summing raw logits would let the 1-char outlier flip the whole block to Text.
+        let units = vec![dummy_unit("IntroductionToSystem"), dummy_unit(".")];
+        let cls = vec![
+            0.0, 4.0, 0.0, // unit 0: ~96% Heading
+            50.0, 0.0, 0.0, // unit 1: 100% Text, extreme raw logit scale
+        ];
+        assert_eq!(pick_block_class(&[0, 1], &units, &cls, 3, 0), 1);
     }
 }
