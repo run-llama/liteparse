@@ -705,28 +705,34 @@ impl OcriaEngine {
             && (page::long_lines(&boxes) as f32)
                 <= SIDEWAYS_RETRY_MAX_LONG_SHARE * boxes.len() as f32;
         let sparse = !native_text && page::long_lines(&boxes) <= SIDEWAYS_SPARSE_MAX_LONG;
+        // how much better the turned page must read. A confidence is at most 1, so a page that
+        // already reads within the margin of that keeps its upright read whatever the turn finds:
+        // many short upright pages (receipts, notes) stop here, before paying for a detection
+        let margin = if router_sideways {
+            0.08
+        } else {
+            SIDEWAYS_RETRY_MARGIN
+        };
+        let to_beat = read_conf(&reads) + margin;
         if self.opts.orient
             && !tile
             && !sideways
             && (router_sideways || low_conf_sideways || sparse)
+            && to_beat < 1.0
         {
             let t = img0.rot90(1);
+            let first = self.det.first_pass(&t)?;
             // a garbled read is reason enough to compare the two turns; a page that found next to
             // no lines first needs the turn to find far more (a blank page or a short form
             // doesn't). Not a line count for the garbled read: a table's cells are short boxes
             // either way, and v1.5.0 finds few long lines in a turned one (issue #771).
             if router_sideways
                 || low_conf_sideways
-                || page::long_lines(&self.det.detect_coarse(&t)?) > 2 * page::long_lines(&boxes) + 5
+                || page::long_lines(&first.0) > 2 * page::long_lines(&boxes) + 5
             {
-                let tboxes = self.det.detect(&t)?;
+                let (tboxes, _) = self.det.detect_with_faint_from(&t, first)?;
                 let (conf_t, flip_t) = self.sample_conf(&t, &tboxes)?;
-                let margin = if router_sideways {
-                    0.08
-                } else {
-                    SIDEWAYS_RETRY_MARGIN
-                };
-                if conf_t > read_conf(&reads) + margin {
+                if conf_t > to_beat {
                     let t = turned.insert(t);
                     boxes = if self.opts.gutter {
                         page::split_gutters(t, &tboxes)
