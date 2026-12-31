@@ -470,7 +470,130 @@ pub fn guess_extension_from_data(data: &[u8]) -> Option<String> {
     if fmt == FileFormat::ArbitraryBinaryData {
         return None;
     }
-    Some(fmt.extension().to_string())
+    let ext = fmt.extension();
+    // CSV/TSV have no magic bytes, so `file-format` reports them as plain text.
+    // Path input keeps the filename extension; byte/stdin input must recover
+    // the spreadsheet type from a consistent delimiter layout.
+    if ext == "txt"
+        && let Some(delimited) = sniff_delimited_text_extension(data)
+    {
+        return Some(delimited.to_string());
+    }
+    Some(ext.to_string())
+}
+
+/// Maximum bytes inspected when sniffing delimiter-separated text.
+const DELIMITED_SNIFF_LIMIT: usize = 65_536;
+/// Maximum records inspected when sniffing delimiter-separated text.
+const DELIMITED_SNIFF_RECORDS: usize = 64;
+
+/// Return `csv` or `tsv` when plain-text bytes look like a delimiter-separated table.
+fn sniff_delimited_text_extension(data: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(data).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let sample = delimited_sample(text);
+    if sample.is_empty() || looks_like_markup_or_json(sample) {
+        return None;
+    }
+
+    // Prefer tab-separated tables: commas inside TSV fields are common, while
+    // tabs as CSV delimiters are not.
+    if is_delimited_table(sample, '\t') {
+        return Some("tsv");
+    }
+    if is_delimited_table(sample, ',') || is_delimited_table(sample, ';') {
+        return Some("csv");
+    }
+    None
+}
+
+fn delimited_sample(text: &str) -> &str {
+    if text.len() <= DELIMITED_SNIFF_LIMIT {
+        return text;
+    }
+    let mut end = DELIMITED_SNIFF_LIMIT;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    match slice.rfind('\n') {
+        Some(idx) => &slice[..=idx],
+        None => slice,
+    }
+}
+
+fn looks_like_markup_or_json(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("#!")
+}
+
+fn is_delimited_table(text: &str, delimiter: char) -> bool {
+    let Some(counts) = delimited_record_field_counts(text, delimiter) else {
+        return false;
+    };
+    if counts.len() < 2 {
+        return false;
+    }
+    let columns = counts[0];
+    columns >= 2 && counts.iter().all(|&count| count == columns)
+}
+
+/// Count fields in each non-empty record. Returns `None` when quotes are unbalanced.
+fn delimited_record_field_counts(text: &str, delimiter: char) -> Option<Vec<usize>> {
+    let mut counts = Vec::new();
+    let mut fields = 1usize;
+    let mut in_quotes = false;
+    let mut record = String::new();
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                record.push(ch);
+                if in_quotes && chars.peek() == Some(&'"') {
+                    if let Some(escaped) = chars.next() {
+                        record.push(escaped);
+                    }
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            c if c == delimiter && !in_quotes => {
+                fields += 1;
+                record.push(c);
+            }
+            '\n' | '\r' if !in_quotes => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                push_delimited_record(&mut counts, &record, fields);
+                if counts.len() >= DELIMITED_SNIFF_RECORDS {
+                    return Some(counts);
+                }
+                fields = 1;
+                record.clear();
+            }
+            _ => record.push(ch),
+        }
+    }
+
+    if in_quotes {
+        return None;
+    }
+    if !record.is_empty() || fields > 1 {
+        push_delimited_record(&mut counts, &record, fields);
+    }
+    Some(counts)
+}
+
+fn push_delimited_record(counts: &mut Vec<usize>, record: &str, fields: usize) {
+    if record.trim().is_empty() && fields == 1 {
+        return;
+    }
+    counts.push(fields);
 }
 
 pub async fn convert_data_to_pdf(
@@ -624,6 +747,93 @@ mod tests {
     #[test]
     fn test_guess_extension_from_data_unknown() {
         assert!(guess_extension_from_data(&[0u8, 1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn test_guess_extension_from_data_csv() {
+        assert_eq!(
+            guess_extension_from_data(b"name,age\nAda,36\n").as_deref(),
+            Some("csv")
+        );
+    }
+
+    #[test]
+    fn test_guess_extension_from_data_csv_quoted_and_bom() {
+        let csv = "\u{feff}name,note\r\n\"Ada, Countess\",ok\r\n";
+        assert_eq!(
+            guess_extension_from_data(csv.as_bytes()).as_deref(),
+            Some("csv")
+        );
+    }
+
+    #[test]
+    fn test_guess_extension_from_data_csv_semicolon() {
+        assert_eq!(
+            guess_extension_from_data(b"name;age\nAda;36\n").as_deref(),
+            Some("csv")
+        );
+    }
+
+    #[test]
+    fn test_guess_extension_from_data_tsv() {
+        assert_eq!(
+            guess_extension_from_data(b"name\tage\nAda\t36\n").as_deref(),
+            Some("tsv")
+        );
+    }
+
+    #[test]
+    fn test_guess_extension_from_data_plain_text_stays_txt() {
+        assert_eq!(
+            guess_extension_from_data(b"Just a sentence, with one comma.\nAnd another line.\n")
+                .as_deref(),
+            Some("txt")
+        );
+        assert_eq!(
+            guess_extension_from_data(b"# Title\n\nSome markdown paragraph.\n").as_deref(),
+            Some("txt")
+        );
+        assert_eq!(
+            guess_extension_from_data(b"{\"name\":\"Ada\",\"age\":36}\n").as_deref(),
+            Some("txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_convert_data_to_pdf_csv_bytes_not_rejected_as_txt() {
+        let result = convert_data_to_pdf(b"name,age\nAda,36\n".to_vec(), None).await;
+        match result {
+            Ok((converted, _temps)) => {
+                assert_eq!(converted.original_extension, "csv");
+                assert!(converted.pdf_path.ends_with(".pdf"));
+            }
+            Err(err) => {
+                let message = err.to_string();
+                assert!(
+                    !message.contains("unsupported file format: .txt"),
+                    "CSV bytes must not be treated as plain text: {message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pdf_input_csv_bytes_are_not_text_only() {
+        use crate::types::PdfInput;
+
+        let result =
+            resolve_pdf_input(PdfInput::Bytes(b"name,age\nAda,36\n".to_vec()), None, true).await;
+        if let Err(err) = result {
+            let message = err.to_string();
+            assert!(
+                !message.contains("Cannot screenshot text-based format"),
+                "CSV bytes must not be rejected as a text-only screenshot source: {message}"
+            );
+            assert!(
+                !message.contains("unsupported file format: .txt"),
+                "CSV bytes must not be treated as plain text: {message}"
+            );
+        }
     }
 
     #[tokio::test]
