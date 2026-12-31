@@ -2,6 +2,7 @@
 //! orientation, reading-order quads, and the reading filters.
 
 use super::Quad;
+use super::det::separator_between;
 use super::img::{Img, otsu, perspective_transform, warp_perspective_cubic};
 
 fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -447,6 +448,13 @@ pub fn split_gutters(img: &Img, boxes: &[Quad]) -> Vec<Quad> {
             }
             // both sides need a column of edges; a hanging-indent marker has only one
             if left < 1 || right < 1 || left + right < 3 || a - x0 < 3.0 * h {
+                continue;
+            }
+            // a comma or full stop inside a number lies below the rows tested for ink
+            let side = |x0: f64, x1: f64| {
+                [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| p.map(|v| v as f32))
+            };
+            if separator_between(&gray, &side(x0, a), &side(b, x1)) {
                 continue;
             }
             // the gutter stays clear in the neighbouring lines, judged per line
@@ -926,6 +934,45 @@ mod tests {
         // off the row, or a long line
         assert!(row_box(&q(300.0, 60.0, 318.0, 80.0), &[row], &img).is_none());
         assert!(row_box(&q(220.0, 20.0, 380.0, 48.0), &[row], &img).is_none());
+    }
+
+    #[test]
+    fn split_gutters_keeps_numbers_whole() {
+        // five lines of one number, "1.580" and "05" 20 px apart; `marks`: with the commas
+        let page = |marks: bool| {
+            let mut img = Img::new(300, 140, 1);
+            img.data.fill(255);
+            // two levels of ink, as in a resampled scan: the ink test leaves out the darker
+            // class's own top level
+            let mut fill = |x0: usize, x1: usize, y0: usize, y1: usize| {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        img.data[y * 300 + x] = if x % 2 == 0 { 0 } else { 40 };
+                    }
+                }
+            };
+            for i in 0..5 {
+                let y = 10 + 24 * i;
+                fill(4, 78, y + 3, y + 16);
+                fill(98, 140, y + 3, y + 16);
+                if marks {
+                    fill(86, 90, y + 17, y + 20);
+                }
+            }
+            img
+        };
+        // the first line came out whole, the others in two boxes whose edges line up at the comma
+        let q = |x0: f32, x1: f32, i: usize| {
+            let y = 10.0 + 24.0 * i as f32;
+            [[x0, y], [x1, y], [x1, y + 20.0], [x0, y + 20.0]]
+        };
+        let mut boxes = vec![q(2.0, 142.0, 0)];
+        for i in 1..5 {
+            boxes.extend([q(2.0, 80.0, i), q(96.0, 142.0, i)]);
+        }
+        assert_eq!(split_gutters(&page(true), &boxes).len(), boxes.len());
+        // without the commas the same blank run is a column gutter
+        assert_eq!(split_gutters(&page(false), &boxes).len(), boxes.len() + 1);
     }
 
     #[test]
