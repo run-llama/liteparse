@@ -444,6 +444,8 @@ def _convert_native_result(native_result: Any) -> ParseResult:
                     )
                     for rect in getattr(screenshot, "rects", [])
                 ],
+                stride=getattr(screenshot, "stride", None),
+                pixel_format=getattr(screenshot, "pixel_format", None),
             )
             for screenshot in getattr(native_result, "screenshots", [])
         ],
@@ -499,6 +501,7 @@ class LiteParse:
         max_pages: Optional[int] = None,
         target_pages: Optional[str] = None,
         extract_screenshots: Optional[bool] = None,
+        screenshot_format: Optional[str] = None,
         continue_on_page_error: Optional[bool] = None,
         dpi: Optional[float] = None,
         output_format: Optional[str] = None,
@@ -558,8 +561,12 @@ class LiteParse:
                 ocria-nano once pulled (``lit models pull ocria-nano``), else Tesseract
             max_pages: Maximum number of pages to parse
             target_pages: Specific pages to parse (e.g., "1-5,10,15-20")
-            extract_screenshots: Render parsed pages to PNG and return them in
-                ``ParseResult.screenshots``. Default False; PNG payloads can be large.
+            extract_screenshots: Render parsed pages and return them in
+                ``ParseResult.screenshots``. Default False; the payloads can be large.
+            screenshot_format: Format of page screenshots, here and in
+                ``screenshot()``: ``"png"`` (default) or ``"raw"`` for uncompressed
+                pixels, described by ``ScreenshotResult.stride`` and
+                ``ScreenshotResult.pixel_format``
             continue_on_page_error: Skip page-level PDF extraction failures and
                 return them in ``ParseResult.page_errors``. Document-level
                 failures remain fatal. Default False.
@@ -675,6 +682,8 @@ class LiteParse:
             kwargs["target_pages"] = target_pages
         if extract_screenshots is not None:
             kwargs["extract_screenshots"] = extract_screenshots
+        if screenshot_format is not None:
+            kwargs["screenshot_format"] = screenshot_format
         if continue_on_page_error is not None:
             kwargs["continue_on_page_error"] = continue_on_page_error
         if dpi is not None:
@@ -984,7 +993,8 @@ class LiteParse:
                           If None, screenshots all pages.
 
         Returns:
-            List of ScreenshotResult with PNG image bytes.
+            List of ScreenshotResult with image bytes in the configured
+            ``screenshot_format`` (PNG by default).
 
         Raises:
             FileNotFoundError: If the file doesn't exist.
@@ -1017,6 +1027,8 @@ class LiteParse:
                         )
                         for rect in getattr(r, "rects", [])
                     ],
+                    stride=getattr(r, "stride", None),
+                    pixel_format=getattr(r, "pixel_format", None),
                 )
                 for r in native_results
             ]
@@ -1038,6 +1050,7 @@ class LiteParse:
             max_pages=cfg.max_pages,
             target_pages=cfg.target_pages,
             extract_screenshots=cfg.extract_screenshots,
+            screenshot_format=cfg.screenshot_format,
             continue_on_page_error=cfg.continue_on_page_error,
             dpi=cfg.dpi,
             output_format=cfg.output_format,

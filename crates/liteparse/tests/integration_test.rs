@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use liteparse::config::{CropBox, OutputFormat};
+use liteparse::config::{CropBox, OutputFormat, ScreenshotFormat};
 use liteparse::conversion::convert_data_to_pdf;
 use liteparse::ocr_merge::ComplexityReason;
 use liteparse::types::PdfInput;
-use liteparse::{LiteParse, LiteParseConfig};
+use liteparse::{LiteParse, LiteParseConfig, PixelFormat};
 use serial_test::serial;
 
 #[tokio::test]
@@ -62,6 +62,45 @@ async fn test_parse_can_return_screenshots() {
             .image_bytes
             .starts_with(b"\x89PNG\r\n\x1a\n")
     );
+}
+
+/// Raw screenshots hold exactly the pixels the PNG decodes to, from both
+/// `screenshot` and `parse`.
+#[tokio::test]
+#[serial]
+async fn test_raw_screenshots_match_png_pixels() {
+    let pdf = "../../integration_tests_data/sample.pdf";
+    let parser = |screenshot_format| {
+        LiteParse::new(LiteParseConfig {
+            ocr_enabled: false,
+            extract_screenshots: true,
+            screenshot_format,
+            ..LiteParseConfig::default()
+        })
+    };
+    let png_shots = parser(ScreenshotFormat::Png)
+        .screenshot(pdf, None)
+        .await
+        .expect("Should render PNG");
+    let raw = parser(ScreenshotFormat::Raw);
+    let raw_shots = raw.screenshot(pdf, None).await.expect("Should render raw");
+    let parsed = raw.parse(pdf).await.expect("Should parse and render raw");
+
+    assert!(!png_shots.is_empty());
+    assert_eq!(png_shots[0].stride, None);
+    assert_eq!(png_shots[0].pixel_format, None);
+    for shots in [&raw_shots, &parsed.screenshots] {
+        assert_eq!(shots.len(), png_shots.len());
+        for (shot, png) in shots.iter().zip(&png_shots) {
+            assert_eq!((shot.width, shot.height), (png.width, png.height));
+            assert_eq!(shot.stride, Some(shot.width * 4));
+            assert_eq!(shot.pixel_format, Some(PixelFormat::Rgba8));
+            let decoded = image::load_from_memory(&png.image_bytes)
+                .unwrap()
+                .to_rgba8();
+            assert!(shot.image_bytes == decoded.into_raw(), "pixels differ");
+        }
+    }
 }
 
 #[tokio::test]

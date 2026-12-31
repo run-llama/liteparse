@@ -46,9 +46,12 @@ pub struct JsLiteParseConfig {
     pub max_pages: Option<u32>,
     /// Specific pages to parse (e.g., "1-5,10,15-20").
     pub target_pages: Option<String>,
-    /// Render parsed pages to PNG and return them in `ParseResult.screenshots`.
-    /// Default false; PNG payloads can be large.
+    /// Render parsed pages and return them in `ParseResult.screenshots`.
+    /// Default false; the payloads can be large.
     pub extract_screenshots: Option<bool>,
+    /// Format of page screenshots: "png" (default) or "raw" (uncompressed
+    /// pixels).
+    pub screenshot_format: Option<String>,
     /// Continue after page-level extraction failures and return them in
     /// `ParseResult.pageErrors`. Default false.
     pub continue_on_page_error: Option<bool>,
@@ -216,6 +219,9 @@ impl JsLiteParseConfig {
         if let Some(v) = self.extract_screenshots {
             cfg.extract_screenshots = v;
         }
+        if let Some(v) = self.screenshot_format {
+            cfg.screenshot_format = v.parse().map_err(|e: String| napi::Error::from_reason(e))?;
+        }
         if let Some(v) = self.continue_on_page_error {
             cfg.continue_on_page_error = v;
         }
@@ -364,6 +370,7 @@ impl JsLiteParseConfig {
             max_pages: Some(cfg.max_pages as u32),
             target_pages: cfg.target_pages.clone(),
             extract_screenshots: Some(cfg.extract_screenshots),
+            screenshot_format: Some(cfg.screenshot_format.as_str().to_string()),
             continue_on_page_error: Some(cfg.continue_on_page_error),
             dpi: Some(cfg.effective_dpi() as f64),
             output_format: Some(match cfg.output_format {
@@ -1317,7 +1324,12 @@ pub struct JsScreenshotResult {
     pub page_num: u32,
     pub width: u32,
     pub height: u32,
+    /// PNG file bytes, or uncompressed pixels with `screenshotFormat: "raw"`.
     pub image_buffer: napi::bindgen_prelude::Buffer,
+    /// Bytes per pixel row in `imageBuffer`. Set only for raw screenshots.
+    pub stride: Option<u32>,
+    /// Pixel layout of `imageBuffer` ("rgba8"). Set only for raw screenshots.
+    pub pixel_format: Option<String>,
     /// True when every pixel has the same color (blank page after render).
     pub is_solid_fill: bool,
     /// Solid rectangles/lines detected in the raster (viewport coords).
@@ -1360,6 +1372,8 @@ impl JsScreenshotResult {
             width: result.width,
             height: result.height,
             image_buffer: result.image_bytes.clone().into(),
+            stride: result.stride,
+            pixel_format: result.pixel_format.map(|f| f.as_str().to_string()),
             is_solid_fill: result.is_solid_fill,
             rects: result
                 .rects

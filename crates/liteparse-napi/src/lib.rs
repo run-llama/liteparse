@@ -127,7 +127,8 @@ impl LiteParse {
         Ok(stats.iter().map(JsPageComplexityStats::from_rust).collect())
     }
 
-    /// Take screenshots of document pages. Returns PNG image buffers.
+    /// Take screenshots of document pages. Returns image buffers in
+    /// the configured `screenshotFormat` (PNG by default).
     ///
     /// Non-PDF files are automatically converted to PDF before rendering when
     /// LibreOffice/ImageMagick are available.
@@ -157,6 +158,8 @@ impl LiteParse {
                 width: r.width,
                 height: r.height,
                 image_buffer: r.image_bytes.into(),
+                stride: r.stride,
+                pixel_format: r.pixel_format.map(|f| f.as_str().to_string()),
                 is_solid_fill: r.is_solid_fill,
                 rects: r
                     .rects

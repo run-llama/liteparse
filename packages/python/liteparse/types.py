@@ -413,12 +413,19 @@ class ScreenshotResult:
     page_num: int
     width: int
     height: int
+    #: PNG file bytes, or uncompressed pixels with ``screenshot_format="raw"``.
     image_bytes: bytes
     #: True when every pixel has the same color (blank page after render).
     is_solid_fill: bool = False
     #: Solid rectangles/lines detected in the raster. Populated only when
     #: ``detect_screenshot_rects=True``.
     rects: List[ScreenshotRect] = field(default_factory=list)
+    #: Bytes per pixel row in ``image_bytes``. Set only with
+    #: ``screenshot_format="raw"``.
+    stride: Optional[int] = None
+    #: Pixel layout of ``image_bytes`` (``"rgba8"``). Set only with
+    #: ``screenshot_format="raw"``.
+    pixel_format: Optional[str] = None
 
 
 @dataclass
@@ -505,6 +512,8 @@ class LiteParseConfig:
     max_pages: int
     target_pages: Optional[str]
     extract_screenshots: bool
+    #: Format of page screenshots: ``"png"`` or ``"raw"``.
+    screenshot_format: str
     continue_on_page_error: bool
     dpi: float
     output_format: str

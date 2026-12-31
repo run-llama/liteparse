@@ -70,8 +70,8 @@ pub struct ParseResult {
     /// `id` and `format` the markdown emitter referenced, so the caller can
     /// match them up without parsing markdown.
     pub images: Vec<ExtractedImage>,
-    /// Page screenshots encoded as PNG. Empty unless `extract_screenshots`
-    /// is enabled.
+    /// Page screenshots in the configured `screenshot_format`. Empty unless
+    /// `extract_screenshots` is enabled.
     pub screenshots: Vec<ScreenshotResult>,
     /// Number of embedded image objects that could not be extracted. A bad
     /// image does not fail the rest of the document parse.
@@ -93,13 +93,37 @@ pub struct ParseResult {
     pub xfa_packets: Option<Vec<XfaPacket>>,
 }
 
+/// Memory layout of the pixels in a raw screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PixelFormat {
+    /// 4 bytes per pixel in R, G, B, A order. Pages render onto opaque white.
+    Rgba8,
+}
+
+impl PixelFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PixelFormat::Rgba8 => "rgba8",
+        }
+    }
+}
+
 /// Result of rendering a single page screenshot.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScreenshotResult {
     pub page_num: u32,
     pub width: u32,
     pub height: u32,
+    /// PNG file bytes, or uncompressed pixels (rows top to bottom) with
+    /// `ScreenshotFormat::Raw`.
     pub image_bytes: Vec<u8>,
+    /// Bytes per pixel row in `image_bytes`. `None` for PNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride: Option<u32>,
+    /// Pixel layout of `image_bytes`. `None` for PNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_format: Option<PixelFormat>,
     /// True when every pixel has the same color (blank page after render).
     pub is_solid_fill: bool,
     /// Solid rectangles/lines detected in the raster (viewport coords).
@@ -461,6 +485,7 @@ impl LiteParse {
             detect_rects: self.config.detect_screenshot_rects,
             render_form_fields: self.config.render_form_fields,
             continue_on_page_error,
+            format: self.config.screenshot_format,
         }
     }
 

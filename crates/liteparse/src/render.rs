@@ -1,5 +1,7 @@
+use crate::config::ScreenshotFormat;
 use crate::error::LiteParseError;
 use crate::extract::encode_png;
+use crate::parser::PixelFormat;
 use crate::types::ScreenshotRect;
 use pdfium::Library;
 use serde::Serialize;
@@ -31,13 +33,17 @@ fn capped_dpi(dpi: f32, width_pt: f32, height_pt: f32) -> f32 {
     eff
 }
 
-/// A single rendered page as PNG bytes, plus raster-derived signals.
+/// A single rendered page as PNG bytes or raw pixels, plus raster-derived signals.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
     pub page_num: u32,
     pub width: u32,
     pub height: u32,
-    pub png_bytes: Vec<u8>,
+    pub image_bytes: Vec<u8>,
+    /// Bytes per row; `None` for PNG.
+    pub stride: Option<u32>,
+    /// `None` for PNG.
+    pub pixel_format: Option<PixelFormat>,
     /// True when every pixel has the same color (blank page after render).
     pub is_solid_fill: bool,
     /// Solid rectangles/lines detected in the raster (viewport coords).
@@ -53,6 +59,7 @@ pub(crate) fn render_document_pages(
     detect_rects: bool,
     render_form_fields: bool,
     continue_on_page_error: bool,
+    format: ScreenshotFormat,
 ) -> Result<Vec<RenderedPage>, LiteParseError> {
     let page_count = document.page_count() as u32;
     let pages: Vec<u32> = match page_numbers {
@@ -109,13 +116,19 @@ pub(crate) fn render_document_pages(
                 Vec::new()
             };
 
-            let png_bytes = encode_png(&rgba, width, height)?;
+            let (image_bytes, stride, pixel_format) = match format {
+                ScreenshotFormat::Png => (encode_png(&rgba, width, height)?, None, None),
+                // `to_rgba` packs the rows, so there is no padding.
+                ScreenshotFormat::Raw => (rgba, Some(width * 4), Some(PixelFormat::Rgba8)),
+            };
 
             Ok(RenderedPage {
                 page_num,
                 width,
                 height,
-                png_bytes,
+                image_bytes,
+                stride,
+                pixel_format,
                 is_solid_fill,
                 rects,
             })
