@@ -8,11 +8,22 @@ const TESSDATA_BASE_URL: &str = "https://github.com/tesseract-ocr/tessdata_best/
 
 pub struct TesseractOcrEngine {
     tessdata_path: Option<String>,
+    quiet: bool,
 }
 
 impl TesseractOcrEngine {
     pub fn new(tessdata_path: Option<String>) -> Self {
-        Self { tessdata_path }
+        Self {
+            tessdata_path,
+            quiet: false,
+        }
+    }
+
+    /// Silence Tesseract's own diagnostic output (for example "Empty page!!",
+    /// which it writes to stderr) when the caller asked for quiet parsing.
+    pub fn with_quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     fn normalize_language_code(lang: &str) -> &str {
@@ -88,6 +99,16 @@ impl OcrEngine for TesseractOcrEngine {
                 ensure_traineddata(Path::new(&resolved_path), code).await?;
             }
             api.init(&resolved_path, &language)?;
+
+            // Tesseract sends its diagnostic messages (such as "Empty page!!" on
+            // an image with no text) to its debug file, which defaults to
+            // stderr. The native library writes straight to file descriptor 2,
+            // so callers cannot filter it. Point it at the null device when
+            // quiet output was requested.
+            if self.quiet {
+                let null_device = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                api.set_variable("debug_file", null_device)?;
+            }
 
             // Match the tesseract CLI's default page segmentation mode (PSM_AUTO,
             // i.e. 3). The C++ library's own default when SetPageSegMode is never
