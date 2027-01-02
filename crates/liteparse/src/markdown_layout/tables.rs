@@ -3049,7 +3049,9 @@ fn merge_fragmented_table_clusters(runs: Vec<TableRun>, lines: &[ProjectedLine])
         }
         if j - i >= 2 {
             let floor = out.last().map(|r| r.end).unwrap_or(0);
-            if let Some(merged) = build_union_table(&runs[i..j], lines, floor) {
+            let merged = build_union_table(&runs[i..j], lines, floor)
+                .or_else(|| build_aligned_union_table(&runs[i..j], lines, floor));
+            if let Some(merged) = merged {
                 if dbgt {
                     eprintln!(
                         "[tbl-cluster] merged {} runs (lines {}..{}) into one table",
@@ -3578,6 +3580,416 @@ fn build_union_table(
         // starts at the first fragment's body and `union_header_from_above`
         // stops at prose, so any stepped-over line lands outside the new span
         // and is classified normally — preserved as a paragraph, not dropped.
+        interstitials,
+        item_indices: Vec::new(),
+        bbox: lines_bbox(lines, start, window_end),
+        block: Block::Table { header, rows },
+        filled_without_merges: None,
+    })
+}
+
+// ── Alignment-aware cluster fallback ───────────────────────────────────────
+//
+// `build_union_table` derives tracks from cell start-x, which scatters a
+// right-aligned value column across weak tracks because each amount starts
+// where its width puts it. When that union is narrower than the widest
+// fragment, retry with columns inferred from aligned value-cell right edges
+// as well as the usual left-edge tracks.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone)]
+struct AlignedColumn {
+    start: f32,
+    end: f32,
+    align: Align,
+}
+
+#[derive(Debug, Clone)]
+struct RowToken {
+    x0: f32,
+    x1: f32,
+    text: String,
+    value: bool,
+    item: Option<usize>,
+}
+
+fn is_value_token(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let plain_number = t.chars().any(|c| c.is_ascii_digit())
+        && t.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    ',' | '.' | '-' | '(' | ')' | '%' | '$' | '€' | '£' | '¥' | '+'
+                )
+        });
+    (plain_number || is_value_like(t)) && !is_alpha_dominant(t)
+}
+
+fn piece_tokens(piece: &SpanPiece<'_>) -> Vec<RowToken> {
+    if piece.words.len() >= 2 && piece.words.iter().all(|w| is_value_token(&w.text)) {
+        return piece
+            .words
+            .iter()
+            .map(|w| RowToken {
+                x0: w.x,
+                x1: w.x + w.width.max(0.0),
+                text: w.text.trim().to_string(),
+                value: true,
+                item: piece.item_index,
+            })
+            .collect();
+    }
+    vec![RowToken {
+        x0: piece.x,
+        x1: piece.end_x,
+        text: piece.text.trim().to_string(),
+        value: is_value_token(&piece.text),
+        item: piece.item_index,
+    }]
+}
+
+fn cluster_token_points(points: &[(f32, usize)], tol: f32) -> Vec<(Vec<usize>, usize)> {
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    order.sort_by(|&a, &b| points[a].0.total_cmp(&points[b].0));
+    let mut out = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut anchor = 0.0f32;
+    let flush = |current: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, usize)>| {
+        if current.is_empty() {
+            return;
+        }
+        let mut lines: Vec<usize> = current.iter().map(|&i| points[i].1).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        out.push((std::mem::take(current), lines.len()));
+    };
+    for idx in order {
+        let x = points[idx].0;
+        if !current.is_empty() && (x - anchor).abs() > tol {
+            flush(&mut current, &mut out);
+        }
+        current.push(idx);
+        anchor = current.iter().map(|&i| points[i].0).sum::<f32>() / current.len() as f32;
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+fn infer_aligned_columns(rows: &[Vec<RowToken>]) -> Option<Vec<AlignedColumn>> {
+    let tol = TABLE_TRACK_TOLERANCE_PT;
+    let tokens: Vec<(&RowToken, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.len() >= 2)
+        .flat_map(|(li, r)| r.iter().map(move |t| (t, li)))
+        .collect();
+    let value_points: Vec<(f32, usize)> = tokens
+        .iter()
+        .filter(|(t, _)| t.value)
+        .map(|(t, li)| (t.x1, *li))
+        .collect();
+    let value_indices: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, (t, _))| t.value)
+        .map(|(i, _)| i)
+        .collect();
+    let mut columns = Vec::new();
+    let mut in_right = vec![false; tokens.len()];
+    for (members, support) in cluster_token_points(&value_points, tol) {
+        if support < 2 {
+            continue;
+        }
+        for &m in &members {
+            in_right[value_indices[m]] = true;
+        }
+        let toks: Vec<&RowToken> = members
+            .iter()
+            .map(|&m| tokens[value_indices[m]].0)
+            .collect();
+        columns.push(AlignedColumn {
+            start: toks.iter().map(|t| t.x0).fold(f32::INFINITY, f32::min),
+            end: toks.iter().map(|t| t.x1).fold(f32::NEG_INFINITY, f32::max),
+            align: Align::Right,
+        });
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    let rest: Vec<usize> = (0..tokens.len()).filter(|&i| !in_right[i]).collect();
+    let starts: Vec<(f32, usize)> = rest
+        .iter()
+        .map(|&i| (tokens[i].0.x0, tokens[i].1))
+        .collect();
+    for (members, support) in cluster_token_points(&starts, tol) {
+        if support < 2 {
+            continue;
+        }
+        let toks: Vec<&RowToken> = members.iter().map(|&m| tokens[rest[m]].0).collect();
+        let start = toks.iter().map(|t| t.x0).sum::<f32>() / toks.len() as f32;
+        let end = toks.iter().map(|t| t.x1).fold(f32::NEG_INFINITY, f32::max);
+        let over_right = columns.iter().any(|c: &AlignedColumn| {
+            if c.align != Align::Right {
+                return false;
+            }
+            let overlap = end.min(c.end) - start.max(c.start);
+            let narrower = (end - start).min(c.end - c.start).max(1.0);
+            (start >= c.start - tol && start <= c.end) || overlap >= narrower * 0.5
+        });
+        if over_right {
+            continue;
+        }
+        columns.push(AlignedColumn {
+            start,
+            end,
+            align: Align::Left,
+        });
+    }
+    columns.sort_by(|a, b| a.start.total_cmp(&b.start));
+    Some(columns)
+}
+
+fn track_covered(track: (f32, f32), columns: &[AlignedColumn]) -> bool {
+    let tol = TABLE_TRACK_TOLERANCE_PT;
+    let s = track.0;
+    columns.iter().enumerate().any(|(i, c)| match c.align {
+        Align::Left => s >= c.start - TABLE_SUBSET_TRACK_TOLERANCE_PT && s <= c.end,
+        Align::Right => {
+            let prev_end = if i > 0 {
+                columns[i - 1].end
+            } else {
+                f32::NEG_INFINITY
+            };
+            s > prev_end && s <= c.end + tol
+        }
+    })
+}
+
+fn aligned_column_for(token: &RowToken, columns: &[AlignedColumn]) -> Option<usize> {
+    let tol = TABLE_TRACK_TOLERANCE_PT;
+    let exact = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let d = match c.align {
+                Align::Left => (token.x0 - c.start).abs(),
+                Align::Right => (token.x1 - c.end).abs(),
+            };
+            (d <= tol).then_some((i, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((i, _)) = exact {
+        return Some(i);
+    }
+    columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (i, token.x1.min(c.end) - token.x0.max(c.start)))
+        .filter(|&(_, overlap)| overlap > 0.0)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+fn split_piece_at_columns(piece: &SpanPiece<'_>, columns: &[AlignedColumn]) -> Vec<RowToken> {
+    let tol = TABLE_TRACK_TOLERANCE_PT;
+    if piece.words.len() < 2 {
+        return piece_tokens(piece);
+    }
+    let mut groups: Vec<Vec<&crate::types::WordBox>> = vec![vec![piece.words[0]]];
+    for w in &piece.words[1..] {
+        if columns.iter().any(|c| (w.x - c.start).abs() <= tol) {
+            groups.push(Vec::new());
+        }
+        groups.last_mut().unwrap().push(w);
+    }
+    if groups.len() < 2 {
+        return piece_tokens(piece);
+    }
+    groups
+        .into_iter()
+        .map(|g| {
+            let text = collapse_whitespace(
+                &g.iter()
+                    .map(|w| w.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            RowToken {
+                x0: g[0].x,
+                x1: g.last().map_or(g[0].x, |w| w.x + w.width.max(0.0)),
+                value: is_value_token(&text),
+                text,
+                item: piece.item_index,
+            }
+        })
+        .collect()
+}
+
+fn bin_line_aligned(line: &ProjectedLine, columns: &[AlignedColumn]) -> Option<Vec<TableCell>> {
+    let pieces = line_pieces(line);
+    let mut tokens = Vec::new();
+    for piece in &pieces {
+        let base = piece_tokens(piece);
+        if base.len() > 1 || pieces.len() == 1 {
+            tokens.extend(base);
+        } else {
+            tokens.extend(split_piece_at_columns(piece, columns));
+        }
+    }
+    let mut cells: Vec<TableCell> = columns
+        .iter()
+        .map(|c| TableCell {
+            start_x: c.start,
+            end_x: c.start,
+            text: String::new(),
+            bold: false,
+            text_item_indices: Vec::new(),
+            item_x_ranges: Vec::new(),
+        })
+        .collect();
+    let mut filled = vec![false; columns.len()];
+    let mut last_col = 0usize;
+    for token in tokens.iter().filter(|t| !t.text.trim().is_empty()) {
+        let col = aligned_column_for(token, columns)?;
+        if col < last_col {
+            return None;
+        }
+        last_col = col;
+        let cell = &mut cells[col];
+        if filled[col] {
+            cell.text.push(' ');
+            cell.start_x = cell.start_x.min(token.x0);
+        } else {
+            cell.start_x = token.x0;
+        }
+        cell.text.push_str(token.text.trim());
+        cell.end_x = cell.end_x.max(token.x1);
+        if let Some(item) = token.item {
+            cell.text_item_indices.push(item);
+            cell.item_x_ranges.push((token.x0, token.x1));
+        }
+        filled[col] = true;
+    }
+    Some(cells)
+}
+
+fn build_aligned_union_table(
+    cluster: &[TableRun],
+    lines: &[ProjectedLine],
+    floor: usize,
+) -> Option<TableRun> {
+    let window_start = cluster.first()?.body_start;
+    let window_end = cluster.last()?.end.min(lines.len());
+    if window_start >= window_end {
+        return None;
+    }
+    let window = &lines[window_start..window_end];
+    let token_rows: Vec<Vec<RowToken>> = window
+        .iter()
+        .map(|l| {
+            line_pieces(l)
+                .iter()
+                .flat_map(piece_tokens)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // A token outside the fragments' horizontal extent is neighbouring page
+    // content the fragments stepped over; don't pull it into the table.
+    let mut extent = (f32::INFINITY, f32::NEG_INFINITY);
+    for run in cluster {
+        if let Block::Table { header, rows } = &run.block {
+            for b in header
+                .iter()
+                .chain(rows.iter())
+                .flatten()
+                .filter_map(|c| c.bbox.as_ref())
+            {
+                extent = (extent.0.min(b.x), extent.1.max(b.x + b.width));
+            }
+        }
+    }
+    let slack = TABLE_SUBSET_TRACK_TOLERANCE_PT;
+    if extent.0 > extent.1
+        || token_rows
+            .iter()
+            .flatten()
+            .any(|t| t.x0 > extent.1 + slack || t.x1 < extent.0 - slack)
+    {
+        return None;
+    }
+    let mut columns = infer_aligned_columns(&token_rows)?;
+    for run in cluster {
+        for track in run_body_tracks(run, lines).unwrap_or_default() {
+            if !track_covered(track, &columns) {
+                columns.push(AlignedColumn {
+                    start: track.0,
+                    end: track.1,
+                    align: Align::Left,
+                });
+                columns.sort_by(|a, b| a.start.total_cmp(&b.start));
+            }
+        }
+    }
+    let max_run_cols = cluster.iter().filter_map(run_column_count).max()?;
+    if columns.len() < TABLE_MIN_COLUMNS || columns.len() < max_run_cols {
+        return None;
+    }
+
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut failed = 0usize;
+    for line in window {
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        match bin_line_aligned(line, &columns) {
+            Some(cells) if cells.iter().any(|c| !c.text.is_empty()) => {
+                rows.push(
+                    cells
+                        .iter()
+                        .map(|c| {
+                            if c.text.is_empty() {
+                                Cell::default()
+                            } else {
+                                located_cell(c, line)
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            Some(_) => {}
+            None => {
+                failed += 1;
+                let mut row = vec![Cell::default(); columns.len()];
+                row[0] = Cell::located(collapse_whitespace(line.text.trim()), line.bbox.clone());
+                rows.push(row);
+            }
+        }
+    }
+    if (failed as f32) > (window.len() as f32) * TABLE_CLUSTER_MAX_FAILED_ROW_FRAC {
+        return None;
+    }
+    if rows.len() < TABLE_MIN_ROWS {
+        return None;
+    }
+    let ranges: Vec<(f32, f32)> = columns.iter().map(|c| (c.start, c.end)).collect();
+    let absorbed = union_header_from_above(lines, window_start, floor, &ranges, false);
+    let (start, header, interstitials) = match absorbed {
+        Some((hstart, header, interstitials)) => (hstart, Some(header), interstitials),
+        None => (window_start, None, Vec::new()),
+    };
+    Some(TableRun {
+        start,
+        end: window_end,
+        body_start: window_start,
         interstitials,
         item_indices: Vec::new(),
         bbox: lines_bbox(lines, start, window_end),
