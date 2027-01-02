@@ -484,12 +484,15 @@ pub(crate) fn link_captions(blocks: &mut [LayoutBlock]) {
                 continue;
             };
             // Require at least half the narrower box in the same column and a gap
-            // of at most two caption heights, capped for multi-line captions.
+            // of at most two caption heights, capped for multi-line captions. A figure's
+            // box often runs a little into its caption (gap < 0): that still counts while
+            // the caption reaches past the target, but text wholly inside it does not.
             let overlap = (c.x + c.width).min(t.x + t.width) - c.x.max(t.x);
             let alignment = overlap / c.width.min(t.width);
             let gap = (c.y - (t.y + t.height)).max(t.y - (c.y + c.height));
-            if alignment >= 0.5 && (0.0..=(2.0 * c.height).min(36.0)).contains(&gap) {
-                candidates.push(((mismatch, gap, -alignment), j));
+            let limit = (2.0 * c.height).min(36.0);
+            if alignment >= 0.5 && gap > -c.height && gap.abs() <= limit {
+                candidates.push(((mismatch, gap.abs(), -alignment), j));
             }
         }
         // A caption with equally plausible targets stays unlinked. Never redirect
@@ -1312,6 +1315,29 @@ mod tests {
         for i in [0, 5, 6, 7, 8] {
             assert!(blocks[i].target.is_none() && blocks[i].caption.is_none());
         }
+    }
+
+    #[test]
+    fn caption_may_overlap_its_target_but_not_sit_inside_it() {
+        // (caption y, linked): past the figure's bottom edge (100), across it, wholly inside
+        for (y, linked) in [(99.96, true), (80.0, true), (60.0, false)] {
+            let mut blocks = [
+                LayoutBlock::of("figure", Some(rect(0.0, 0.0, 200.0, 100.0))),
+                LayoutBlock::of("caption", Some(rect(0.0, y, 200.0, 30.0))),
+            ];
+            link_captions(&mut blocks);
+            assert_eq!(blocks[1].target, linked.then_some(0), "caption at {y}");
+        }
+
+        // an axis label straddling the edge does not take the figure from its caption
+        let mut blocks = [
+            LayoutBlock::of("figure", Some(rect(0.0, 0.0, 200.0, 100.0))),
+            LayoutBlock::of("caption", Some(rect(80.0, 89.0, 40.0, 15.0))),
+            LayoutBlock::of("caption", Some(rect(0.0, 106.0, 200.0, 10.0))),
+        ];
+        link_captions(&mut blocks);
+        assert_eq!(blocks[0].caption, Some(2));
+        assert_eq!(blocks[1].target, None);
     }
 
     #[test]
