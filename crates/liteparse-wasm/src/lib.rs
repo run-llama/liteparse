@@ -598,9 +598,15 @@ pub struct LayoutCell {
 #[serde(rename_all = "camelCase")]
 pub struct LayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`, `caption`.
     pub kind: String,
-    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
+    /// Zero-based index of the linked table or figure in this page's blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
+    /// Zero-based index of the linked caption in this page's blocks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<usize>,
+    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`, `caption`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text
     /// in `lines`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -682,6 +688,8 @@ impl LayoutBlock {
         };
         Self {
             kind: block.kind.to_string(),
+            target: block.target,
+            caption: block.caption,
             text: block.text.clone(),
             level: block.level,
             bold: block.bold,

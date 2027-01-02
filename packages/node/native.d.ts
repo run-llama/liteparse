@@ -433,11 +433,15 @@ export interface JsLayoutCell {
 export interface JsLayoutBlock {
   /**
    * One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-   * `merged_table`, `grid_fallback`, `rule`, `figure`.
+   * `merged_table`, `grid_fallback`, `rule`, `figure`, `caption`.
    */
   kind: string
+  /** Zero-based index of the linked table or figure in this page's blocks. */
+  target?: number
+  /** Zero-based index of the linked caption in this page's blocks. */
+  caption?: number
   /**
-   * Rendered text for the text-bearing kinds (`heading`, `paragraph`,
+   * Rendered text for the text-bearing kinds (`heading`, `paragraph`, `caption`,
    * `list_item`). Table text lives in `header`/`rows`; code and grid text in
    * `lines`.
    */

@@ -182,6 +182,8 @@ export interface NativeLayoutCell {
 
 export interface NativeLayoutBlock {
   kind: string;
+  target?: number;
+  caption?: number;
   text?: string;
   level?: number;
   bold?: boolean;

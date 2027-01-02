@@ -86,11 +86,11 @@ class LayoutBlock:
     """A classified block of page content, discriminated by ``kind``.
 
     ``kind`` is one of ``heading``, ``paragraph``, ``list_item``, ``code``,
-    ``table``, ``merged_table``, ``grid_fallback``, ``rule``, ``figure``. Fields that do not
-    apply to a block's kind are ``None``.
+    ``table``, ``merged_table``, ``grid_fallback``, ``rule``, ``figure``, ``caption``.
+    Fields that do not apply to a block's kind are ``None``.
     """
     kind: str
-    #: Rendered text for ``heading``, ``paragraph`` and ``list_item``.
+    #: Rendered text for ``heading``, ``paragraph``, ``caption`` and ``list_item``.
     text: Optional[str] = None
     #: Heading level (1-6), or list nesting depth for ``list_item``.
     level: Optional[int] = None
@@ -121,6 +121,9 @@ class LayoutBlock:
     #: from, sorted. For tables, the union of the cells'. Empty for ``figure``
     #: and for a ``rule`` drawn as a stroke.
     text_item_indices: List[int] = field(default_factory=list)
+    #: Zero-based indices into this page's blocks, when linked.
+    target: Optional[int] = None
+    caption: Optional[int] = None
 
 
 @dataclass

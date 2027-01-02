@@ -70,6 +70,8 @@ def _convert_cell(cell: Any) -> LayoutCell:
 def _convert_block(block: Any) -> LayoutBlock:
     return LayoutBlock(
         kind=block.kind,
+        target=block.target,
+        caption=block.caption,
         text=block.text,
         level=block.level,
         bold=block.bold,

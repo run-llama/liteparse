@@ -1031,9 +1031,13 @@ pub struct JsLayoutCell {
 #[derive(Clone)]
 pub struct JsLayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`, `caption`.
     pub kind: String,
-    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
+    /// Zero-based index of the linked table or figure in this page's blocks.
+    pub target: Option<u32>,
+    /// Zero-based index of the linked caption in this page's blocks.
+    pub caption: Option<u32>,
+    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`, `caption`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text in
     /// `lines`.
     pub text: Option<String>,
@@ -1093,6 +1097,8 @@ impl JsLayoutBlock {
         let cells = |row: &Vec<LayoutCell>| row.iter().map(JsLayoutCell::from_rust).collect();
         Self {
             kind: block.kind.to_string(),
+            target: block.target.map(|i| i as u32),
+            caption: block.caption.map(|i| i as u32),
             text: block.text.clone(),
             level: block.level,
             bold: block.bold,
@@ -1701,6 +1707,8 @@ mod tests {
     fn converts_merged_table_layout_block_and_cell_spans_to_js_shape() {
         let block = LayoutBlock {
             kind: "merged_table".to_string(),
+            target: None,
+            caption: Some(0),
             text: None,
             level: None,
             bold: false,
@@ -1762,6 +1770,8 @@ mod tests {
         };
 
         let js = JsLayoutBlock::from_rust(&block);
+        assert_eq!(js.caption, Some(0));
+        assert_eq!(js.target, None);
         assert_eq!(js.kind, "merged_table");
         assert_eq!(js.header_rows, Some(2));
         let rows = js.rows.as_ref().expect("merged_table should have rows");

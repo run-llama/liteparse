@@ -326,10 +326,16 @@ impl PyLayoutCell {
 #[derive(Clone)]
 struct PyLayoutBlock {
     /// One of `heading`, `paragraph`, `list_item`, `code`, `table`,
-    /// `merged_table`, `grid_fallback`, `rule`, `figure`.
+    /// `merged_table`, `grid_fallback`, `rule`, `figure`, `caption`.
     #[pyo3(get)]
     kind: String,
-    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`,
+    /// Zero-based index of the linked table or figure in this page's blocks.
+    #[pyo3(get)]
+    target: Option<usize>,
+    /// Zero-based index of the linked caption in this page's blocks.
+    #[pyo3(get)]
+    caption: Option<usize>,
+    /// Rendered text for the text-bearing kinds (`heading`, `paragraph`, `caption`,
     /// `list_item`). Table text lives in `header`/`rows`; code and grid text in
     /// `lines`.
     #[pyo3(get)]
@@ -388,6 +394,8 @@ impl PyLayoutBlock {
     fn from_rust(block: liteparse::layout::LayoutBlock) -> Self {
         Self {
             kind: block.kind.to_string(),
+            target: block.target,
+            caption: block.caption,
             text: block.text,
             level: block.level,
             bold: block.bold,
