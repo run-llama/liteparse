@@ -34,7 +34,18 @@ function readPackageVersion(): string {
 program
   .name("liteparse")
   .description("Fast, lightweight PDF and document parsing")
-  .version(readPackageVersion());
+  .version(readPackageVersion())
+  .option(
+    "--model-dir <path>",
+    "Base directory for optional model packages (overrides LITEPARSE_MODEL_DIR)",
+  );
+
+// Commander collects global options before dispatching subcommands, even when the
+// flag is written after them (`lit models list --model-dir ./models`).
+program.hook("preSubcommand", (command) => {
+  const modelDir = command.opts().modelDir as string | undefined;
+  if (modelDir !== undefined) process.env.LITEPARSE_MODEL_DIR = modelDir;
+});
 
 /**
  * Resolve a CLI `<file>` argument into a parser input. `-` means read the

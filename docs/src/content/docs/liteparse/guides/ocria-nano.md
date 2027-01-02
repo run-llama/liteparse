@@ -53,8 +53,10 @@ Offline or air-gapped machines can install from a directory holding the package 
 lit models pull ocria-nano --from <dir>
 ```
 
-`LITEPARSE_MODEL_DIR` moves the model directory (default `~/.cache/liteparse/models`), and `ORT_DYLIB_PATH` points at
-an existing ONNX Runtime library.
+Use `--model-dir <path>` for a portable or per-command model directory (for example
+`lit models pull ocria-nano --model-dir ./models`, then `lit parse scan.pdf --model-dir ./models`).
+It overrides `LITEPARSE_MODEL_DIR`, which moves the model directory for every command (default
+`~/.cache/liteparse/models`). `ORT_DYLIB_PATH` points at an existing ONNX Runtime library.
 
 ## Use it from the CLI
 

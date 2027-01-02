@@ -544,6 +544,12 @@ lit screenshot document.pdf --dpi 300 -o ./screenshots
 
 ### CLI Reference
 
+#### Global Options
+
+```
+      --model-dir <path>       Base directory for optional model packages (overrides LITEPARSE_MODEL_DIR)
+```
+
 #### Parse Command
 
 ```
@@ -693,8 +699,10 @@ lit models rm ocria-nano       # remove
   `pull` on every start. An upgrade or repair installs alongside and swaps in only once it has
   verified, so a failed pull (say, files in use on Windows) leaves the working install untouched.
 - Offline / air-gapped machines: `lit models pull ocria-nano --from <dir>` installs from a directory
-  holding the package files. `LITEPARSE_MODEL_DIR` moves the model directory (default
-  `~/.cache/liteparse/models`), and `ORT_DYLIB_PATH` points at an existing ONNX Runtime library.
+  holding the package files. `--model-dir <path>` moves the model directory for one command (for
+  example `lit models list --model-dir ./models` or `lit parse scan.pdf --model-dir ./models`),
+  overriding `LITEPARSE_MODEL_DIR`; the default is `~/.cache/liteparse/models`.
+  `ORT_DYLIB_PATH` points at an existing ONNX Runtime library.
 - `--ocr-language` applies to Tesseract only: OCRia-nano-1.5 detects the script of each line itself.
 - From Python and Node.js:
 
@@ -774,7 +782,7 @@ does not change OCR output or the filtering of decorative dot leaders/bullets.
 | Variable | Description |
 |----------|-------------|
 | `TESSDATA_PREFIX` | Path to a directory containing Tesseract `.traineddata` files. Used for offline/air-gapped environments. |
-| `LITEPARSE_MODEL_DIR` | Directory for optional model packages (`lit models`); default `~/.cache/liteparse/models` (`%LOCALAPPDATA%\liteparse\models` on Windows). |
+| `LITEPARSE_MODEL_DIR` | Base directory for optional model packages (`lit models`); default `~/.cache/liteparse/models` (`%LOCALAPPDATA%\liteparse\models` on Windows). `--model-dir` takes precedence for one command. |
 | `ORT_DYLIB_PATH` | An ONNX Runtime shared library to use for OCRia-nano-1.5 instead of the one `lit models pull` installs. |
 | `HF_TOKEN` | Hugging Face token, sent only to huggingface.co when pulling models, and only after a download is refused without it (needed for a private mirror only). |
 

@@ -257,6 +257,10 @@ lit models pull ocria-nano            # download + verify (models and ONNX Runti
 lit models pull ocria-nano --from dir # install from a local directory holding the package files
 lit models list                       # installed packages
 lit models rm ocria-nano              # remove
+
+# use a portable/custom model directory
+lit models pull ocria-nano --model-dir ./models
+lit parse scan.pdf --model-dir ./models
 ```
 
 | Option | Description |
@@ -270,5 +274,6 @@ These options are available on all commands:
 
 | Option | Description |
 |--------|-------------|
+| `--model-dir <path>` | Base directory for optional model packages; overrides `LITEPARSE_MODEL_DIR` |
 | `-h, --help` | Show help for a command |
 | `-V, --version` | Show version number |

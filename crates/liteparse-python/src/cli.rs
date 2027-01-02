@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 use liteparse::batch_output::batch_output_paths;
 use liteparse::config::{ImageMode, LiteParseConfig, OcrBackend, OutputFormat};
@@ -13,6 +15,10 @@ use liteparse::types::PdfInput;
     about = "OSS document parsing tool (supports PDF, DOCX, XLSX, images, and more)"
 )]
 struct Cli {
+    /// Base directory for optional model packages (overrides LITEPARSE_MODEL_DIR)
+    #[arg(long, global = true, value_name = "PATH")]
+    model_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -319,6 +325,10 @@ fn read_stdin_bytes() -> Result<Vec<u8>, std::io::Error> {
 /// Run the CLI with the given args (typically from sys.argv).
 pub fn run_cli(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse_from(args);
+
+    #[cfg(feature = "ocria-nano")]
+    liteparse::ocr::ocria::set_model_dir_override(cli.model_dir.clone());
+
     let rt = tokio::runtime::Runtime::new()?;
 
     match cli.command {
@@ -655,6 +665,17 @@ fn collect_files_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_dir_is_a_global_flag() {
+        let cli =
+            Cli::try_parse_from(["lit", "models", "list", "--model-dir", "./models"]).unwrap();
+        assert_eq!(cli.model_dir, Some(PathBuf::from("./models")));
+
+        let cli =
+            Cli::try_parse_from(["lit", "parse", "document.pdf", "--model-dir", "models"]).unwrap();
+        assert_eq!(cli.model_dir, Some(PathBuf::from("models")));
+    }
 
     #[test]
     fn extract_text_metadata_flag_is_available_for_parse_and_batch() {
