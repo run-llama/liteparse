@@ -2241,6 +2241,78 @@ fn detect_and_render_flowing_lines(
 // Main grid projection
 // ---------------------------------------------------------------------------
 
+/// Detect OCR pages whose multi-character boxes are mostly taller than wide,
+/// as on vertical Japanese text, where boxes stack by column rather than row.
+fn is_vertical_ocr_page(items: &[ProjectedTextItem]) -> bool {
+    let mut tall = 0usize;
+    let mut wide = 0usize;
+    for p in items {
+        if p.item.confidence.is_none()
+            || p.item.text.trim().chars().count() <= 1
+            || canonical_rotation(p.item.rotation) != 0
+        {
+            continue;
+        }
+        let w = p.item.width.max(0.0);
+        let h = p.item.height.max(0.0);
+        if h > w * 1.5 && w > 0.0 {
+            tall += 1;
+        } else if w > h * 1.5 && h > 0.0 {
+            wide += 1;
+        }
+    }
+    tall >= 2 && tall > wide
+}
+
+/// Transpose a box (item or word) so vertical columns become horizontal
+/// lines: rightmost column first, each read top to bottom.
+fn transpose_box(x: f32, y: f32, w: f32, h: f32, page_width: f32) -> (f32, f32, f32, f32) {
+    (y, page_width - (x + w), h, w)
+}
+
+fn untranspose_box(x: f32, y: f32, w: f32, h: f32, page_width: f32) -> (f32, f32, f32, f32) {
+    (page_width - y - h, x, h, w)
+}
+
+fn transpose_item(item: &mut ProjectedTextItem, page_width: f32, inverse: bool) {
+    let transform = if inverse {
+        untranspose_box
+    } else {
+        transpose_box
+    };
+    let (x, y, w, h) = transform(
+        item.item.x,
+        item.item.y,
+        item.item.width,
+        item.item.height,
+        page_width,
+    );
+    item.item.x = x;
+    item.item.y = y;
+    item.item.width = w;
+    item.item.height = h;
+
+    let (ox, oy, ow, oh) = transform(
+        item.orig_x,
+        item.orig_y,
+        item.orig_width,
+        item.orig_height,
+        page_width,
+    );
+    item.orig_x = ox;
+    item.orig_y = oy;
+    item.orig_width = ow;
+    item.orig_height = oh;
+
+    for word in &mut item.item.words {
+        let (wx, wy, ww, wh) = transform(word.x, word.y, word.width, word.height, page_width);
+        word.x = wx;
+        word.y = wy;
+        word.width = ww;
+        word.height = wh;
+    }
+}
+
 fn project_to_grid(
     page: &Page,
     mut projection_boxes: Vec<ProjectedTextItem>,
@@ -2270,6 +2342,13 @@ fn project_to_grid(
             let t = item.item.text.as_str();
             t == "•" || !t.chars().all(|c| c == '.' || c == '·' || c == '•')
         });
+    }
+
+    let vertical_ocr = is_vertical_ocr_page(&projection_boxes);
+    if vertical_ocr {
+        for item in &mut projection_boxes {
+            transpose_item(item, page.page_width, false);
+        }
     }
 
     // Round dimensions
@@ -3373,6 +3452,12 @@ fn project_to_grid(
                 }
             }
             flattened.push(item);
+        }
+    }
+
+    if vertical_ocr {
+        for item in &mut flattened {
+            transpose_item(item, page.page_width, true);
         }
     }
 
@@ -6651,6 +6736,54 @@ mod tests {
             orig_rotation: 0.0,
             stream_index: 0,
         }
+    }
+
+    #[test]
+    fn vertical_ocr_columns_read_right_to_left() {
+        let page = Page {
+            ocr_deskew: None,
+            auto_upright_turns: 0,
+            page_number: 1,
+            page_label: None,
+            page_width: 612.0,
+            page_height: 792.0,
+            content_bounds: None,
+            graphics: Vec::new(),
+            vector_graphics: None,
+            text_items: Vec::new(),
+            struct_nodes: Vec::new(),
+            image_refs: Vec::new(),
+            annotations: None,
+            form_fields: None,
+            structure_tree: None,
+        };
+        let mut projection_boxes = Vec::new();
+        for (x, first, second) in [
+            (400.0, "右一", "右二"),
+            (300.0, "中一", "中二"),
+            (200.0, "左一", "左二"),
+        ] {
+            for (y, text) in [(100.0, first), (180.0, second)] {
+                let mut item = item_at(text, x, y, 20.0, 60.0);
+                item.item.confidence = Some(0.9);
+                projection_boxes.push(item);
+            }
+        }
+
+        let (items, text) = project_to_grid(&page, projection_boxes, false);
+
+        let order: Vec<&str> = items.iter().map(|p| p.item.text.as_str()).collect();
+        assert_eq!(order, vec!["右一 右二", "中一 中二", "左一 左二"]);
+        assert_eq!(
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>(),
+            "右一右二中一中二左一左二"
+        );
+        assert_eq!(items[0].item.x, 400.0);
+        assert_eq!(items[0].item.y, 100.0);
+        assert_eq!(items[0].item.width, 20.0);
+        assert_eq!(items[0].item.height, 140.0);
     }
 
     #[test]
