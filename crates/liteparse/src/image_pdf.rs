@@ -1,4 +1,4 @@
-//! Images as one-page PDFs, for parsing an image the way a scanned page is parsed. Pure (no
+//! Images as PDFs, for parsing an image the way a scanned page is parsed. Pure (no
 //! file system), so the WebAssembly build wraps image bytes with it too.
 
 use flate2::Compression;
@@ -26,18 +26,10 @@ fn separate_rgb_and_alpha_from_rgba(rgba: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (rgb, alpha)
 }
 
-/// Zlib-compress a byte slice at a speed/size tradeoff tuned for PDF
-/// embedding. Level 3 is ~3× faster than the zlib default (level 6) on
-/// photographic data and only ≈3% larger; deflate dominates end-to-end
-/// time for any lossily-compressed input (JPEG-except-passthrough, WebP)
-/// where the pixel stream is high-entropy.
-/// Wrap pixels in a zlib stream for a `/FlateDecode` image. Stored, not compressed: the PDF is a
-/// temporary file rendered right away, and compressing a page-sized raster cost more than the
-/// rest of the conversion (and PDFium then had to inflate it again).
-fn deflate(data: &[u8]) -> io::Result<Vec<u8>> {
+fn deflate(data: &[u8], compression: Compression) -> io::Result<Vec<u8>> {
     let mut encoder = ZlibEncoder::new(
         Vec::with_capacity(data.len() + data.len() / 64 + 64),
-        Compression::none(),
+        compression,
     );
     encoder.write_all(data)?;
     encoder.finish()
@@ -409,9 +401,13 @@ fn prepare_image(data: Vec<u8>, is_svg: bool) -> Result<EmbeddedImage, LiteParse
         });
     }
 
-    let img = image::load_from_memory(&data)?;
+    decode_raster(&data)
+}
+
+fn decode_raster(data: &[u8]) -> Result<EmbeddedImage, LiteParseError> {
+    let img = image::load_from_memory(data)?;
     let (width, height) = img.dimensions();
-    let (dpi_x, dpi_y) = read_image_dpi(&data).unwrap_or((DEFAULT_IMAGE_DPI, DEFAULT_IMAGE_DPI));
+    let (dpi_x, dpi_y) = read_image_dpi(data).unwrap_or((DEFAULT_IMAGE_DPI, DEFAULT_IMAGE_DPI));
 
     let pixels = if img.color().has_alpha() {
         let rgba = img.to_rgba8().into_raw();
@@ -430,17 +426,19 @@ fn prepare_image(data: Vec<u8>, is_svg: bool) -> Result<EmbeddedImage, LiteParse
     })
 }
 
-/// An image (PNG, JPEG, TIFF, WebP, BMP, GIF, ... or SVG when `is_svg`) as a one-page PDF whose page
-/// is the image at its physical size (its DPI metadata, else 150 dpi). PNG data and JPEG bytes are
-/// embedded as they are where PDF can read them; other formats are decoded and stored.
-pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseError> {
+fn write_page(
+    pdf_data: &mut Vec<u8>,
+    offsets: &mut Vec<usize>,
+    image: EmbeddedImage,
+    compression: Compression,
+) -> Result<usize, LiteParseError> {
     let EmbeddedImage {
         width,
         height,
         dpi_x,
         dpi_y,
         payload,
-    } = prepare_image(data, is_svg)?;
+    } = image;
 
     // Size the PDF page in points so the embedded image is displayed at its
     // native physical resolution. A 2400×3000 300-DPI scan becomes an
@@ -449,16 +447,8 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
     let page_width_pt = width as f32 * 72.0 / dpi_x;
     let page_height_pt = height as f32 * 72.0 / dpi_y;
 
-    // Object layout depends on whether we need a separate soft-mask XObject.
-    //   With SMask:    1=Pages, 2=Image, 3=SMask, 4=Page, 5=Contents, 6=Catalog  (7 entries)
-    //   Without SMask: 1=Pages, 2=Image, 3=Page, 4=Contents, 5=Catalog          (6 entries)
-    let image_object_id: u32 = 2;
-
-    let mut pdf_data: Vec<u8> = Vec::with_capacity(1 << 16);
-    writeln!(pdf_data, "%PDF-1.4")?;
-
-    // Emit the image XObject(s) and remember their byte offsets for xref.
-    let image_object_pos = pdf_data.len();
+    let image_object_id = offsets.len() + 1;
+    offsets.push(pdf_data.len());
     let mask_object_pos: Option<usize> = match &payload {
         ImagePayload::Jpeg { bytes, components } => {
             let color_space = match components {
@@ -498,7 +488,7 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
             None
         }
         ImagePayload::Flate(PixelData::Rgb(rgb)) => {
-            let rgb_data = deflate(rgb)?;
+            let rgb_data = deflate(rgb, compression)?;
             writeln!(
                 pdf_data,
                 "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
@@ -513,8 +503,8 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
             None
         }
         ImagePayload::Flate(PixelData::RgbWithAlpha { rgb, alpha }) => {
-            let rgb_data = deflate(rgb)?;
-            let mask_data = deflate(alpha)?;
+            let rgb_data = deflate(rgb, compression)?;
+            let mask_data = deflate(alpha, compression)?;
             let mask_object_id = image_object_id + 1;
             writeln!(
                 pdf_data,
@@ -545,13 +535,10 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
         }
     };
 
-    // Assign the remaining object ids based on whether the SMask was emitted.
-    let next_id = if mask_object_pos.is_some() { 4 } else { 3 };
-    let page_object_id = next_id;
-    let content_stream_object_id = next_id + 1;
-    let catalog_object_id = next_id + 2;
-
-    let page_object_pos = pdf_data.len();
+    offsets.extend(mask_object_pos);
+    let page_object_id = offsets.len() + 1;
+    let content_stream_object_id = page_object_id + 1;
+    offsets.push(pdf_data.len());
     writeln!(
         pdf_data,
         "{} 0 obj\n<< /Type /Page /Parent 1 0 R /MediaBox [0 0 {:.4} {:.4}] /Contents {} 0 R /Resources << /XObject << /Im{} {} 0 R >> >> >>",
@@ -564,7 +551,7 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
     )?;
     writeln!(pdf_data, "endobj")?;
 
-    let content_stream_pos = pdf_data.len();
+    offsets.push(pdf_data.len());
     // The CTM scales the 1×1 unit-square image XObject to fill the page in
     // point-space; MediaBox uses the same values, so together they preserve
     // the source image's physical (DPI-aware) size.
@@ -580,15 +567,92 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
     )?;
     writeln!(pdf_data, "stream\n{}\nendstream\nendobj", content)?;
 
-    let pages_object_pos = pdf_data.len();
-    writeln!(
-        pdf_data,
-        "1 0 obj\n<< /Type /Pages /Kids [ {} 0 R ] /Count 1 >>",
-        page_object_id
-    )?;
+    Ok(page_object_id)
+}
+
+fn tiff_offsets(data: &[u8]) -> Result<Vec<u32>, LiteParseError> {
+    use tiff::tags::Tag;
+
+    let error = |page: usize, e| LiteParseError::Conversion(format!("TIFF page {page}: {e}"));
+    let mut decoder =
+        tiff::decoder::Decoder::new(io::Cursor::new(data)).map_err(|e| error(1, e))?;
+    let mut offsets = Vec::new();
+    loop {
+        let flags = decoder
+            .find_tag_unsigned::<u32>(Tag::NewSubfileType)
+            .map_err(|e| error(offsets.len() + 1, e))?
+            .unwrap_or(0);
+        // Reduced-resolution images (1) and transparency masks (4) aren't document pages.
+        if flags & (1 | 4) == 0 {
+            let offset = decoder.ifd_pointer().ok_or("missing TIFF directory")?;
+            offsets.push(u32::try_from(offset.0).map_err(|_| "invalid TIFF offset")?);
+        }
+        if !decoder.more_images() {
+            break;
+        }
+        decoder
+            .next_image()
+            .map_err(|e| error(offsets.len() + 1, e))?;
+    }
+    if offsets.is_empty() {
+        return Err(LiteParseError::Conversion(
+            "TIFF has no document pages".into(),
+        ));
+    }
+    Ok(offsets)
+}
+
+/// Wrap an image as a PDF, preserving the document pages of a multi-page TIFF.
+pub fn image_to_pdf(mut data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseError> {
+    let mut pdf_data = Vec::with_capacity(1 << 16);
+    writeln!(pdf_data, "%PDF-1.4")?;
+    let mut offsets = vec![0]; // Object 1 is the page tree, written after the pages.
+    let mut pages = Vec::new();
+
+    if !is_svg && matches!(image::guess_format(&data), Ok(ImageFormat::Tiff)) {
+        let directories = tiff_offsets(&data)?;
+        // Compress multi-page scans so the PDF doesn't retain every uncompressed raster.
+        let compression = if directories.len() > 1 {
+            Compression::fast()
+        } else {
+            Compression::none()
+        };
+        for (index, offset) in directories.into_iter().enumerate() {
+            // Reuse image's pixel conversions by selecting this IFD in the owned classic TIFF header.
+            let bytes = if data[0] == b'I' {
+                offset.to_le_bytes()
+            } else {
+                offset.to_be_bytes()
+            };
+            data[4..8].copy_from_slice(&bytes);
+            pages.push(write_page(
+                &mut pdf_data,
+                &mut offsets,
+                decode_raster(&data).map_err(|e| {
+                    LiteParseError::Conversion(format!("TIFF page {}: {e}", index + 1))
+                })?,
+                compression,
+            )?);
+        }
+    } else {
+        pages.push(write_page(
+            &mut pdf_data,
+            &mut offsets,
+            prepare_image(data, is_svg)?,
+            Compression::none(),
+        )?);
+    }
+
+    offsets[0] = pdf_data.len();
+    write!(pdf_data, "1 0 obj\n<< /Type /Pages /Kids [")?;
+    for page in &pages {
+        write!(pdf_data, " {page} 0 R")?;
+    }
+    writeln!(pdf_data, " ] /Count {} >>", pages.len())?;
     writeln!(pdf_data, "endobj")?;
 
-    let catalog_object_pos = pdf_data.len();
+    let catalog_object_id = offsets.len() + 1;
+    offsets.push(pdf_data.len());
     writeln!(
         pdf_data,
         "{} 0 obj\n<< /Type /Catalog /Pages 1 0 R >>",
@@ -601,14 +665,9 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
     writeln!(pdf_data, "xref")?;
     writeln!(pdf_data, "0 {}", total_objects)?;
     writeln!(pdf_data, "0000000000 65535 f ")?;
-    writeln!(pdf_data, "{:010} 00000 n ", pages_object_pos)?;
-    writeln!(pdf_data, "{:010} 00000 n ", image_object_pos)?;
-    if let Some(pos) = mask_object_pos {
-        writeln!(pdf_data, "{:010} 00000 n ", pos)?;
+    for pos in offsets {
+        writeln!(pdf_data, "{pos:010} 00000 n ")?;
     }
-    writeln!(pdf_data, "{:010} 00000 n ", page_object_pos)?;
-    writeln!(pdf_data, "{:010} 00000 n ", content_stream_pos)?;
-    writeln!(pdf_data, "{:010} 00000 n ", catalog_object_pos)?;
 
     writeln!(
         pdf_data,
@@ -834,6 +893,102 @@ mod tests {
         let wide = vec![0u8; 2 * 2 * 3 * 2];
         assert!(png_stream(&enc(&wide, 2, 2, image::ExtendedColorType::Rgb16)).is_none());
         assert!(png_stream(b"not a png").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn multipage_tiff_preserves_page_order_and_sizes() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut data = Vec::new();
+        {
+            let mut encoder = TiffEncoder::new(io::Cursor::new(&mut data)).unwrap();
+            encoder
+                .write_image::<colortype::Gray8>(10, 5, &[0; 50])
+                .unwrap();
+            encoder
+                .write_image::<colortype::RGBA8>(5, 10, &[128; 200])
+                .unwrap();
+            encoder
+                .write_image::<colortype::RGB8>(5, 5, &[255; 75])
+                .unwrap();
+        }
+        let pdf = pdf_or_image_to_pdf(data.clone()).unwrap();
+        let doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let pages = doc.get_pages();
+        assert_eq!(pages.len(), 3);
+        for (id, (w, h)) in pages.values().zip([(4.8, 2.4), (2.4, 4.8), (2.4, 2.4)]) {
+            let page = doc.get_dictionary(*id).unwrap();
+            let bounds = page.get(b"MediaBox").unwrap().as_array().unwrap();
+            assert_eq!(bounds[2].as_float().unwrap(), w);
+            assert_eq!(bounds[3].as_float().unwrap(), h);
+        }
+
+        data.truncate(data.len() / 2);
+        assert!(image_to_pdf(data, false).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tagged_tiff(flags: &[u32]) -> Vec<u8> {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+
+        let mut data = Vec::new();
+        {
+            let mut encoder = TiffEncoder::new(io::Cursor::new(&mut data)).unwrap();
+            for &flag in flags {
+                let mut image = encoder.new_image::<colortype::Gray8>(1, 1).unwrap();
+                image
+                    .encoder()
+                    .write_tag(Tag::NewSubfileType, flag)
+                    .unwrap();
+                if flag & 4 != 0 {
+                    image
+                        .encoder()
+                        .write_tag(Tag::PhotometricInterpretation, 4u16)
+                        .unwrap();
+                }
+                image.write_data(&[0]).unwrap();
+            }
+        }
+        data
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiff_skips_reduced_images_and_masks() {
+        for (flags, count) in [(&[0, 4][..], 1), (&[2, 3, 2, 1], 2), (&[1, 6, 2], 1)] {
+            let pdf = pdf_or_image_to_pdf(tagged_tiff(flags)).unwrap();
+            let doc = lopdf::Document::load_mem(&pdf).unwrap();
+            assert_eq!(doc.get_pages().len(), count);
+        }
+        assert!(image_to_pdf(tagged_tiff(&[1, 4]), false).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiff_errors_number_document_pages_only() {
+        let mut data = tagged_tiff(&[2, 1, 2]);
+        data.pop();
+        let err = image_to_pdf(data, false).unwrap_err();
+        assert!(err.to_string().contains("TIFF page 2"), "{err}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tiff_reports_unsupported_page() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let mut data = Vec::new();
+        {
+            let mut encoder = TiffEncoder::new(io::Cursor::new(&mut data)).unwrap();
+            encoder.write_image::<colortype::Gray8>(1, 1, &[0]).unwrap();
+            encoder
+                .write_image::<colortype::Gray32Float>(1, 1, &[0.5])
+                .unwrap();
+        }
+        let err = image_to_pdf(data, false).unwrap_err();
+        assert!(err.to_string().contains("TIFF page 2"), "{err}");
     }
 
     #[test]

@@ -2168,6 +2168,7 @@ dependencies = [
  "tempfile",
  "tesseract-rs",
  "thiserror 2.0.19",
+ "tiff",
  "tokio",
  "tract-onnx",
  "unicode-bidi",

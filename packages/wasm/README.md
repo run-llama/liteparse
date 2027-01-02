@@ -34,8 +34,11 @@ console.log(result.pages[0]);      // per-page items with bboxes
 ### Images
 
 `parse`, `isComplex` and `openBatchSession` also take image bytes: PNG, JPEG,
-TIFF, WebP, BMP, GIF and SVG. An image is read as a one-page document, its
-page sized from the image's DPI metadata (150 dpi when it has none). The format
+TIFF, WebP, BMP, GIF and SVG. Multi-page TIFFs keep their page order, skipping
+reduced-resolution images and transparency masks marked by `NewSubfileType`.
+If a page cannot be decoded, conversion fails with its page number.
+TIFF pages use 150 dpi. Other images produce one page, sized from the image's
+DPI metadata when available (otherwise 150 dpi). The format
 is detected from the bytes, so no file name or MIME type is needed. An image has
 no text layer, so its text comes from OCR (`ocrEnabled: true` with an
 `ocrEngine`, or [OCRia-nano-1.5](#built-in-ocr-ocria-nano-15)).

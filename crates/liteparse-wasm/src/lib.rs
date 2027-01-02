@@ -1572,8 +1572,8 @@ impl LiteParse {
         LiteParseConfig::from_core(&self.config)
     }
 
-    /// Parse PDF bytes, or an image's (PNG, JPEG, TIFF, WebP, BMP, GIF, SVG), which is read as a
-    /// one-page document. Returns `Promise<ParseResult>`.
+    /// Parse PDF bytes, or an image's (PNG, JPEG, TIFF, WebP, BMP, GIF, SVG), preserving
+    /// all document pages of a multi-page TIFF. Returns `Promise<ParseResult>`.
     pub async fn parse(&self, data: Vec<u8>) -> Result<ParseResult, JsError> {
         let input = PdfInput::Bytes(pdf_bytes(data)?);
         let result = if let Some(callback) = &self.on_ocr_page {
@@ -1607,7 +1607,7 @@ impl LiteParse {
     }
 }
 
-/// Input bytes as PDF: images are wrapped as a one-page PDF.
+/// Input bytes as PDF: wrap each document page of a TIFF or a single image as PDF.
 fn pdf_bytes(data: Vec<u8>) -> Result<Vec<u8>, JsError> {
     liteparse::image_pdf::pdf_or_image_to_pdf(data)
         .map_err(|e| JsError::new(&format!("could not read the image: {e}")))
