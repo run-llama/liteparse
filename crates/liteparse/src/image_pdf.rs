@@ -210,6 +210,23 @@ fn read_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32, u8)> {
     None
 }
 
+/// Whether a JPEG carries Adobe's APP14 marker. Adobe software stores CMYK samples inverted
+/// (255 = no ink), and decoders use this marker to tell.
+fn has_adobe_marker(data: &[u8]) -> bool {
+    let mut i = 2usize;
+    while let Some(&[0xFF, marker, hi, lo]) = data.get(i..i + 4) {
+        // The marker comes before the scan data (SOS).
+        if marker == 0xDA {
+            return false;
+        }
+        if marker == 0xEE && data[i + 4..].starts_with(b"Adobe") {
+            return true;
+        }
+        i += 2 + u16::from_be_bytes([hi, lo]) as usize;
+    }
+    false
+}
+
 /// The system fonts, scanned once per process: the scan reads every installed
 /// font file's tables (~15 ms on a stock macOS), too much to repeat per SVG.
 #[cfg(not(target_arch = "wasm32"))]
@@ -466,13 +483,20 @@ pub fn image_to_pdf(data: Vec<u8>, is_svg: bool) -> Result<Vec<u8>, LiteParseErr
                 4 => "/DeviceCMYK",
                 _ => "/DeviceRGB",
             };
+            // PDF does not undo Adobe's inversion by itself: `/Decode` maps 255 back to no ink.
+            let decode = if *components == 4 && has_adobe_marker(bytes) {
+                " /Decode [1 0 1 0 1 0 1 0]"
+            } else {
+                ""
+            };
             writeln!(
                 pdf_data,
-                "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
+                "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {}{} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
                 image_object_id,
                 width,
                 height,
                 color_space,
+                decode,
                 bytes.len()
             )?;
             writeln!(pdf_data, "stream")?;
@@ -763,6 +787,76 @@ mod tests {
     fn test_read_jpeg_dpi_units_0_is_none() {
         let jpg = make_jpeg_with_jfif(0, 1, 1);
         assert!(read_image_dpi(&jpg).is_none());
+    }
+
+    /// Build an 8×8 baseline CMYK JPEG whose four stored channels are each solid 0 or 255,
+    /// with an Adobe APP14 marker when `adobe`. (`image` has no CMYK JPEG encoder.)
+    fn make_cmyk_jpeg(stored: [u8; 4], adobe: bool) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        if adobe {
+            out.extend(b"\xFF\xEE\x00\x0EAdobe\x00\x64\0\0\0\0\0");
+        }
+        // Quantization step 8, so a DC coefficient of n is a flat block of 128 + n.
+        out.extend(b"\xFF\xDB\x00\x43\x00");
+        out.extend([8u8; 64]);
+        out.extend(b"\xFF\xC0\x00\x14\x08\x00\x08\x00\x08\x04");
+        out.extend((1..=4u8).flat_map(|id| [id, 0x11, 0]));
+        // DC table: 7-bit difference = `0`, 8-bit = `10`. AC table: end of block = `0`.
+        out.extend(b"\xFF\xC4\x00\x15\x00\x01\x01");
+        out.extend([0u8; 14]);
+        out.extend([7u8, 8]);
+        out.extend(b"\xFF\xC4\x00\x14\x10\x01");
+        out.extend([0u8; 15]);
+        out.push(0);
+        out.extend(b"\xFF\xDA\x00\x0E\x04\x01\0\x02\0\x03\0\x04\0\x00\x3F\x00");
+        let mut bits: String = stored
+            .iter()
+            .map(|&v| match v {
+                255 => "011111110", // +127
+                0 => "10011111110", // -128
+                _ => panic!("only 0 and 255 are supported"),
+            })
+            .collect();
+        while !bits.len().is_multiple_of(8) {
+            bits.push('1');
+        }
+        for byte in bits.as_bytes().chunks(8) {
+            let byte = byte.iter().fold(0u8, |acc, b| acc << 1 | (b - b'0'));
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0);
+            }
+        }
+        out.extend([0xFF, 0xD9]);
+        out
+    }
+
+    /// Adobe software stores CMYK JPEGs inverted (255 = no ink) and marks them with an APP14
+    /// segment. Read as plain `/DeviceCMYK` they came out as a photographic negative.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_image_to_pdf_cmyk_jpeg_is_not_a_negative() {
+        let lib = pdfium::Library::init();
+        for (stored, adobe, white) in [
+            ([255, 255, 255, 255], true, true),
+            ([255, 255, 255, 0], true, false),
+            ([0, 0, 0, 0], false, true),
+            ([0, 0, 0, 255], false, false),
+        ] {
+            let pdf = image_to_pdf(make_cmyk_jpeg(stored, adobe), false).unwrap();
+            let doc = lib.load_document_from_bytes(&pdf, None).unwrap();
+            let bitmap = doc.page(0).unwrap().render(DEFAULT_IMAGE_DPI).unwrap();
+            let rgba = bitmap.to_rgba();
+            let at = (bitmap.height() as usize / 2 * bitmap.width() as usize
+                + bitmap.width() as usize / 2)
+                * 4;
+            let px = &rgba[at..at + 3];
+            assert!(
+                px.iter().all(|&c| if white { c > 200 } else { c < 80 }),
+                "stored {stored:?}, adobe {adobe}: rendered {px:?}, expected {}",
+                if white { "white" } else { "black" }
+            );
+        }
     }
 
     /// The whole point of the DPI-aware conversion: a 300-DPI source image
