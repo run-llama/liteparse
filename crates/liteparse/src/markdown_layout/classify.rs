@@ -902,15 +902,15 @@ fn positioned_interruption(kind: Interruption) -> PositionedBlock {
 /// calls; methods on the struct also sidestep the borrow-checker friction of
 /// threading five `&mut Option<…>` cells through a free closure.
 #[derive(Default)]
-struct FlowState {
+struct FlowState<'a> {
     paragraph: Option<ParaAccum>,
-    code: Option<(Vec<String>, Option<Rect>, Vec<usize>)>,
+    code: Option<(Vec<&'a ProjectedLine>, Option<Rect>, Vec<usize>)>,
     list_base_indent: Option<f32>,
     last_list_item_idx: Option<usize>,
     last_list_line: Option<usize>,
 }
 
-impl FlowState {
+impl FlowState<'_> {
     /// Drop the active list run. A heading, table, code block, or paragraph
     /// break all terminate the current list.
     fn reset_list(&mut self) {
@@ -936,9 +936,13 @@ impl FlowState {
 
     /// Emit the active code run (if non-empty) and clear it.
     fn flush_code(&mut self, blocks: &mut Vec<PositionedBlock>) {
-        if let Some((lines, bbox, items)) = self.code.take()
-            && !lines.is_empty()
+        if let Some((run, bbox, items)) = self.code.take()
+            && !run.is_empty()
         {
+            let mut lines: Vec<_> = run
+                .iter()
+                .map(|line| line.text.trim_end().to_string())
+                .collect();
             let lang = detect_code_language(&lines);
             // Monospace body text (typewriter / Courier documents, forms, catalogues) is not code: emit it as
             // paragraphs, breaking where a line ends a sentence and the next starts a new one. Fencing it kept
@@ -978,6 +982,28 @@ impl FlowState {
                 }
                 flush(&mut para, blocks);
                 return;
+            }
+            // Use the median monospace advance so gaps before aligned comments don't skew it.
+            let mut advances = Vec::new();
+            let mut left = f32::INFINITY;
+            for line in &run {
+                let len = line.text.trim().chars().count();
+                if len > 0 && line.bbox.width > 0.0 {
+                    left = left.min(line.indent_x);
+                    advances.push(line.bbox.width / len as f32);
+                }
+            }
+            advances.sort_unstable_by(f32::total_cmp);
+            if let Some(&advance) = advances.get(advances.len() / 2) {
+                for (line, text) in run.iter().zip(&mut lines) {
+                    let spaces = ((line.indent_x - left) / advance).round() as usize;
+                    if (1..=256).contains(&spaces)
+                        && !text.starts_with(char::is_whitespace)
+                        && !text.is_empty()
+                    {
+                        text.insert_str(0, &" ".repeat(spaces));
+                    }
+                }
             }
             blocks.push(PositionedBlock::sourced(
                 Block::CodeBlock { lines, lang },
@@ -1269,7 +1295,7 @@ fn classify_region(
             state.flush_paragraph(&mut blocks);
             state.reset_list();
             let code = state.code.get_or_insert_with(Default::default);
-            code.0.push(line.text.trim_end().to_string());
+            code.0.push(line);
             Rect::extend(&mut code.1, &line.bbox);
             code.2.extend_from_slice(&line.span_item_indices);
             continue;
@@ -2441,6 +2467,25 @@ mod tests {
         } else {
             panic!();
         }
+    }
+
+    #[test]
+    fn code_indent_is_relative_to_the_leftmost_line() {
+        let mut lines = vec![
+            mono_line("def count(xs):", 80.0),
+            mono_line("for x in xs:", 92.0),
+            mono_line("print(x)", 104.0),
+            mono_line("return len(xs)", 116.0),
+        ];
+        for (line, x) in lines.iter_mut().zip([72.0, 92.0, 112.0, 92.0]) {
+            line.bbox.x = x;
+            line.indent_x = x;
+        }
+        let blocks = classify_page(&page(lines), &[]);
+        assert!(
+            render_blocks(&blocks)
+                .contains("def count(xs):\n    for x in xs:\n        print(x)\n    return len(xs)")
+        );
     }
 
     #[test]
